@@ -87,18 +87,26 @@ target taps for committed rows through `l3_context`, starting at the old
 anchor position, and wait for publication before the next `l3_drafter` call.
 Do not publish taps for draft rows that were not committed.
 
-For TP1/DP16/EP16 DSpark K=5 decoding, `decode_fwd_dspark.l3_decode_fwd_dspark`
-fuses in-graph slot seeding (`dspark_apply_seeds`), drafter proposal, batched
-Markov recurrence, target verification, on-device Engram hashing and lookup
-(`engram_device._lookup_rows_hccs`), local TP1 greedy sampling, acceptance and
-accepted-context KV publication into a single L3 dispatch. Configure
+For TP1/DP16/EP16 and TP2/DP8/EP16 DSpark K=5 decoding,
+`decode_fwd_dspark.l3_decode_fwd_dspark` fuses in-graph slot seeding
+(`dspark_apply_seeds`), drafter proposal, batched Markov recurrence, target
+verification, on-device Engram hashing and lookup
+(`engram_device._lookup_rows_hccs`), local TP1 or TP2-all-gathered
+greedy/stochastic rejection sampling, acceptance, and accepted-context KV
+publication into a single L3 dispatch. Configure
 `config.configure(input_dtype="BF16", tp=1, decode_capacity=16|32,
-capture_decode_taps=True, engram_storage="device")` before importing
-`decode_fwd_dspark`. Request slot `req` occupies fixed slices `[req * 5, req * 5 + 5)`
-in the proposal slab and `[req * 6, req * 6 + 6)` in the verification slab, so
-callers must pass slot-end row spans (`(last_active_req + 1) * 5` and
-`(last_active_req + 1) * 6`, or `0` when idle) in `propose_num_tokens` and
-`attention_num_tokens`.
+capture_decode_taps=True, engram_storage="device")` (2 or 4 request slots/DP)
+or `config.configure(input_dtype="BF16", tp=2, decode_capacity=16|32|80,
+capture_decode_taps=True, engram_storage="device")` (2, 4, or 12 request
+slots/DP) before importing `decode_fwd_dspark`. Request slot `req` occupies
+fixed slices `[req * 5, req * 5 + 5)` in the proposal slab and
+`[req * 6, req * 6 + 6)` in the verification slab, so callers must pass
+slot-end row spans (`(last_active_req + 1) * 5` and `(last_active_req + 1) * 6`,
+or `0` when idle) in `propose_num_tokens` and `attention_num_tokens`. When
+`tp=2`, both peers in each TP2 group must receive identical per-slot request
+mappings, `propose_num_tokens`, `moe_num_tokens`, and `attention_num_tokens` so
+that `_project_tp_vocab_active`, `decode_tp_output_post`, and
+`prefill_ffn_restore` enter or skip TP collectives symmetrically.
 
 For device-side embedding lookup, `input_pack.l3_input_pack` gathers rows from
 a dynamically sized `embedding` table (`[EP_SIZE, VOCAB_DYN, D]`, BF16) and

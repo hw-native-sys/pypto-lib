@@ -7,16 +7,16 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 # ci: no-sim
-"""Fused single-graph A3 W8A8 DSpark K=5 speculative decode (TP1 / DP16 / EP16).
+"""Fused single-graph A3 W8A8 DSpark K=5 speculative decode (TP1/DP16 and TP2/DP8 on EP16).
 
 Executes the full proposal-first speculative loop in one L3 dispatch per step:
   1. Device metadata + draft embedding gather (`dspark_prepare_propose`)
-  2. 3-layer Drafter backbone + local LM head (`_dspark_drafter_stage`)
+  2. 3-layer Drafter backbone + TP1/TP2 LM head (`_dspark_drafter_stage`)
   3. Batched 5-step Markov recurrence (`_batched_markov_stage`)
   4. Target verify metadata + target embedding gather (`decode_prepare_verify`)
   5. On-device Engram n-gram hashing + Host-window table lookup (`dspark_engram_hash` + `_lookup_rows`)
   6. 40-layer Target verify forward (`decode_encoder` + `decode_decoder`, capturing L37-39 taps)
-  7. Local TP1 target LM head + active-row greedy sampling (`_local_target_lm_head_greedy`)
+  7. Target TP1/TP2 LM head + active-row rejection sampling (`dspark_rejection_sample`)
   8. On-device greedy acceptance + state/Engram-history advance (`decode_accept_greedy`)
   9. Batched 3-layer accepted-context KV projection & publish (`_batched_context_stage`)
 """
@@ -104,25 +104,39 @@ from hc import hc_decode_mixes, hc_head, hc_head_norm_qkv_decode
 from input_pack import VOCAB_DYN
 from lm_head import (
     GREEDY_VOCAB_CHUNK,
+    LOGITS_COMM_BLOCKS,
+    LOGITS_COMM_TAIL,
+    LOGITS_COMM_TILE,
+    N_LOGITS_COMM_TILES,
     SAMPLED_IDS_PAD,
     VOCAB,
     _final_norm,
 )
 from sample import dspark_rejection_sample
 from decode_moe import META_COLS, META_ROWS
-from moe import AUX_WIDTH, N_LOCAL_EXPERTS, SIGNAL_PAD, clear_moe_signals, moe_sublayer
-from o_proj import ATTN_PARTIAL_WIDTH, decode_local_tp_post, decode_o_proj_nz, retire_prefill_signals
+from moe import AUX_WIDTH, N_LOCAL_EXPERTS, SIGNAL_PAD, clear_moe_signals, moe_sublayer, prefill_ffn_restore
+from o_proj import (
+    ATTN_PARTIAL_WIDTH,
+    decode_local_tp_post,
+    decode_o_proj_nz,
+    decode_tp_output_post,
+    retire_prefill_signals,
+)
 from qkv_proj_rope import ROPE_ROWS_DYN, decode_qkv_proj_rope, normalize_rotate_kv
 from rmsnorm import rms_norm_tiled
 
 
-# Model dimensions (TP_SIZE == 1 for A3 fused DSpark decode).
-if TP_SIZE != 1:
-    raise ValueError(f"decode_fwd_dspark requires TP_SIZE == 1, got {TP_SIZE}")
+# Model dimensions (TP1/DP16 and TP2/DP8 on EP16 for A3 fused DSpark decode).
+if TP_SIZE not in (1, 2):
+    raise ValueError(f"decode_fwd_dspark requires TP_SIZE in (1, 2), got {TP_SIZE}")
 if not CAPTURE_DECODE_TAPS:
     raise ValueError("decode_fwd_dspark requires CAPTURE_DECODE_TAPS == True")
-if DECODE_CAPACITY not in (16, 32):
-    raise ValueError(f"decode_fwd_dspark requires DECODE_CAPACITY in (16, 32), got {DECODE_CAPACITY}")
+allowed_capacities = (16, 32) if TP_SIZE == 1 else (16, 32, 80)
+if DECODE_CAPACITY not in allowed_capacities:
+    raise ValueError(
+        f"decode_fwd_dspark with TP_SIZE={TP_SIZE} requires DECODE_CAPACITY in {allowed_capacities}, "
+        f"got {DECODE_CAPACITY}"
+    )
 
 D = M.hidden_size
 HC_MULT = M.hc_mult
@@ -158,7 +172,10 @@ GREEDY_ROWS_DYN = pl.dynamic("A3_DSPARK_GREEDY_ROWS_DYN")
 LM_HEAD_M_TILE = 16
 LM_HEAD_K_TILE = 256
 LM_HEAD_VOCAB_TILE = 256
+LM_HEAD_VOCAB_TAIL = VOCAB_PER_TP % LM_HEAD_VOCAB_TILE
 LM_HEAD_CORES = 24
+TP_LOGITS_WIN_ROWS = DECODE_CAPACITY if TP_SIZE > 1 else 1
+TP_LOGITS_WIN_COLS = VOCAB if TP_SIZE > 1 else 16
 ARGMAX_PANELS = 32
 ARGMAX_PANEL_CHUNKS = 16
 ARGMAX_PANEL_PAD = 16
@@ -196,6 +213,183 @@ def _project_local_vocab_active(
                         ]
                         mm_acc = pl.matmul_acc(mm_acc, mm_hidden_tile, mm_weight_tile, b_trans=True)
                     logits[m0 : m0 + LM_HEAD_M_TILE, mm_o0 : mm_o0 + LM_HEAD_VOCAB_TILE] = mm_acc
+    return logits
+
+
+@pl.jit.inline(auto_scope=False)
+def _project_tp_vocab_active(
+    local_hiddens: pl.Tensor,
+    lm_head_weight: pl.Tensor,
+    logits: pl.Tensor,
+    logits_window: pld.DistributedTensor,
+    logits_done: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
+    active_rows: pl.Scalar[pl.INT32],
+    group_base: pl.Scalar[pl.INT32],
+    tp_rank: pl.Scalar[pl.INT32],
+):
+    """Project replicated active hidden rows against TP vocab shard and all-gather full logits across TP peers."""
+    if active_rows > 0:
+        rows_cap = pl.tensor.dim(logits, 0)
+        logits_shard = pl.create_tensor([rows_cap, VOCAB_PER_TP], dtype=pl.FP32)
+        m_tiles = (active_rows + LM_HEAD_M_TILE - 1) // LM_HEAD_M_TILE
+        m_rows = m_tiles * LM_HEAD_M_TILE
+        vocab_tiles = VOCAB_PER_TP // LM_HEAD_VOCAB_TILE
+        total_tiles = (VOCAB_PER_TP + LM_HEAD_VOCAB_TILE - 1) // LM_HEAD_VOCAB_TILE
+        matmul_workers = pl.max(
+            1, pl.min(pl.min(total_tiles, LM_HEAD_CORES), pl.system.available_cluster_count())
+        )
+        for lm_core in pl.spmd(matmul_workers, name_hint="a3_dspark_tp_lm_head_matmul"):
+            for mm_ob in pl.range(lm_core, vocab_tiles, matmul_workers):
+                mm_o0 = mm_ob * LM_HEAD_VOCAB_TILE
+                for m_tile in pl.range(m_tiles):
+                    m0 = m_tile * LM_HEAD_M_TILE
+                    mm_hidden0 = pl.slice(local_hiddens, [LM_HEAD_M_TILE, LM_HEAD_K_TILE], [m0, 0])
+                    mm_weight0 = lm_head_weight[mm_o0 : mm_o0 + LM_HEAD_VOCAB_TILE, 0:LM_HEAD_K_TILE]
+                    mm_acc = pl.matmul(mm_hidden0, mm_weight0, b_trans=True, out_dtype=pl.FP32)
+                    for mm_kb in pl.pipeline(1, D // LM_HEAD_K_TILE, stage=2):
+                        mm_k0 = mm_kb * LM_HEAD_K_TILE
+                        mm_hidden_tile = pl.slice(
+                            local_hiddens, [LM_HEAD_M_TILE, LM_HEAD_K_TILE], [m0, mm_k0]
+                        )
+                        mm_weight_tile = lm_head_weight[
+                            mm_o0 : mm_o0 + LM_HEAD_VOCAB_TILE, mm_k0 : mm_k0 + LM_HEAD_K_TILE
+                        ]
+                        mm_acc = pl.matmul_acc(mm_acc, mm_hidden_tile, mm_weight_tile, b_trans=True)
+                    logits_shard[m0 : m0 + LM_HEAD_M_TILE, mm_o0 : mm_o0 + LM_HEAD_VOCAB_TILE] = mm_acc
+            if LM_HEAD_VOCAB_TAIL != 0:
+                if lm_core == vocab_tiles % matmul_workers:
+                    tail_o0 = vocab_tiles * LM_HEAD_VOCAB_TILE
+                    for m_tile in pl.range(m_tiles):
+                        m0 = m_tile * LM_HEAD_M_TILE
+                        mm_hidden_t0 = pl.slice(local_hiddens, [LM_HEAD_M_TILE, LM_HEAD_K_TILE], [m0, 0])
+                        mm_weight_t0 = lm_head_weight[tail_o0 : tail_o0 + LM_HEAD_VOCAB_TAIL, 0:LM_HEAD_K_TILE]
+                        mm_acc_tail = pl.matmul(mm_hidden_t0, mm_weight_t0, b_trans=True, out_dtype=pl.FP32)
+                        for mm_tail_kb in pl.pipeline(1, D // LM_HEAD_K_TILE, stage=2):
+                            mm_tail_k0 = mm_tail_kb * LM_HEAD_K_TILE
+                            mm_hidden_tk = pl.slice(
+                                local_hiddens, [LM_HEAD_M_TILE, LM_HEAD_K_TILE], [m0, mm_tail_k0]
+                            )
+                            mm_weight_tk = lm_head_weight[
+                                tail_o0 : tail_o0 + LM_HEAD_VOCAB_TAIL,
+                                mm_tail_k0 : mm_tail_k0 + LM_HEAD_K_TILE,
+                            ]
+                            mm_acc_tail = pl.matmul_acc(mm_acc_tail, mm_hidden_tk, mm_weight_tk, b_trans=True)
+                        logits_shard[m0 : m0 + LM_HEAD_M_TILE, tail_o0 : tail_o0 + LM_HEAD_VOCAB_TAIL] = mm_acc_tail
+
+        push_workers = pl.min(LOGITS_COMM_BLOCKS, pl.system.available_aiv_count())
+        with pl.spmd(push_workers, name_hint="a3_dspark_tp_logits_push") as _push_tid:
+            push_worker = pl.tile.get_block_idx()
+            for blk in pl.range(push_worker, LOGITS_COMM_BLOCKS, push_workers):
+                vocab_base = tp_rank * VOCAB_PER_TP
+                for owner_tp in pl.range(TP_SIZE):
+                    if blk < N_LOGITS_COMM_TILES:
+                        o0 = blk * LOGITS_COMM_TILE
+                        pld.tensor.put(
+                            dst=logits_window,
+                            peer=group_base + owner_tp,
+                            src=logits_shard,
+                            dst_offsets=[0, vocab_base + o0],
+                            src_offsets=[0, o0],
+                            shape=[pl.cast(m_rows, pl.INDEX), LOGITS_COMM_TILE],
+                            chunk_rows=LM_HEAD_M_TILE,
+                        )
+                    elif LOGITS_COMM_TAIL != 0:
+                        tail_o0 = N_LOGITS_COMM_TILES * LOGITS_COMM_TILE
+                        pld.tensor.put(
+                            dst=logits_window,
+                            peer=group_base + owner_tp,
+                            src=logits_shard,
+                            dst_offsets=[0, vocab_base + tail_o0],
+                            src_offsets=[0, tail_o0],
+                            shape=[pl.cast(m_rows, pl.INDEX), LOGITS_COMM_TAIL],
+                            chunk_rows=LM_HEAD_M_TILE,
+                        )
+                for owner_tp in pl.range(TP_SIZE):
+                    if owner_tp != tp_rank:
+                        pld.system.notify(
+                            target=logits_done,
+                            peer=group_base + owner_tp,
+                            offsets=[tp_rank, 0],
+                            value=1,
+                            op=pld.NotifyOp.AtomicAdd,
+                        )
+
+        with pl.at(
+            level=pl.Level.CORE_GROUP,
+            name_hint="a3_dspark_tp_logits_wait",
+            deps=[_push_tid],
+            allow_early_resolve=False,
+        ) as _cwait_tid:
+            for src_tp in pl.range(TP_SIZE):
+                if src_tp != tp_rank:
+                    pld.system.wait(
+                        signal=logits_done,
+                        offsets=[src_tp, 0],
+                        expected=pl.cast(LOGITS_COMM_BLOCKS, pl.INT32),
+                        cmp=pld.WaitCmp.Ge,
+                    )
+
+        gather_workers = pl.min(LOGITS_COMM_BLOCKS, pl.system.available_aiv_count())
+        with pl.spmd(
+            gather_workers, name_hint="a3_dspark_tp_logits_gather", deps=[_cwait_tid]
+        ) as _gather_tid:
+            gather_worker = pl.tile.get_block_idx()
+            for gblk in pl.range(gather_worker, LOGITS_COMM_BLOCKS, gather_workers):
+                for src_tp in pl.range(TP_SIZE):
+                    src_vocab_base = src_tp * VOCAB_PER_TP
+                    if gblk < N_LOGITS_COMM_TILES:
+                        lo = src_vocab_base + gblk * LOGITS_COMM_TILE
+                        for m_tile in pl.range(m_tiles):
+                            r0 = m_tile * LM_HEAD_M_TILE
+                            logits[r0 : r0 + LM_HEAD_M_TILE, lo : lo + LOGITS_COMM_TILE] = logits_window[
+                                r0 : r0 + LM_HEAD_M_TILE, lo : lo + LOGITS_COMM_TILE
+                            ]
+                    elif LOGITS_COMM_TAIL != 0:
+                        tl = src_vocab_base + N_LOGITS_COMM_TILES * LOGITS_COMM_TILE
+                        for m_tile in pl.range(m_tiles):
+                            r0 = m_tile * LM_HEAD_M_TILE
+                            logits[r0 : r0 + LM_HEAD_M_TILE, tl : tl + LOGITS_COMM_TAIL] = logits_window[
+                                r0 : r0 + LM_HEAD_M_TILE, tl : tl + LOGITS_COMM_TAIL
+                            ]
+
+        with pl.at(
+            level=pl.Level.CORE_GROUP, name_hint="a3_dspark_tp_logits_readback_notify", deps=[_gather_tid]
+        ) as _readback_notify_tid:
+            for peer in pl.range(TP_SIZE):
+                if peer != tp_rank:
+                    pld.system.notify(
+                        logits_done,
+                        peer=group_base + peer,
+                        offsets=[tp_rank, 0],
+                        value=1,
+                        op=pld.NotifyOp.AtomicAdd,
+                    )
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="a3_dspark_tp_logits_readback_wait") as _readback_wait_tid:
+            for peer in pl.range(TP_SIZE):
+                if peer != tp_rank:
+                    pld.system.defer_wait(
+                        logits_done,
+                        offsets=[peer, 0],
+                        expected=LOGITS_COMM_BLOCKS + 1,
+                        cmp=pld.WaitCmp.Ge,
+                    )
+        with pl.at(
+            level=pl.Level.CORE_GROUP,
+            name_hint="a3_dspark_tp_logits_retire",
+            deps=[_readback_notify_tid, _readback_wait_tid],
+            allow_early_resolve=False,
+        ):
+            anchor = pl.read(logits, [0, 0])
+            for peer in pl.range(TP_SIZE):
+                if peer != tp_rank:
+                    pld.system.notify(
+                        logits_done,
+                        peer=group_base + tp_rank,
+                        offsets=[peer, 0],
+                        value=0,
+                        op=pld.NotifyOp.Set,
+                    )
+            pl.write(logits, [0, 0], anchor)
     return logits
 
 
@@ -309,6 +503,11 @@ def _draft_sublayer_layered(
     attention_pre_mix: pl.Tensor,
     ffn_input: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
+    output_window: pld.DistributedTensor,
+    output_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
+    group_base: pl.Scalar[pl.INT32],
+    tp_rank: pl.Scalar[pl.INT32],
+    attention_epoch: pl.Scalar[pl.INT32],
 ):
     """Run one multi-request drafter SWA attention sublayer over flat slot-major draft_cache."""
     tokens = pl.tensor.dim(x_hc, 0)
@@ -338,10 +537,16 @@ def _draft_sublayer_layered(
     )
     if num_tokens > 0:
         decode_o_proj_nz(attended, wo_a, wo_b, rope_cos, rope_sin, attention_output, num_tokens)
-    decode_local_tp_post(
-        attention_output, x_hc, post_mix, residual_mix, attention_pre_mix,
-        attention_hidden, ffn_input, num_tokens, False,
-    )
+    if TP_SIZE == 1:
+        decode_local_tp_post(
+            attention_output, x_hc, post_mix, residual_mix, attention_pre_mix,
+            attention_hidden, ffn_input, num_tokens, False,
+        )
+    else:
+        decode_tp_output_post(
+            attention_output, output_window, output_arrived, group_base, tp_rank, num_tokens, attention_epoch,
+            x_hc, post_mix, residual_mix, attention_pre_mix, attention_hidden, ffn_input, False,
+        )
     return attention_hidden, attention_pre_mix
 
 
@@ -395,19 +600,27 @@ def _dspark_drafter_stage(
     draft_data_arrived: pld.DistributedTensor,
     draft_routed_output: pld.DistributedTensor,
     draft_combine_arrived: pld.DistributedTensor,
+    draft_output_window: pld.DistributedTensor,
+    draft_output_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
+    draft_ffn_window: pld.DistributedTensor,
+    draft_ffn_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
+    draft_logits_window: pld.DistributedTensor,
+    draft_logits_done: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     propose_num_tokens: pl.Tensor,
     rank: pl.Scalar[pl.INT32],
     draft_hidden_out: pl.Tensor,
     draft_logits_out: pl.Tensor,
 ):
-    """Run the 3-layer Drafter backbone across EP16 and compute local draft base logits."""
+    """Run the 3-layer Drafter backbone across EP16 and compute full draft base logits."""
     local_tokens = pl.read(propose_num_tokens, [rank])
+    group_base = rank // TP_SIZE * TP_SIZE
+    tp_rank = rank % TP_SIZE
     source_mask = pl.cast(0, pl.INDEX)
     any_propose = pl.cast(0, pl.INT32)
     for peer in pl.range(EP_SIZE):
         source = EP_SIZE - 1 - peer
         peer_toks = pl.read(propose_num_tokens, [source])
-        active_source = pl.cast(peer_toks > 0, pl.INDEX)
+        active_source = pl.cast(peer_toks > source % TP_SIZE, pl.INDEX)
         source_mask = source_mask * 2 + active_source
         if peer_toks > 0:
             any_propose = pl.cast(1, pl.INT32)
@@ -419,13 +632,14 @@ def _dspark_drafter_stage(
         local_gate_weights = pl.create_tensor([DRAFT_MOE_TOKENS, DRAFT_GATE_TOPK], dtype=pl.FP32)
         attention_hidden = pl.create_tensor([tokens, HC_MULT, D], dtype=pl.FP32)
         attention_pre_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
-        attention_output = pl.create_tensor([tokens, D], dtype=pl.BF16)
+        attention_output = pl.create_tensor([tokens, ATTN_PARTIAL_WIDTH], dtype=pl.BF16)
         ffn_input = pl.create_tensor([tokens, D], dtype=pl.BF16)
         ffn_owned = pl.create_tensor([tokens, D], dtype=pl.BF16)
         ffn_post = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
         ffn_residual = pl.create_tensor([tokens, HC_MULT, HC_MULT], dtype=pl.FP32)
         x_mixed = pl.create_tensor([tokens, D], dtype=pl.BF16)
-        idle = local_tokens == 0
+        idle = (TP_SIZE == 1 or TP_SIZE == 2) and local_tokens == 0
+        use_overlap = TP_SIZE == 1
         idle_reuse = pl.array.create(1, pl.TASK_ID)
         prior_round = pl.array.create(1, pl.TASK_ID)
         if idle:
@@ -467,6 +681,7 @@ def _dspark_drafter_stage(
                         draft_rope_cos, draft_rope_sin, draft_slots, draft_indices, draft_cache_flat,
                         pl.cast(layer * DRAFT_LAYER_STRIDE, pl.INDEX),
                         attention_output, attention_hidden, attention_pre_mix, ffn_input, local_tokens,
+                        draft_output_window, draft_output_arrived, group_base, tp_rank, layer + 1,
                     )
                 ffn_routed_base = layer * DRAFT_LOCAL_EXPERTS
                 ffn_hc_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32] = pl.slice(
@@ -511,10 +726,11 @@ def _dspark_drafter_stage(
                     draft_shared_w3_scale, [1, MOE_INTER], [layer, 0]
                 )
                 ffn_reuse_deps = pl.array.create(1, pl.TASK_ID)
-                if idle and layer == 0:
-                    ffn_reuse_deps[0] = idle_reuse[0]
-                elif layer > 0:
-                    ffn_reuse_deps[0] = prior_round[0]
+                if use_overlap or idle:
+                    if idle and layer == 0:
+                        ffn_reuse_deps[0] = idle_reuse[0]
+                    elif layer > 0:
+                        ffn_reuse_deps[0] = prior_round[0]
                 route_payload = pl.create_tensor([DRAFT_MOE_TOKENS, D], dtype=pl.INT8)
                 route_scales = pl.create_tensor([1, DRAFT_MOE_TOKENS], dtype=pl.FP32)
                 ffn_owned, _ = moe_sublayer(
@@ -528,17 +744,25 @@ def _dspark_drafter_stage(
                     draft_routed_output, draft_combine_arrived, ffn_input, ffn_owned, draft_pre_mix, ffn_post,
                     ffn_residual,
                     local_gate_inputs, local_gate_indices, local_gate_weights,
-                    local_tokens, rank, pl.cast(0, pl.INT32), layer + 1, ffn_reuse_deps, prior_round,
+                    local_tokens, rank, tp_rank, layer + 1, ffn_reuse_deps, prior_round,
                     False, False, DRAFT_MOE_TOKENS, route_payload, route_scales, source_mask,
-                    False, not idle and layer + 1 < DRAFT_LAYERS, pl.const(0, pl.INDEX),
+                    False, use_overlap and not idle and layer + 1 < DRAFT_LAYERS, pl.const(0, pl.INDEX),
                     local_experts=DRAFT_LOCAL_EXPERTS, top_k=DRAFT_TOPK,
                 )
                 if not idle:
-                    decode_local_tp_post(
-                        ffn_owned, attention_hidden, ffn_post, ffn_residual, ffn_post,
-                        draft_x_hc, x_mixed, local_tokens, True,
-                    )
-        if idle:
+                    if TP_SIZE == 1:
+                        decode_local_tp_post(
+                            ffn_owned, attention_hidden, ffn_post, ffn_residual, ffn_post,
+                            draft_x_hc, x_mixed, local_tokens, True,
+                        )
+                    else:
+                        prefill_ffn_restore(
+                            attention_hidden, ffn_owned, ffn_post, ffn_residual,
+                            draft_ffn_window, draft_ffn_arrived, x_mixed, draft_x_hc,
+                            group_base, tp_rank, local_tokens, layer + 1,
+                            prefill=False, local_b4=False,
+                        )
+        if (use_overlap or TP_SIZE == 2) and idle:
             with pl.at(
                 level=pl.Level.CORE_GROUP, name_hint="draft_idle_round_anchor",
                 deps=[prior_round[0]], allow_early_resolve=False,
@@ -548,11 +772,20 @@ def _dspark_drafter_stage(
         clear_moe_signals(
             draft_x_hc, draft_arrived, draft_data_arrived, draft_combine_arrived, (0, 0, 0), False,
         )
-        if not idle:
+        if TP_SIZE > 1 and not idle:
+            retire_prefill_signals(draft_x_hc, draft_output_arrived, group_base, tp_rank)
+            retire_prefill_signals(draft_x_hc, draft_ffn_arrived, group_base, tp_rank)
+        if local_tokens > 0:
             hc_head(draft_x_hc, draft_pre_mix, draft_hidden_out)
             normalized = pl.create_tensor([DRAFT_CAPACITY, D], dtype=pl.BF16)
             _final_norm(draft_hidden_out, draft_final_norm_weight, normalized)
-            _project_local_vocab_active(normalized, draft_lm_head_weight, draft_logits_out, local_tokens)
+            if TP_SIZE == 1:
+                _project_local_vocab_active(normalized, draft_lm_head_weight, draft_logits_out, local_tokens)
+            else:
+                _project_tp_vocab_active(
+                    normalized, draft_lm_head_weight, draft_logits_out,
+                    draft_logits_window, draft_logits_done, local_tokens, group_base, tp_rank,
+                )
 
 
 @pl.jit.inline(auto_scope=False)
@@ -877,11 +1110,15 @@ def l2_decode_fwd_dspark(
     draft_data_arrived: pld.DistributedTensor[[EP_SIZE, N_LOCAL_EXPERTS, SIGNAL_PAD], pl.INT32],
     draft_routed_output: pld.DistributedTensor[[TARGET_MOE_TOKENS * TARGET_TOPK, D], pl.BF16],
     draft_combine_arrived: pld.DistributedTensor[[EP_SIZE, N_LOCAL_EXPERTS, SIGNAL_PAD], pl.INT32],
-    # Retain the L2 window ABI. The TP1 drafter only communicates through the EP buffers above.
-    draft_output_window: pld.DistributedTensor[[DRAFT_CAPACITY, D], pl.BF16],
+    # Drafter TP reduction & TP2 vocab all-gather windows.
+    draft_output_window: pld.DistributedTensor[[DRAFT_CAPACITY, ATTN_PARTIAL_WIDTH], pl.BF16],
     draft_output_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     draft_ffn_window: pld.DistributedTensor[[DRAFT_CAPACITY, D], pl.BF16],
     draft_ffn_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
+    draft_logits_window: pld.DistributedTensor[[TP_LOGITS_WIN_ROWS, TP_LOGITS_WIN_COLS], pl.FP32],
+    draft_logits_done: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
+    target_logits_window: pld.DistributedTensor[[TP_LOGITS_WIN_ROWS, TP_LOGITS_WIN_COLS], pl.FP32],
+    target_logits_done: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     engram_req_ids: pld.DistributedTensor[[EP_SIZE, ENGRAM_CHUNK_IDS], pl.INT32],
     engram_out_win: pld.DistributedTensor[[EP_SIZE * ENGRAM_CHUNK_IDS, ENGRAM_HEAD_DIM], pl.BF16],
     engram_out_slots: pld.DistributedTensor[[EP_SIZE, ENGRAM_CHUNK_IDS], pl.INT32],
@@ -917,7 +1154,7 @@ def l2_decode_fwd_dspark(
     last_sampled: pl.Out[pl.Tensor[[DSPARK_MAX_REQS], pl.INT64]],
     rank: pl.Scalar[pl.INT32],
 ):
-    """Execute one full proposal-first greedy DSpark K=5 decode step on one TP1 rank."""
+    """Execute one full proposal-first greedy/stochastic DSpark K=5 decode step on one TP1/TP2 rank."""
     window_table.bind_dynamic(1, WINDOW_TABLE_DYN)
     c2a_index_block_table.bind_dynamic(1, C2A_TABLE_DYN)
     c1a_index_block_table.bind_dynamic(1, C1A_TABLE_DYN)
@@ -988,6 +1225,8 @@ def l2_decode_fwd_dspark(
         draft_final_norm_weight, draft_lm_head_weight,
         draft_recv_meta, draft_recv_x, draft_recv_weights, draft_arrived, draft_data_arrived,
         draft_routed_output, draft_combine_arrived,
+        draft_output_window, draft_output_arrived, draft_ffn_window, draft_ffn_arrived,
+        draft_logits_window, draft_logits_done,
         propose_num_tokens, rank, draft_hidden, draft_logits,
     )
     _batched_markov_stage(
@@ -1023,6 +1262,9 @@ def l2_decode_fwd_dspark(
     engram_clear_counts = pl.create_tensor([EP_SIZE], dtype=pl.INT32)
     engram_clear_counts_2d = pl.reshape(engram_clear_counts, [1, EP_SIZE])
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="a3_engram_clear_counts"):
+        if TP_SIZE > 1:
+            _draft_fence = pl.read(draft_x_hc, [0, 0, 0])
+            pl.write(draft_x_hc, [0, 0, 0], _draft_fence)
         pl.store(
             pl.tile.full([1, EP_SIZE], dtype=pl.INT32, value=TARGET_ACTIVE_MAX),
             [0, 0],
@@ -1081,10 +1323,13 @@ def l2_decode_fwd_dspark(
         output_window, output_arrived, ffn_window, ffn_arrived,
         tap_row_indices, target_hidden,
     )
-    retire_prefill_signals(target_result, output_arrived, rank, pl.cast(0, pl.INT32))
-    retire_prefill_signals(target_result, ffn_arrived, rank, pl.cast(0, pl.INT32))
+    group_base = rank // TP_SIZE * TP_SIZE
+    tp_rank = rank % TP_SIZE
+    if TP_SIZE > 1 and verify_active_tokens > 0:
+        retire_prefill_signals(target_result, output_arrived, group_base, tp_rank)
+        retire_prefill_signals(target_result, ffn_arrived, group_base, tp_rank)
 
-    # 4. Local TP1 target LM head + active-row greedy/stochastic rejection sampling.
+    # 4. Target TP1/TP2 LM head + active-row greedy/stochastic rejection sampling.
     target_sampled_ids = pl.create_tensor([TARGET_CAPACITY, SAMPLED_IDS_PAD], dtype=pl.INT32)
     if verify_active_tokens > 0:
         target_collapsed = pl.create_tensor([TARGET_CAPACITY, D], dtype=pl.BF16)
@@ -1092,9 +1337,15 @@ def l2_decode_fwd_dspark(
         target_logits = pl.create_tensor([TARGET_CAPACITY, VOCAB], dtype=pl.FP32)
         hc_head(target_result, encoder_pre_mix, target_collapsed)
         _final_norm(target_collapsed, final_norm_weight, target_normalized)
-        _project_local_vocab_active(
-            target_normalized, lm_head_weight, target_logits, verify_active_tokens
-        )
+        if TP_SIZE == 1:
+            _project_local_vocab_active(
+                target_normalized, lm_head_weight, target_logits, verify_active_tokens
+            )
+        else:
+            _project_tp_vocab_active(
+                target_normalized, lm_head_weight, target_logits,
+                target_logits_window, target_logits_done, verify_active_tokens, group_base, tp_rank,
+            )
         dspark_rejection_sample(
             target_logits, draft_ids, active_widths,
             sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds,
@@ -1271,7 +1522,14 @@ def l3_decode_fwd_dspark(
     accepted_counts: pl.Out[pl.Tensor[[EP_SIZE, DSPARK_MAX_REQS], pl.INT32]],
     last_sampled: pl.Out[pl.Tensor[[EP_SIZE, DSPARK_MAX_REQS], pl.INT64]],
 ):
-    """Dispatch fused DSpark K=5 decode across all 16 TP1/DP16/EP16 ranks in one L3 launch."""
+    """Dispatch fused DSpark K=5 decode across all 16 TP1/DP16 or TP2/DP8 (EP16) ranks in one L3 launch.
+
+    Supports ``TP_SIZE == 1`` with ``DECODE_CAPACITY in (16, 32)`` (2 or 4 request slots/DP) and
+    ``TP_SIZE == 2`` with ``DECODE_CAPACITY in (16, 32, 80)`` (2, 4, or 12 request slots/DP).
+    For ``TP_SIZE == 2``, both peers in a TP2 group must receive identical request slot mappings,
+    ``propose_num_tokens``, ``moe_num_tokens``, and ``attention_num_tokens`` so every TP collective
+    is entered or skipped symmetrically.
+    """
     window_table.bind_dynamic(2, WINDOW_TABLE_DYN)
     c2a_index_block_table.bind_dynamic(2, C2A_TABLE_DYN)
     c1a_index_block_table.bind_dynamic(2, C1A_TABLE_DYN)
@@ -1294,7 +1552,7 @@ def l3_decode_fwd_dspark(
     state_cache_pool.bind_dynamic(1, FWD_STATE_BLOCKS_DYN)
     draft_cache_flat.bind_dynamic(1, DRAFT_CACHE_ROWS_DYN)
 
-    # Target MoE + local TP1 comm buffers.
+    # Target MoE + TP1/TP2 comm buffers.
     recv_meta_buf = pld.alloc_window_buffer([META_ROWS, META_COLS], dtype=pl.INT32)
     recv_x_buf = pld.alloc_window_buffer([TARGET_ROUTED_RECV_ROWS, D], dtype=pl.INT8)
     recv_weights_buf = pld.alloc_window_buffer([TARGET_ROUTED_RECV_ROWS, AUX_WIDTH], dtype=pl.FP32)
@@ -1307,7 +1565,7 @@ def l3_decode_fwd_dspark(
     ffn_window_buf = pld.alloc_window_buffer([DECODE_CAPACITY, D], dtype=pl.BF16)
     ffn_arrived_buf = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
 
-    # Drafter MoE + local TP1 comm buffers (match target DistributedTensor shapes so moe.py shares one specialization).
+    # Drafter MoE + TP1/TP2 comm buffers (match target DistributedTensor shapes so moe.py shares one specialization).
     draft_recv_meta_buf = pld.alloc_window_buffer([EP_SIZE, N_LOCAL_EXPERTS], dtype=pl.INT32)
     draft_recv_x_buf = pld.alloc_window_buffer([TARGET_ROUTED_RECV_ROWS, D], dtype=pl.INT8)
     draft_recv_weights_buf = pld.alloc_window_buffer([TARGET_ROUTED_RECV_ROWS, AUX_WIDTH], dtype=pl.FP32)
@@ -1315,10 +1573,14 @@ def l3_decode_fwd_dspark(
     draft_data_arrived_buf = pld.alloc_window_buffer([EP_SIZE, N_LOCAL_EXPERTS, SIGNAL_PAD], dtype=pl.INT32)
     draft_routed_output_buf = pld.alloc_window_buffer([TARGET_MOE_TOKENS * TARGET_TOPK, D], dtype=pl.BF16)
     draft_combine_arrived_buf = pld.alloc_window_buffer([EP_SIZE, N_LOCAL_EXPERTS, SIGNAL_PAD], dtype=pl.INT32)
-    draft_output_window_buf = pld.alloc_window_buffer([DRAFT_CAPACITY, D], dtype=pl.BF16)
+    draft_output_window_buf = pld.alloc_window_buffer([DRAFT_CAPACITY, ATTN_PARTIAL_WIDTH], dtype=pl.BF16)
     draft_output_arrived_buf = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
     draft_ffn_window_buf = pld.alloc_window_buffer([DRAFT_CAPACITY, D], dtype=pl.BF16)
     draft_ffn_arrived_buf = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
+    draft_logits_window_buf = pld.alloc_window_buffer([TP_LOGITS_WIN_ROWS, TP_LOGITS_WIN_COLS], dtype=pl.FP32)
+    draft_logits_done_buf = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
+    target_logits_window_buf = pld.alloc_window_buffer([TP_LOGITS_WIN_ROWS, TP_LOGITS_WIN_COLS], dtype=pl.FP32)
+    target_logits_done_buf = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
     engram_req_ids_buf = pld.alloc_window_buffer([EP_SIZE, ENGRAM_CHUNK_IDS], dtype=pl.INT32)
     engram_out_win_buf = pld.alloc_window_buffer([EP_SIZE * ENGRAM_CHUNK_IDS, ENGRAM_HEAD_DIM], dtype=pl.BF16)
     engram_out_slots_buf = pld.alloc_window_buffer([EP_SIZE, ENGRAM_CHUNK_IDS], dtype=pl.INT32)
@@ -1350,10 +1612,18 @@ def l3_decode_fwd_dspark(
         draft_combine_arrived = pld.window(
             draft_combine_arrived_buf, [EP_SIZE, N_LOCAL_EXPERTS, SIGNAL_PAD], dtype=pl.INT32
         )
-        draft_output_window = pld.window(draft_output_window_buf, [DRAFT_CAPACITY, D], dtype=pl.BF16)
+        draft_output_window = pld.window(draft_output_window_buf, [DRAFT_CAPACITY, ATTN_PARTIAL_WIDTH], dtype=pl.BF16)
         draft_output_arrived = pld.window(draft_output_arrived_buf, [TP_SIZE, 1], dtype=pl.INT32)
         draft_ffn_window = pld.window(draft_ffn_window_buf, [DRAFT_CAPACITY, D], dtype=pl.BF16)
         draft_ffn_arrived = pld.window(draft_ffn_arrived_buf, [TP_SIZE, 1], dtype=pl.INT32)
+        draft_logits_window = pld.window(
+            draft_logits_window_buf, [TP_LOGITS_WIN_ROWS, TP_LOGITS_WIN_COLS], dtype=pl.FP32
+        )
+        draft_logits_done = pld.window(draft_logits_done_buf, [TP_SIZE, 1], dtype=pl.INT32)
+        target_logits_window = pld.window(
+            target_logits_window_buf, [TP_LOGITS_WIN_ROWS, TP_LOGITS_WIN_COLS], dtype=pl.FP32
+        )
+        target_logits_done = pld.window(target_logits_done_buf, [TP_SIZE, 1], dtype=pl.INT32)
         engram_req_ids = pld.window(engram_req_ids_buf, [EP_SIZE, ENGRAM_CHUNK_IDS], dtype=pl.INT32)
         engram_out_win = pld.window(engram_out_win_buf, [EP_SIZE * ENGRAM_CHUNK_IDS, ENGRAM_HEAD_DIM], dtype=pl.BF16)
         engram_out_slots = pld.window(engram_out_slots_buf, [EP_SIZE, ENGRAM_CHUNK_IDS], dtype=pl.INT32)
@@ -1408,6 +1678,7 @@ def l3_decode_fwd_dspark(
             draft_recv_meta, draft_recv_x, draft_recv_weights, draft_arrived, draft_data_arrived,
             draft_routed_output, draft_combine_arrived,
             draft_output_window, draft_output_arrived, draft_ffn_window, draft_ffn_arrived,
+            draft_logits_window, draft_logits_done, target_logits_window, target_logits_done,
             engram_req_ids, engram_out_win, engram_out_slots,
             engram_req_arrived, engram_resp_arrived, engram_done_arrived,
             state_tokens[rank], state_meta[rank],
