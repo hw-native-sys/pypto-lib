@@ -27,7 +27,7 @@ from .comm_mesh import (
     MESH_REDUCE_TILE, MESH_SIGNAL_ROWS, MESH_WINDOW_ROWS,
     _mesh_publish, _mesh_sum, _mesh_wait, clear_mesh_signals,
 )
-from .config import FLASH, T_PAD, TP_SIZE, VOCAB_PER_TP, D, T
+from .config import FLASH, HAS_OUTER_CALENDAR_HASH, T_PAD, TP_SIZE, VOCAB_PER_TP, D, T
 
 HC_MULT = FLASH.hc_mult
 HIDDEN_TILE = 640
@@ -98,6 +98,8 @@ def embed_rank(
     mix: pl.Out[pl.Tensor[[T_PAD, HC_MULT], pl.FP32]],
     rank: pl.Scalar[pl.INT32],
 ):
+    if HAS_OUTER_CALENDAR_HASH:
+        pl.system.set_outer_calendar_hash(0)
     tp_embedding(ids, table, hidden, mix, mesh_window, mesh_signal, rank, 1, T)
     anchor = pl.reshape(hidden, [T_PAD * HC_MULT * D])
     clear_mesh_signals(anchor, mesh_signal, MESH_SIGNAL_ROWS)
@@ -128,11 +130,17 @@ def golden_embed(tensors):
     tensors["mix"][:] = mix
 
 
+def embedding_case_ids(tp):
+    shard = FLASH.vocab_size // tp
+    middle = FLASH.vocab_size // 2
+    return torch.tensor([0, shard - 1, shard, middle, FLASH.vocab_size - 1, 0, middle - 1, middle + 1])[:T]
+
+
 def build_tensor_specs():
     from .validation import operator_specs
 
     ids = torch.zeros(T_PAD, dtype=torch.int64)
-    ids[:T] = torch.tensor([0, VOCAB_PER_TP - 1, VOCAB_PER_TP, FLASH.vocab_size // 2, FLASH.vocab_size - 1, 0])
+    ids[:T] = embedding_case_ids(TP_SIZE)
     return operator_specs(embed_test, {"ids": ids, "table": torch.randn})
 
 

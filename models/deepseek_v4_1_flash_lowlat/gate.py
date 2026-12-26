@@ -20,7 +20,7 @@ import pypto.language as pl
 import torch
 
 from .config import FLASH as M
-from .config import DECODE_MAX_TOKENS, MOE_TOKENS, N_EXPERTS, TARGET_ROUTE_SLOTS
+from .config import DECODE_MAX_TOKENS, HAS_OUTER_CALENDAR_HASH, MOE_TOKENS, N_EXPERTS, TARGET_ROUTE_SLOTS
 
 # model config
 T = MOE_TOKENS
@@ -599,6 +599,8 @@ def gate_select_test(
     draft_ids: pl.Out[pl.Tensor[[4, 3], pl.INT32]],
     draft_weights: pl.Out[pl.Tensor[[4, 3], pl.FP32]],
 ):
+    if HAS_OUTER_CALENDAR_HASH:
+        pl.system.set_outer_calendar_hash(0)
     target_ids, target_weights = _gate_select_routes(
         target_logits, target_bias, target_ids, target_weights, GATE_T_TILE, 6, 384, 384,
     )

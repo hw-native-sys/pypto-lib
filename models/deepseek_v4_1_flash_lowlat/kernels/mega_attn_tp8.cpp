@@ -18,12 +18,23 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     set_atomic_none();
     const int worker = get_block_idx(args);
     const int workers = get_block_num(args);
+    const int tokens = static_cast<int>(args[TOKENS]);
+    if (workers != 32 || tokens < 0 || tokens > 8) {
+        trap();
+        return;
+    }
 #if defined(__DAV_CUBE__)
-    cube(args, worker, workers, args[PRELOAD_MODE]);
+    if (dspark::WIDTH == 7 && tokens == 8)
+        attn_v2::standalone_cube<true>(args, worker, PARTS, PARTIAL, data<BF>(args, PARTIAL), 8);
+    else
+        attn_v2::standalone_cube<false>(args, worker, PARTS, PARTIAL, data<BF>(args, PARTIAL), tokens);
 #elif defined(__DAV_VEC__)
     set_mask_norm();
     set_vector_mask(-1, -1);
-    vector_project(args, worker, workers);
+    if (dspark::WIDTH == 7 && tokens == 8)
+        attn_v2::standalone_vector<true>(args, worker, PARTS, PARTIAL, COMPRESSED, COMPRESSED_INDICES, 8);
+    else
+        attn_v2::standalone_vector<false>(args, worker, PARTS, PARTIAL, COMPRESSED, COMPRESSED_INDICES, tokens);
 #endif
     pipe_barrier(PIPE_ALL);
 }

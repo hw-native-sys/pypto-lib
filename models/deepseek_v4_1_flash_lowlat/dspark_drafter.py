@@ -8,11 +8,16 @@
 # -----------------------------------------------------------------------------------------------------------
 """DeepSeek V4.1 DSpark projection, metadata, and three-layer drafter."""
 
+from pathlib import Path
+
 import pypto.language as pl
 import pypto.language.distributed as pld
+from pypto.runtime import pto_isa_include_dir
 
 from . import config as C
-from .comm_mesh import all_reduce_mesh_hc_post_collapse, mesh_local_buffers
+from .comm_mesh import (
+    MESH_DIRECT, MESH_REDUCE_TILE, MESH_ROW_GROUPS, all_reduce_mesh_hc_post_collapse, mesh_local_buffers,
+)
 from .config import (
     B_DYN,
     BLOCK_SIZE,
@@ -49,6 +54,7 @@ from .moe_tp import moe_tp
 from .qkv_proj_rope import qkv_quant
 from .rmsnorm import rms_norm
 from .routed_expert import DSPARK_MOE_WORKSPACE_BYTES, mega_dspark_moe_tp8
+from .target_layers import bind_reuse_weights
 from .tp_embedding import tp_embedding
 
 
@@ -68,6 +74,9 @@ O_LORA = FLASH.o_lora_rank
 O_GROUP_IN = FLASH.num_attention_heads * HEAD_DIM // FLASH.o_groups
 MX_GROUP = FLASH.weight_block_size[0]
 TOPK = DSPARK_NUM_EXPERTS_PER_TOK
+TP_SIZE = C.TP_SIZE
+DECODE_BATCH = C.DECODE_BATCH
+VOCAB = FLASH.vocab_size
 
 MAIN_IN = DSPARK_DRAFT_LAYERS * D
 DSPARK_WINDOW = FLASH.sliding_window
@@ -79,6 +88,124 @@ FUSE_DSPARK_TP8 = (
     and C.LOCAL_H == 8 and C.LOCAL_O_GROUPS == 1 and C.LOCAL_O_WIDTH == 1024
     and C.MOE_INTER_LOCAL == 288 and C.W2_K == 320 and C.DSPARK_SWA_INDEX_WIDTH == 192
 )
+_DSPARK_KERNELS_DIR = Path(__file__).resolve().parent / "kernels"
+GROUP_DRAFT = FUSE_DSPARK_TP8 and MESH_DIRECT
+EMBED_WORKERS = 32 if GROUP_DRAFT else 36
+_DSPARK_GROUP = _DSPARK_KERNELS_DIR / "mega_dspark_group_tp8.cpp"
+DRAFT_GROUP_BYTES = DSPARK_ATTN_WORKSPACE_BYTES + DSPARK_DRAFT_LAYERS * 16 * 8 if GROUP_DRAFT else 1
+
+
+@pl.jit.extern(
+    core_type="mixed", aic_source=_DSPARK_GROUP, aiv_source=_DSPARK_GROUP,
+    include_dirs=(pto_isa_include_dir(), C.DSPARK_INCLUDE_DIR), dual_aiv_dispatch=True,
+)
+def mega_dspark_group_tp8(
+    norm: pl.Tensor,
+    function: pl.Tensor,
+    scale: pl.Tensor,
+    base: pl.Tensor,
+    wqa: pl.Tensor,
+    sqa: pl.Tensor,
+    q_norm: pl.Tensor,
+    wqb: pl.Tensor,
+    sqb: pl.Tensor,
+    wkv: pl.Tensor,
+    skv: pl.Tensor,
+    kv_norm: pl.Tensor,
+    sink: pl.Tensor,
+    woa: pl.Tensor,
+    soa: pl.Tensor,
+    wob: pl.Tensor,
+    sob: pl.Tensor,
+    cosine: pl.Tensor,
+    sine: pl.Tensor,
+    slots: pl.Tensor,
+    indices: pl.Tensor,
+    window_cache: pl.InOut[pl.Tensor],
+    mesh_window: pl.InOut[pl.Tensor],
+    mesh_signal: pl.InOut[pl.Tensor],
+    partial: pl.InOut[pl.Tensor],
+    x_hc: pl.InOut[pl.Tensor],
+    pre_mix: pl.InOut[pl.Tensor],
+    attn_hc_mix: pl.InOut[pl.Tensor],
+    attn_workspace: pl.InOut[pl.Tensor],
+    moe_workspace: pl.InOut[pl.Tensor],
+    attention_hidden: pl.InOut[pl.Tensor],
+    moe_hc_mix: pl.InOut[pl.Tensor],
+    win_ctx: pl.Scalar[pl.INT64],
+    sig_ctx: pl.Scalar[pl.INT64],
+    rank: pl.Scalar[pl.INT32],
+    banks: pl.Scalar[pl.INT32],
+):
+    """Run three draft attention and expert pairs in one mixed task."""
+    ...
+
+
+_DSPARK_CTX_SOURCE = _DSPARK_KERNELS_DIR / "mega_dspark_context_kv_tp8.cpp"
+DSPARK_CTX_WS_BYTES = 551424
+
+
+@pl.jit.extern(
+    core_type="mixed", aic_source=_DSPARK_CTX_SOURCE, aiv_source=_DSPARK_CTX_SOURCE,
+    include_dirs=(pto_isa_include_dir(), C.DSPARK_INCLUDE_DIR),
+)
+def mega_dspark_ctx_group_tp8(
+    main_proj_weight: pl.Tensor,
+    main_proj_scale: pl.Tensor,
+    wkv: pl.Tensor,
+    wkv_scale: pl.Tensor,
+    main_norm_weight: pl.Tensor,
+    unused_in5: pl.Tensor,
+    unused_in6: pl.Tensor,
+    ws: pl.InOut[pl.Tensor],
+    tokens: pl.Scalar[pl.INT32],
+    bank_size: pl.Scalar[pl.INT32],
+    mode: pl.Scalar[pl.INT32],
+):
+    """Project the three captured taps, normalize them and prepare all three layers' KV rows."""
+    ...
+
+
+@pl.jit.extern(
+    core_type="aic",
+    source=_DSPARK_CTX_SOURCE,
+    include_dirs=(pto_isa_include_dir(), _DSPARK_KERNELS_DIR),
+)
+def mega_dspark_ctx_aic_tp8(
+    main_proj_weight: pl.Tensor,
+    main_proj_scale: pl.Tensor,
+    wkv: pl.Tensor,
+    wkv_scale: pl.Tensor,
+    unused_in4: pl.Tensor,
+    unused_in5: pl.Tensor,
+    unused_in6: pl.Tensor,
+    ws: pl.InOut[pl.Tensor],
+    tokens: pl.Scalar[pl.INT32],
+    bank_size: pl.Scalar[pl.INT32],
+    mode: pl.Scalar[pl.INT32],
+):
+    pass
+
+
+@pl.jit.extern(
+    core_type="aiv",
+    source=_DSPARK_CTX_SOURCE,
+    include_dirs=(pto_isa_include_dir(), _DSPARK_KERNELS_DIR),
+)
+def mega_dspark_ctx_aiv_tp8(
+    target_hidden: pl.Tensor,
+    main_norm_weight: pl.Tensor,
+    kv_norm_weight: pl.Tensor,
+    context_rope_cos: pl.Tensor,
+    context_rope_sin: pl.Tensor,
+    context_slots: pl.Tensor,
+    window_cache: pl.InOut[pl.Tensor],
+    ws: pl.InOut[pl.Tensor],
+    tokens: pl.Scalar[pl.INT32],
+    bank_size: pl.Scalar[pl.INT32],
+    mode: pl.Scalar[pl.INT32],
+):
+    pass
 
 
 @pl.jit.inline(auto_scope=False)
@@ -92,7 +219,7 @@ def dspark_proj(
 ):
     payload = pl.create_tensor([16, MAIN_IN], dtype=pl.FP8E4M3FN)
     scales = pl.create_tensor([1, 16 * (MAIN_IN // 32)], dtype=pl.FP8E8M0)
-    for block in pl.spmd(MAIN_IN // 256, name_hint="dspark_quant"):
+    for block in pl.spmd(MAIN_IN // 256, name_hint="dspark_quant", deps=[proj_after]):
         column = block * 256
         tile = pl.load(target_hidden, [0, column], [16, 256], valid_shape=[num_tokens, 256])
         padded = pl.set_validshape(pl.fillpad(tile, pad_value=pl.PadValue.zero), 16, 256)
@@ -107,6 +234,79 @@ def dspark_proj(
         )
         pl.store(acc, [0, block * 160], projected)
     return projected
+
+
+@pl.jit.inline(auto_scope=False)
+def _build_draft_row_meta(
+    row_valid: pl.Scalar[pl.BOOL],
+    first: pl.Scalar[pl.INT32],
+    table_blocks: pl.Scalar[pl.INDEX],
+    layer: pl.Scalar[pl.INDEX],
+    request: pl.Scalar[pl.INDEX],
+    row: pl.Scalar[pl.INDEX],
+    block_tables: pl.Tensor[[DSPARK_DRAFT_LAYERS, B_DYN, TABLE_DYN], pl.INT32],
+    padded_slots: pl.Tensor[[DSPARK_DRAFT_LAYERS, MOE_TOKENS], pl.INT64],
+    flat_indices: pl.Tensor,
+    query_rope_cos: pl.Tensor[[DSPARK_QUERY_T_DYN, ROPE_DIM // 2], pl.FP32],
+    query_rope_sin: pl.Tensor[[DSPARK_QUERY_T_DYN, ROPE_DIM // 2], pl.FP32],
+    rope_cos: pl.Tensor[[MOE_TOKENS, ROPE_DIM // 2], pl.FP32],
+    rope_sin: pl.Tensor[[MOE_TOKENS, ROPE_DIM // 2], pl.FP32],
+    rope_limit: pl.Scalar[pl.INDEX],
+):
+    buffer = pl.tile.full([1, DSPARK_SWA_INDEX_WIDTH], dtype=pl.INT32, value=-1)
+    buffer = pl.tile.move(buffer, target_memory=pl.Mem.Vec)
+    indices = pl.reshape(buffer, [DSPARK_SWA_INDEX_WIDTH])
+    if row_valid:
+        prefix = pl.max(first - DSPARK_WINDOW, 0)
+        visible = first - prefix + DSPARK_QUERY_WIDTH
+        first_page = prefix // BLOCK_SIZE
+        page_count = (first + DSPARK_QUERY_WIDTH - 1) // BLOCK_SIZE - first_page + 1
+        pages = pl.create_tile([1, 8], dtype=pl.INT32, target_memory=pl.Mem.Vec)
+        for offset in pl.range(page_count):
+            page = (first_page + offset) % table_blocks
+            physical = pl.read(block_tables, [layer, request, page])
+            pl.tile.write(pages, [0, offset], physical)
+        page_table = pl.reshape(pages, [8])
+        prefix_u = pl.cast(prefix, pl.UINT32)
+        visible_u = pl.cast(visible, pl.UINT32)
+        first_page_u = pl.cast(first_page, pl.UINT32)
+        with pl.reg_scope():
+            r_full = pl.reg.full_mask(lanes=64)
+            r_lane = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
+            r_low = pl.reg.broadcast(BLOCK_SIZE - 1, lanes=64, dtype=pl.UINT32)
+            r_first_page = pl.reg.broadcast(first_page_u, lanes=64, dtype=pl.UINT32)
+            r_empty = pl.reg.broadcast(-1, lanes=64, dtype=pl.INT32)
+            for segment in pl.hardware_loop(DSPARK_SWA_INDEX_WIDTH // 64):
+                r_column = pl.reg.adds(r_lane, pl.cast(segment * 64, pl.UINT32), r_full)
+                r_position = pl.reg.adds(r_column, prefix_u, r_full)
+                r_page = pl.reg.shift_rights(r_position, 7, r_full)
+                r_page = pl.reg.sub(r_page, r_first_page, r_full)
+                r_valid = pl.reg.compares(r_column, visible_u, r_full, predicate="lt")
+                r_physical = pl.reg.gather(page_table, r_page, r_valid)
+                r_base = pl.reg.muls(r_physical, BLOCK_SIZE, r_full)
+                r_offset_u = pl.reg.bitwise_and(r_position, r_low, r_full)
+                r_offset_i = pl.reg.interpret_cast(r_offset_u, dtype=pl.INT32)
+                r_slot = pl.reg.add(r_base, r_offset_i, r_full)
+                r_result = pl.reg.select(r_valid, r_slot, r_empty)
+                _written = pl.reg.store(indices, segment * 64, r_result)
+    slot = pl.cast(-1, pl.INT64)
+    if row_valid:
+        position = first + row % DSPARK_QUERY_WIDTH
+        page = position // BLOCK_SIZE % table_blocks
+        physical = pl.read(block_tables, [layer, request, page])
+        slot = pl.cast(physical * BLOCK_SIZE + position % BLOCK_SIZE, pl.INT64)
+    slot_tile = pl.tile.create([1, 4], pl.INT64)
+    pl.tile.write(slot_tile, [0, 0], slot)
+    pl.store(pl.set_validshape(slot_tile, 1, 1), [layer, row], padded_slots)
+    pl.store(pl.reshape(indices, [1, DSPARK_SWA_INDEX_WIDTH]), [layer * MOE_TOKENS + row, 0], flat_indices)
+    if layer == 0:
+        cos = pl.full([1, ROPE_DIM // 2], dtype=pl.FP32, value=0.0)
+        sin = pl.full([1, ROPE_DIM // 2], dtype=pl.FP32, value=0.0)
+        if row < rope_limit:
+            cos = query_rope_cos[row : row + 1, :]
+            sin = query_rope_sin[row : row + 1, :]
+        rope_cos[row : row + 1, :] = cos
+        rope_sin[row : row + 1, :] = sin
 
 
 @pl.jit.inline(auto_scope=False)
@@ -134,70 +334,144 @@ def dspark_metadata(
         first = pl.cast(0, pl.INT32)
         if request < batch:
             first = pl.read(first_query_positions, [request])
-        buffer = pl.tile.full([1, DSPARK_SWA_INDEX_WIDTH], dtype=pl.INT32, value=-1)
-        buffer = pl.tile.move(buffer, target_memory=pl.Mem.Vec)
-        indices = pl.reshape(buffer, [DSPARK_SWA_INDEX_WIDTH])
-        if first > 0 and table_blocks >= MIN_DRAFT_TABLE_PAGES:
-            prefix = pl.max(first - DSPARK_WINDOW, 0)
-            visible = first - prefix + DSPARK_QUERY_WIDTH
-            first_page = prefix // BLOCK_SIZE
-            page_count = (first + DSPARK_QUERY_WIDTH - 1) // BLOCK_SIZE - first_page + 1
-            pages = pl.create_tile([1, 8], dtype=pl.INT32, target_memory=pl.Mem.Vec)
-            for offset in pl.range(page_count):
-                page = (first_page + offset) % table_blocks
-                physical = pl.read(block_tables, [layer, request, page])
-                pl.tile.write(pages, [0, offset], physical)
-            page_table = pl.reshape(pages, [8])
-            prefix_u = pl.cast(prefix, pl.UINT32)
-            visible_u = pl.cast(visible, pl.UINT32)
-            first_page_u = pl.cast(first_page, pl.UINT32)
-            with pl.reg_scope():
-                r_full = pl.reg.full_mask(lanes=64)
-                r_lane = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
-                r_low = pl.reg.broadcast(BLOCK_SIZE - 1, lanes=64, dtype=pl.UINT32)
-                r_first_page = pl.reg.broadcast(first_page_u, lanes=64, dtype=pl.UINT32)
-                r_empty = pl.reg.broadcast(-1, lanes=64, dtype=pl.INT32)
-                for segment in pl.hardware_loop(DSPARK_SWA_INDEX_WIDTH // 64):
-                    r_column = pl.reg.adds(r_lane, pl.cast(segment * 64, pl.UINT32), r_full)
-                    r_position = pl.reg.adds(r_column, prefix_u, r_full)
-                    r_page = pl.reg.shift_rights(r_position, 7, r_full)
-                    r_page = pl.reg.sub(r_page, r_first_page, r_full)
-                    r_valid = pl.reg.compares(r_column, visible_u, r_full, predicate="lt")
-                    r_physical = pl.reg.gather(page_table, r_page, r_valid)
-                    r_base = pl.reg.muls(r_physical, BLOCK_SIZE, r_full)
-                    r_offset_u = pl.reg.bitwise_and(r_position, r_low, r_full)
-                    r_offset_i = pl.reg.interpret_cast(r_offset_u, dtype=pl.INT32)
-                    r_slot = pl.reg.add(r_base, r_offset_i, r_full)
-                    r_result = pl.reg.select(r_valid, r_slot, r_empty)
-                    _written = pl.reg.store(indices, segment * 64, r_result)
-        slot = pl.cast(-1, pl.INT64)
-        if first > 0 and table_blocks >= MIN_DRAFT_TABLE_PAGES:
-            position = first + row % DSPARK_QUERY_WIDTH
-            page = position // BLOCK_SIZE % table_blocks
-            physical = pl.read(block_tables, [layer, request, page])
-            slot = pl.cast(physical * BLOCK_SIZE + position % BLOCK_SIZE, pl.INT64)
-        slot_tile = pl.tile.create([1, 4], pl.INT64)
-        pl.tile.write(slot_tile, [0, 0], slot)
-        pl.store(pl.set_validshape(slot_tile, 1, 1), [layer, row], padded_slots)
-        index_row = pl.reshape(indices, [1, DSPARK_SWA_INDEX_WIDTH])
-        pl.store(index_row, [layer * MOE_TOKENS + row, 0], flat_indices)
+        row_valid = first > 0 and table_blocks >= MIN_DRAFT_TABLE_PAGES
+        _build_draft_row_meta(
+            row_valid, first, table_blocks, layer, request, row,
+            block_tables, padded_slots, flat_indices,
+            query_rope_cos, query_rope_sin, rope_cos, rope_sin, batch * DSPARK_QUERY_WIDTH,
+        )
         if layer == 0:
             token = pl.cast(0, pl.INT64)
-            if first > 0 and table_blocks >= MIN_DRAFT_TABLE_PAGES:
+            if row_valid:
                 token = pl.cast(DSPARK_NOISE_TOKEN_ID, pl.INT64)
                 if row % DSPARK_QUERY_WIDTH == 0:
                     token = pl.read(anchor_ids, [request])
             token_tile = pl.tile.create([1, 4], pl.INT64)
             pl.tile.write(token_tile, [0, 0], token)
             pl.store(pl.set_validshape(token_tile, 1, 1), [0, row], flat_padded_ids)
-            cos = pl.full([1, ROPE_DIM // 2], dtype=pl.FP32, value=0.0)
-            sin = pl.full([1, ROPE_DIM // 2], dtype=pl.FP32, value=0.0)
-            if row < batch * DSPARK_QUERY_WIDTH:
-                cos = query_rope_cos[row : row + 1, :]
-                sin = query_rope_sin[row : row + 1, :]
-            rope_cos[row : row + 1, :] = cos
-            rope_sin[row : row + 1, :] = sin
     return padded_ids, padded_slots, padded_indices, rope_cos, rope_sin
+
+
+@pl.jit.inline(auto_scope=False)
+def dspark_metadata_and_embed_tp8(
+    anchor_ids: pl.Tensor[[B_DYN], pl.INT64],
+    first_query_positions: pl.Tensor[[B_DYN], pl.INT32],
+    block_tables: pl.Tensor[[DSPARK_DRAFT_LAYERS, B_DYN, TABLE_DYN], pl.INT32],
+    query_rope_cos: pl.Tensor[[DSPARK_QUERY_T_DYN, ROPE_DIM // 2], pl.FP32],
+    query_rope_sin: pl.Tensor[[DSPARK_QUERY_T_DYN, ROPE_DIM // 2], pl.FP32],
+    embed_weight: pl.Tensor[[VOCAB_PER_TP, D], pl.BF16],
+    padded_slots: pl.Tensor[[DSPARK_DRAFT_LAYERS, MOE_TOKENS], pl.INT64],
+    padded_indices: pl.Tensor[[DSPARK_DRAFT_LAYERS, MOE_TOKENS, DSPARK_SWA_INDEX_WIDTH], pl.INT32],
+    rope_cos: pl.Tensor[[MOE_TOKENS, ROPE_DIM // 2], pl.FP32],
+    rope_sin: pl.Tensor[[MOE_TOKENS, ROPE_DIM // 2], pl.FP32],
+    x_hc: pl.Tensor[[MOE_TOKENS, HC_MULT, D], pl.FP32],
+    pre_mix: pl.Tensor[[MOE_TOKENS, HC_MULT], pl.FP32],
+    attention_hidden: pl.Tensor[[MOE_TOKENS, HC_MULT, D], pl.FP32],
+    mesh_window: pld.DistributedTensor,
+    mesh_signal: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INT32],
+    epoch: pl.Scalar[pl.INT32],
+):
+    """Publish draft metadata, embeddings and padded HC rows in one TP8 task."""
+    table_blocks = pl.tensor.dim(block_tables, 2)
+    flat_indices = pl.reshape(padded_indices, [DSPARK_DRAFT_LAYERS * MOE_TOKENS, DSPARK_SWA_INDEX_WIDTH])
+    flat_x = pl.reshape(x_hc, [MOE_TOKENS * HC_MULT, D])
+    flat_hidden = pl.reshape(attention_hidden, [MOE_TOKENS * HC_MULT, D])
+    bank = pl.cast((epoch - 1) % 2, pl.INDEX)
+    lane = bank * (TP_SIZE * T_PAD)
+    expected = pl.cast(((epoch + 1) // 2) * (TP_SIZE - 1), pl.INT32)
+    # Reserve 32 lanes for the independent context task on K7.
+    with pl.spmd(EMBED_WORKERS, name_hint="dspark_prolog_embed"):
+        v = pl.tile.get_block_idx()
+        first = pl.read(first_query_positions, [0])
+        valid = first > 0 and table_blocks >= MIN_DRAFT_TABLE_PAGES
+        if v < TP_SIZE - 1:
+            peer = v
+            if v >= rank:
+                peer = v + 1
+            id0 = pl.cast(0, pl.INT64)
+            id1 = pl.cast(0, pl.INT64)
+            if valid:
+                id0 = pl.read(anchor_ids, [0])
+                id1 = pl.cast(DSPARK_NOISE_TOKEN_ID, pl.INT64)
+            my_row = lane + pl.cast(rank, pl.INDEX) * T_PAD
+            local0 = id0 - pl.cast(rank, pl.INT64) * VOCAB_PER_TP
+            if id0 >= 0 and local0 >= 0 and local0 < VOCAB_PER_TP:
+                pld.tensor.put(
+                    dst=mesh_window, peer=peer, src=embed_weight,
+                    dst_offsets=[my_row, 0], src_offsets=[pl.cast(local0, pl.INDEX), 0],
+                    shape=[1, D], chunk_rows=1, chunk_cols=2560,
+                )
+            local1 = id1 - pl.cast(rank, pl.INT64) * VOCAB_PER_TP
+            if id1 >= 0 and local1 >= 0 and local1 < VOCAB_PER_TP:
+                pld.tensor.put(
+                    dst=mesh_window, peer=peer, src=embed_weight,
+                    dst_offsets=[my_row + 1, 0], src_offsets=[pl.cast(local1, pl.INDEX), 0],
+                    shape=[1, D], chunk_rows=1, chunk_cols=2560,
+                )
+            for idx_g in pl.unroll(MESH_ROW_GROUPS):
+                pld.system.notify(
+                    target=mesh_signal, peer=peer, offsets=[bank * MESH_ROW_GROUPS + idx_g, 0],
+                    value=1, op=pld.NotifyOp.AtomicAdd,
+                )
+        elif v < 16:
+            for work in pl.range(v - (TP_SIZE - 1), MOE_TOKENS * DSPARK_DRAFT_LAYERS, 16 - (TP_SIZE - 1)):
+                layer = work % DSPARK_DRAFT_LAYERS
+                row = work // DSPARK_DRAFT_LAYERS
+                request = row // DSPARK_QUERY_WIDTH
+                _build_draft_row_meta(
+                    request == 0 and valid, first, table_blocks, layer, pl.cast(0, pl.INDEX), row,
+                    block_tables, padded_slots, flat_indices,
+                    query_rope_cos, query_rope_sin, rope_cos, rope_sin, DSPARK_QUERY_WIDTH,
+                )
+        else:
+            packer = v - 16
+            id0 = pl.cast(0, pl.INT64)
+            id1 = pl.cast(0, pl.INT64)
+            if valid:
+                id0 = pl.read(anchor_ids, [0])
+                id1 = pl.cast(DSPARK_NOISE_TOKEN_ID, pl.INT64)
+            owner0 = pl.cast(-1, pl.INT32)
+            if id0 >= 0 and id0 < VOCAB:
+                owner0 = pl.cast(id0 // VOCAB_PER_TP, pl.INT32)
+            owner1 = pl.cast(-1, pl.INT32)
+            if id1 >= 0 and id1 < VOCAB:
+                owner1 = pl.cast(id1 // VOCAB_PER_TP, pl.INT32)
+            pld.system.wait(
+                signal=mesh_signal, offsets=[bank * MESH_ROW_GROUPS + MESH_ROW_GROUPS - 1, 0],
+                expected=expected, cmp=pld.WaitCmp.Ge,
+            )
+            zero_pad = pl.tile.full([(MOE_TOKENS - DRAFT_T) * HC_MULT, MESH_REDUCE_TILE], dtype=pl.FP32, value=0.0)
+            for strip in pl.range(packer, D // MESH_REDUCE_TILE, EMBED_WORKERS - 16):
+                d0 = strip * MESH_REDUCE_TILE
+                row0_bf = pl.tile.full([1, MESH_REDUCE_TILE], dtype=pl.BF16, value=0.0)
+                if owner0 == rank:
+                    local0_idx = pl.cast(id0 - pl.cast(rank, pl.INT64) * VOCAB_PER_TP, pl.INDEX)
+                    row0_bf = pl.load(embed_weight, [local0_idx, d0], [1, MESH_REDUCE_TILE])
+                elif owner0 >= 0:
+                    row0_bf = pl.load(mesh_window, [lane + pl.cast(owner0, pl.INDEX) * T_PAD, d0], [1, MESH_REDUCE_TILE])
+                row1_bf = pl.tile.full([1, MESH_REDUCE_TILE], dtype=pl.BF16, value=0.0)
+                if owner1 == rank:
+                    local1_idx = pl.cast(id1 - pl.cast(rank, pl.INT64) * VOCAB_PER_TP, pl.INDEX)
+                    row1_bf = pl.load(embed_weight, [local1_idx, d0], [1, MESH_REDUCE_TILE])
+                elif owner1 >= 0:
+                    row1_bf = pl.load(mesh_window, [lane + pl.cast(owner1, pl.INDEX) * T_PAD + 1, d0], [1, MESH_REDUCE_TILE])
+                row0_f32 = pl.cast(row0_bf, pl.FP32)
+                row1_f32 = pl.cast(row1_bf, pl.FP32)
+                anchor_rows = pl.tile.full([HC_MULT, MESH_REDUCE_TILE], dtype=pl.FP32, value=0.0)
+                noise_rows = pl.tile.full([(DRAFT_T - 1) * HC_MULT, MESH_REDUCE_TILE], dtype=pl.FP32, value=0.0)
+                anchor_rows = pl.tile.col_expand(anchor_rows, row0_f32)
+                noise_rows = pl.tile.col_expand(noise_rows, row1_f32)
+                pl.store(anchor_rows, [0, d0], flat_x)
+                pl.store(noise_rows, [HC_MULT, d0], flat_x)
+                pl.store(zero_pad, [DRAFT_T * HC_MULT, d0], flat_x)
+                pl.store(zero_pad, [DRAFT_T * HC_MULT, d0], flat_hidden)
+            if packer == 0:
+                mix = pl.tile.full([1, 8], dtype=pl.FP32, value=0.0)
+                pl.write(mix, [0, 0], pl.cast(1.0, pl.FP32))
+                row_mix = pl.set_validshape(mix, 1, HC_MULT)
+                for r in pl.range(MOE_TOKENS):
+                    pl.store(row_mix, [r, 0], pre_mix)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -258,6 +532,7 @@ def dspark_drafter(
     mesh_signal: pld.DistributedTensor,
     rank: pl.Scalar[pl.INT32],
     proj_after: pl.Scalar[pl.TASK_ID],
+    defer_final_mesh: pl.constexpr = False,
 ):
     """Compose three draft layers and publish their final HC state and coefficients."""
     target_hidden.bind_dynamic(0, T_DYN)
@@ -275,146 +550,189 @@ def dspark_drafter(
     block_tables.bind_dynamic(2, TABLE_DYN)
     window_cache.bind_dynamic(1, C.ORI_BLOCKS_DYN)
     context_tokens = pl.tensor.dim(target_hidden, 0)
-    main_x = pl.create_tensor([context_tokens, D], dtype=pl.BF16)
-    projected = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
-    dspark_proj(target_hidden, main_proj_weight, main_proj_scale, projected, context_tokens, proj_after)
-    rms_norm(projected, main_norm_weight, main_x, context_tokens, width=D, zero_tail=False)
+    draft_workspace = pl.create_tensor([DRAFT_GROUP_BYTES], dtype=pl.UINT8)
+    if GROUP_DRAFT and defer_final_mesh:
+        with pl.spmd(DSPARK_DRAFT_LAYERS, name_hint="bind_draft_weights"):
+            bind_reuse_weights(
+                ffn_norm_weight, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, gate_weight, correction_bias,
+                routed_w13, routed_w13_scale, routed_w2, routed_w2_scale,
+                shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
+                draft_workspace, DRAFT_WEIGHT_BANK_SIZE, DSPARK_ATTN_WORKSPACE_BYTES,
+            )
+    if FUSE_DSPARK_TP8 and DECODE_BATCH == 1:
+        # Split pure-unit Path B: pure-AIC main_proj (32 Cubes) & 3-layer kv_proj (24 Cubes) overlap
+        # 100% with Path A AIVs (accept_state/accept_rows/dspark_prolog_embed). Pass ready placeholders
+        # for context_rope/slots/window_cache on modes 0 and 1 so DAG never stalls Path B on decode_accept.
+        ctx_ws = pl.create_tensor([DSPARK_CTX_WS_BYTES], dtype=pl.UINT8)
+        dummy_win = pl.create_tensor([1], dtype=pl.UINT8)
+        ctx_tokens_i32 = pl.cast(context_tokens, pl.INT32)
+        bank_i32 = pl.cast(DRAFT_WEIGHT_BANK_SIZE, pl.INT32)
+        # Quantize target_hidden as soon as L37-L39 capture finishes (no HBM contention with LM head);
+        # keep main_proj gated on proj_after so it never competes with Target LM head's HBM-bound Cubes.
+        with pl.spmd(40, name_hint="dspark_ctx_quant"):
+            mega_dspark_ctx_aiv_tp8(
+                target_hidden, main_norm_weight, kv_norm_weight,
+                main_norm_weight, main_norm_weight, main_norm_weight,
+                dummy_win, ctx_ws, ctx_tokens_i32, bank_i32, 0,
+            )
+        if GROUP_DRAFT:
+            with pl.spmd(32, name_hint="dspark_ctx_group", deps=[proj_after], sync_start=True):
+                mega_dspark_ctx_group_tp8(
+                    main_proj_weight, main_proj_scale, wkv, wkv_scale,
+                    main_norm_weight, main_norm_weight, main_norm_weight,
+                    ctx_ws, ctx_tokens_i32, bank_i32, 2,
+                )
+        else:
+            with pl.spmd(32, name_hint="dspark_ctx_main_proj", deps=[proj_after]):
+                mega_dspark_ctx_aic_tp8(
+                    main_proj_weight, main_proj_scale, wkv, wkv_scale,
+                    main_norm_weight, main_norm_weight, main_norm_weight,
+                    ctx_ws, ctx_tokens_i32, bank_i32, 0,
+                )
+            with pl.spmd(8, name_hint="dspark_ctx_rms_norm"):
+                mega_dspark_ctx_aiv_tp8(
+                    target_hidden, main_norm_weight, kv_norm_weight,
+                    main_norm_weight, main_norm_weight, main_norm_weight,
+                    dummy_win, ctx_ws, ctx_tokens_i32, bank_i32, 1,
+                )
+            with pl.spmd(24, name_hint="dspark_ctx_kv_proj3"):
+                mega_dspark_ctx_aic_tp8(
+                    main_proj_weight, main_proj_scale, wkv, wkv_scale,
+                    main_norm_weight, main_norm_weight, main_norm_weight,
+                    ctx_ws, ctx_tokens_i32, bank_i32, 1,
+                )
+        with pl.spmd(24, name_hint="dspark_ctx_win_pub3"):
+            mega_dspark_ctx_aiv_tp8(
+                target_hidden, main_norm_weight, kv_norm_weight,
+                context_rope_cos, context_rope_sin, context_slots,
+                window_cache, ctx_ws, ctx_tokens_i32, bank_i32, 3,
+            )
+    else:
+        main_x = pl.create_tensor([context_tokens, D], dtype=pl.BF16)
+        projected = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
+        dspark_proj(target_hidden, main_proj_weight, main_proj_scale, projected, context_tokens, proj_after)
+        rms_norm(projected, main_norm_weight, main_x, context_tokens, width=D, zero_tail=False)
 
-    context_payload, context_scales = qkv_quant(main_x, context_tokens)
-    for layer in pl.range(DSPARK_DRAFT_LAYERS):
-        weight_layer = layer % DRAFT_WEIGHT_BANK_SIZE
-        layer_wkv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0] = wkv_scale[weight_layer]
-        dspark_context_kv(
-            context_payload, context_scales,
-            wkv[weight_layer], layer_wkv_scale, kv_norm_weight[weight_layer],
-            context_rope_cos, context_rope_sin,
-            context_slots[layer], window_cache[layer],
-            context_tokens,
-        )
+        context_payload, context_scales = qkv_quant(main_x, context_tokens)
+        for layer in pl.range(DSPARK_DRAFT_LAYERS):
+            weight_layer = layer % DRAFT_WEIGHT_BANK_SIZE
+            layer_wkv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0] = wkv_scale[weight_layer]
+            dspark_context_kv(
+                context_payload, context_scales,
+                wkv[weight_layer], layer_wkv_scale, kv_norm_weight[weight_layer],
+                context_rope_cos, context_rope_sin,
+                context_slots[layer], window_cache[layer],
+                context_tokens,
+            )
 
     # MOE_TOKENS must cover batch * DSPARK_QUERY_WIDTH query rows.
-    padded_ids = pl.create_tensor([MOE_TOKENS], dtype=pl.INT64)
     padded_slots = pl.create_tensor([DSPARK_DRAFT_LAYERS, MOE_TOKENS], dtype=pl.INT64)
     padded_indices = pl.create_tensor([DSPARK_DRAFT_LAYERS, MOE_TOKENS, DSPARK_SWA_INDEX_WIDTH], dtype=pl.INT32)
     rope_cos = pl.create_tensor([MOE_TOKENS, ROPE_DIM // 2], dtype=pl.FP32)
     rope_sin = pl.create_tensor([MOE_TOKENS, ROPE_DIM // 2], dtype=pl.FP32)
     pre_mix = pl.reshape(draft_pre_mix, [MOE_TOKENS, HC_MULT])
-    dspark_metadata(
-        anchor_ids, first_query_positions, block_tables, query_rope_cos, query_rope_sin,
-        padded_ids, padded_slots, padded_indices, rope_cos, rope_sin,
-    )
     x_hc = pl.reshape(draft_x_hc, [MOE_TOKENS, HC_MULT, D])
-    tp_embedding(padded_ids, embedding_weight, x_hc, pre_mix,
-                 mesh_window, mesh_signal, rank, 82, DRAFT_T)
+    attention_hidden = pl.create_tensor([MOE_TOKENS, HC_MULT, D], dtype=pl.FP32)
+    if FUSE_DSPARK_TP8 and DECODE_BATCH == 1:
+        dspark_metadata_and_embed_tp8(
+            anchor_ids, first_query_positions, block_tables, query_rope_cos, query_rope_sin,
+            embedding_weight, padded_slots, padded_indices, rope_cos, rope_sin,
+            x_hc, pre_mix, attention_hidden, mesh_window, mesh_signal, rank, 82,
+        )
+    else:
+        padded_ids = pl.create_tensor([MOE_TOKENS], dtype=pl.INT64)
+        dspark_metadata(
+            anchor_ids, first_query_positions, block_tables, query_rope_cos, query_rope_sin,
+            padded_ids, padded_slots, padded_indices, rope_cos, rope_sin,
+        )
+        tp_embedding(padded_ids, embedding_weight, x_hc, pre_mix,
+                     mesh_window, mesh_signal, rank, 82, DRAFT_T)
 
     batch = pl.tensor.dim(num_sampled, 0)
-    attention_hidden = pl.create_tensor([MOE_TOKENS, HC_MULT, D], dtype=pl.FP32)
-    clear_hc_padding(attention_hidden, DRAFT_T)
     if FUSE_DSPARK_TP8:
+        if DECODE_BATCH != 1:
+            clear_hc_padding(attention_hidden, DRAFT_T)
         win_ctx = pld.get_comm_ctx(mesh_window)
         sig_ctx = pld.get_comm_ctx(mesh_signal)
-        layer0_x_hc = pl.create_tensor([MOE_TOKENS, HC_MULT, D], dtype=pl.FP32)
         partial_bf16 = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
         attn_hc_mix = pl.create_tensor([6 * T_PAD, HC_MULT], dtype=pl.FP32)
         moe_hc_mix = pl.create_tensor([6 * T_PAD, HC_MULT], dtype=pl.FP32)
-        attn_workspace = pl.create_tensor([DSPARK_ATTN_WORKSPACE_BYTES], dtype=pl.UINT8)
         moe_workspace = pl.create_tensor([DSPARK_MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
-        attn_pre = attn_hc_mix[0:T_PAD, :]
-        attn_post = attn_hc_mix[T_PAD : 2 * T_PAD, :]
-        attn_comb = pl.reshape(attn_hc_mix[2 * T_PAD : 6 * T_PAD, :], [T_PAD, HC_MULT, HC_MULT])
-
-        for layer in pl.unroll(DSPARK_DRAFT_LAYERS):
-            weight_layer = layer % DRAFT_WEIGHT_BANK_SIZE
-            layer_norm = attn_norm_weight[weight_layer]
-            layer_fn = hc_attn_fn[weight_layer]
-            layer_scale = hc_attn_scale[weight_layer]
-            layer_base = hc_attn_base[weight_layer]
-            layer_wq_a = wq_a[weight_layer]
-            layer_wq_a_scale = wq_a_scale[weight_layer]
-            layer_q_norm = q_norm_weight[weight_layer]
-            layer_wq_b = wq_b[weight_layer]
-            layer_wq_b_scale = wq_b_scale[weight_layer]
-            layer_wkv = wkv[weight_layer]
-            layer_wkv_scale = wkv_scale[weight_layer]
-            layer_kv_norm = kv_norm_weight[weight_layer]
-            layer_sink = attn_sink[weight_layer]
-            layer_wo_a = wo_a[weight_layer]
-            layer_wo_a_scale = wo_a_scale[weight_layer]
-            layer_wo_b = wo_b[weight_layer]
-            layer_wo_b_scale = wo_b_scale[weight_layer]
-            layer_slots = padded_slots[layer]
-            layer_indices = padded_indices[layer]
-            layer_cache = window_cache[layer]
-
-            # Layer 0 reads only the embedding pre-mix. Later layers consume all six blocks of MoE coefficients.
+        if GROUP_DRAFT and defer_final_mesh:
             attn_window, attn_signal = mesh_local_buffers(mesh_window, mesh_signal)
-            if layer == 0:
-                with pl.spmd(32, name_hint="mega_dspark_attn_tp8", sync_start=True, allow_early_resolve=True):
-                    mega_dspark_attn_tp8(
-                        x_hc, pre_mix, layer_norm, layer_fn, layer_scale, layer_base,
-                        layer_wq_a, layer_wq_a_scale, layer_q_norm, layer_wq_b, layer_wq_b_scale,
-                        layer_wkv, layer_wkv_scale, layer_kv_norm, layer_sink,
-                        layer_wo_a, layer_wo_a_scale, layer_wo_b, layer_wo_b_scale,
-                        rope_cos, rope_sin, layer_slots, layer_indices, layer_cache,
-                        attn_window, attn_signal, partial_bf16, layer0_x_hc, attn_hc_mix, attn_workspace,
-                        win_ctx, sig_ctx, rank, 82, DRAFT_T, 0,
-                    )
-                moe_input = layer0_x_hc
-            else:
-                moe_epoch = pl.cast(82 + 2 * layer, pl.INT32)
-                with pl.spmd(32, name_hint="mega_dspark_attn_tp8", sync_start=True, allow_early_resolve=True):
-                    mega_dspark_attn_tp8(
-                        attention_hidden, moe_hc_mix, layer_norm, layer_fn, layer_scale, layer_base,
-                        layer_wq_a, layer_wq_a_scale, layer_q_norm, layer_wq_b, layer_wq_b_scale,
-                        layer_wkv, layer_wkv_scale, layer_kv_norm, layer_sink,
-                        layer_wo_a, layer_wo_a_scale, layer_wo_b, layer_wo_b_scale,
-                        rope_cos, rope_sin, layer_slots, layer_indices, layer_cache,
-                        attn_window, attn_signal, partial_bf16, x_hc, attn_hc_mix, attn_workspace,
-                        win_ctx, sig_ctx, rank, moe_epoch, DRAFT_T, 1,
-                    )
-                moe_input = x_hc
-
-            layer_ffn_norm = ffn_norm_weight[weight_layer]
-            layer_ffn_fn = hc_ffn_fn[weight_layer]
-            layer_ffn_scale = hc_ffn_scale[weight_layer]
-            layer_ffn_base = hc_ffn_base[weight_layer]
-            layer_gate = gate_weight[weight_layer]
-            layer_bias = correction_bias[weight_layer]
-            expert_base = weight_layer * N_EXPERTS
-            layer_w13 = routed_w13[expert_base : expert_base + N_EXPERTS, :, :, :, :]
-            layer_s13 = routed_w13_scale[expert_base : expert_base + N_EXPERTS, :]
-            layer_w2 = routed_w2[weight_layer]
-            layer_s2 = routed_w2_scale[expert_base : expert_base + N_EXPERTS, :]
-            layer_shared_w1 = shared_w1[weight_layer]
-            layer_shared_s1 = shared_w1_scale[weight_layer]
-            layer_shared_w2 = shared_w2[weight_layer]
-            layer_shared_s2 = shared_w2_scale[weight_layer]
-            layer_shared_w3 = shared_w3[weight_layer]
-            layer_shared_s3 = shared_w3_scale[weight_layer]
-            attn_epoch = pl.cast(83 + 2 * layer, pl.INT32)
-            moe_window, moe_signal = mesh_local_buffers(mesh_window, mesh_signal)
-            with pl.spmd(32, name_hint="mega_dspark_moe_tp8", sync_start=True, allow_early_resolve=True):
-                mega_dspark_moe_tp8(
-                    moe_input, attn_pre, attn_post, attn_comb,
-                    layer_ffn_norm, layer_ffn_fn, layer_ffn_scale, layer_ffn_base, layer_gate, layer_bias,
-                    layer_w13, layer_s13, layer_w2, layer_s2,
-                    layer_shared_w1, layer_shared_s1, layer_shared_w2, layer_shared_s2,
-                    layer_shared_w3, layer_shared_s3,
-                    moe_window, moe_signal, attention_hidden, partial_bf16,
-                    pre_mix, moe_hc_mix, moe_workspace,
-                    win_ctx, sig_ctx, rank, attn_epoch, DRAFT_T, DRAFT_ROUTE_SLOTS,
+            with pl.spmd(32, name_hint="mega_dspark_group_tp8", sync_start=True, allow_early_resolve=True):
+                mega_dspark_group_tp8(
+                    attn_norm_weight, hc_attn_fn, hc_attn_scale, hc_attn_base,
+                    wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight,
+                    attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
+                    padded_slots, padded_indices, window_cache, attn_window, attn_signal,
+                    partial_bf16, x_hc, pre_mix, attn_hc_mix, draft_workspace, moe_workspace,
+                    attention_hidden, moe_hc_mix, win_ctx, sig_ctx, rank, DRAFT_WEIGHT_BANK_SIZE,
                 )
+        else:
+            layer0_x_hc = pl.create_tensor([MOE_TOKENS, HC_MULT, D], dtype=pl.FP32)
+            attn_workspace = pl.create_tensor([DSPARK_ATTN_WORKSPACE_BYTES], dtype=pl.UINT8)
+            attn_pre = attn_hc_mix[0:T_PAD, :]
+            attn_post = attn_hc_mix[T_PAD : 2 * T_PAD, :]
+            attn_comb = pl.reshape(attn_hc_mix[2 * T_PAD : 6 * T_PAD, :], [T_PAD, HC_MULT, HC_MULT])
 
-        moe_post = moe_hc_mix[T_PAD : 2 * T_PAD, :]
-        moe_comb = pl.reshape(moe_hc_mix[2 * T_PAD : 6 * T_PAD, :], [T_PAD, HC_MULT, HC_MULT])
-        dummy_collapsed = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
-        dummy_sq = pl.create_tensor([T_PAD, D // HC_COL_TILE, HC_PARTIAL_STRIDE], dtype=pl.FP32)
-        all_reduce_mesh_hc_post_collapse(
-            partial_bf16, attention_hidden, moe_post, moe_comb, x_hc,
-            mesh_window, mesh_signal, rank, 88, DRAFT_T,
-            pre_mix, dummy_collapsed, dummy_sq, active_only=True, collapse=False,
-        )
+            for layer in pl.unroll(DSPARK_DRAFT_LAYERS):
+                wl = layer % DRAFT_WEIGHT_BANK_SIZE
+                # Layer 0 reads only the embedding pre-mix. Later layers consume all six blocks of MoE coefficients.
+                attn_window, attn_signal = mesh_local_buffers(mesh_window, mesh_signal)
+                if layer == 0:
+                    with pl.spmd(32, name_hint="mega_dspark_attn_tp8", sync_start=True, allow_early_resolve=True):
+                        mega_dspark_attn_tp8(
+                            x_hc, pre_mix, attn_norm_weight[wl], hc_attn_fn[wl], hc_attn_scale[wl], hc_attn_base[wl],
+                            wq_a[wl], wq_a_scale[wl], q_norm_weight[wl], wq_b[wl], wq_b_scale[wl],
+                            wkv[wl], wkv_scale[wl], kv_norm_weight[wl], attn_sink[wl],
+                            wo_a[wl], wo_a_scale[wl], wo_b[wl], wo_b_scale[wl],
+                            rope_cos, rope_sin, padded_slots[layer], padded_indices[layer], window_cache[layer],
+                            attn_window, attn_signal, partial_bf16, layer0_x_hc, attn_hc_mix, attn_workspace,
+                            win_ctx, sig_ctx, rank, 82, DRAFT_T, 0,
+                        )
+                else:
+                    with pl.spmd(32, name_hint="mega_dspark_attn_tp8", sync_start=True, allow_early_resolve=True):
+                        mega_dspark_attn_tp8(
+                            attention_hidden, moe_hc_mix, attn_norm_weight[wl], hc_attn_fn[wl], hc_attn_scale[wl],
+                            hc_attn_base[wl], wq_a[wl], wq_a_scale[wl], q_norm_weight[wl], wq_b[wl], wq_b_scale[wl],
+                            wkv[wl], wkv_scale[wl], kv_norm_weight[wl], attn_sink[wl],
+                            wo_a[wl], wo_a_scale[wl], wo_b[wl], wo_b_scale[wl],
+                            rope_cos, rope_sin, padded_slots[layer], padded_indices[layer], window_cache[layer],
+                            attn_window, attn_signal, partial_bf16, x_hc, attn_hc_mix, attn_workspace,
+                            win_ctx, sig_ctx, rank, pl.cast(82 + 2 * layer, pl.INT32), DRAFT_T, 1,
+                        )
+
+                expert_base = wl * N_EXPERTS
+                moe_window, moe_signal = mesh_local_buffers(mesh_window, mesh_signal)
+                with pl.spmd(32, name_hint="mega_dspark_moe_tp8", sync_start=True, allow_early_resolve=True):
+                    mega_dspark_moe_tp8(
+                        x_hc, attn_pre, attn_post, attn_comb,
+                        ffn_norm_weight[wl], hc_ffn_fn[wl], hc_ffn_scale[wl], hc_ffn_base[wl],
+                        gate_weight[wl], correction_bias[wl],
+                        routed_w13[expert_base : expert_base + N_EXPERTS, :, :, :, :],
+                        routed_w13_scale[expert_base : expert_base + N_EXPERTS, :],
+                        routed_w2[wl], routed_w2_scale[expert_base : expert_base + N_EXPERTS, :],
+                        shared_w1[wl], shared_w1_scale[wl], shared_w2[wl], shared_w2_scale[wl],
+                        shared_w3[wl], shared_w3_scale[wl],
+                        moe_window, moe_signal, attention_hidden, partial_bf16,
+                        pre_mix, moe_hc_mix, moe_workspace,
+                        win_ctx, sig_ctx, rank, pl.cast(83 + 2 * layer, pl.INT32), DRAFT_T, DRAFT_ROUTE_SLOTS,
+                    )
+
+        if not defer_final_mesh:
+            moe_post = moe_hc_mix[T_PAD : 2 * T_PAD, :]
+            moe_comb = pl.reshape(moe_hc_mix[2 * T_PAD : 6 * T_PAD, :], [T_PAD, HC_MULT, HC_MULT])
+            dummy_collapsed = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
+            dummy_sq = pl.create_tensor([T_PAD, D // HC_COL_TILE, HC_PARTIAL_STRIDE], dtype=pl.FP32)
+            all_reduce_mesh_hc_post_collapse(
+                partial_bf16, attention_hidden, moe_post, moe_comb, x_hc,
+                mesh_window, mesh_signal, rank, 88, DRAFT_T,
+                pre_mix, dummy_collapsed, dummy_sq, active_only=True, collapse=False,
+            )
+        return attention_hidden, partial_bf16, moe_hc_mix
     else:
+        clear_hc_padding(attention_hidden, DRAFT_T)
         attn_collapsed = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
         attn_sq = pl.create_tensor([T_PAD, D // HC_COL_TILE, HC_PARTIAL_STRIDE], dtype=pl.FP32)
         moe_collapsed = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
@@ -462,5 +780,6 @@ def dspark_drafter(
                 moe_collapsed, moe_sq, attn_collapsed, attn_sq, layer + 1 < DSPARK_DRAFT_LAYERS, active_only=True,
                 fuse_attn_mesh=False,
                 x_hc_in=x_hc, attn_partial=moe_collapsed, attn_post_mix=attention_pre_mix, attn_residual_mix=moe_sq,
-                moe_hc_mix=attention_pre_mix, skip_moe_mesh=False,
+                moe_hc_mix=attention_pre_mix, skip_moe_mesh=False, projected=False,
             )
+        return attention_hidden, moe_collapsed, pre_mix

@@ -1758,10 +1758,12 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     // Reindex publishes the batch-wide mode after the four dense run rows.
     if (gathered_rows < 0 && read(data<int32_t>(args, 8) + 4 * args[16]) == 0) {
         fused::run_pool(args);
-        SYNCALL<SyncCoreType::AIVOnly>();
 #if defined(__DAV_VEC__)
+        ffts_cross_core_sync(PIPE_MTE3, getFFTSMsg(0x0, SYNC_AIV_ONLY_ALL));
+        wait_flag_dev(PIPE_MTE2, SYNC_AIV_ONLY_ALL);
         fused::merge_pool(args);
 #endif
+        pipe_barrier(PIPE_ALL);
         return;
     }
     if (gathered_rows <= 0) {
@@ -1770,8 +1772,10 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
         else fused::run<4, 128>(args, 0);
     }
     else fused::run<2>(args, gathered_rows);
-    SYNCALL<SyncCoreType::AIVOnly>();
 #if defined(__DAV_VEC__)
+    ffts_cross_core_sync(PIPE_MTE3, getFFTSMsg(0x0, SYNC_AIV_ONLY_ALL));
+    wait_flag_dev(PIPE_MTE2, SYNC_AIV_ONLY_ALL);
     fused::merge(args, gathered_rows);
 #endif
+    pipe_barrier(PIPE_ALL);
 }

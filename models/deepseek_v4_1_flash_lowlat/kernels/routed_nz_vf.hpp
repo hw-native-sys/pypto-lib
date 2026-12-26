@@ -10,17 +10,12 @@
 
 #if defined(__DAV_VEC__)
 namespace pto {
-// Each 256-byte load expands into one 16 x 32 FP8 block, with a gap after each panel.
-template <class D, class S>
+// Both projections use the same bit-exact signed FP4-to-FP8 mapping.
+template <class Table>
 __tf__ PTO_INTERNAL OP_NAME(TCVT)
-    OP_TYPE(element_wise) void widenNz(typename D::TileDType __out__ dst, typename S::TileDType __in__ src) {
-    constexpr uint16_t ROWS = D::ValidRow, COLS = D::Cols;
-    static_assert((ROWS == 128 || ROWS == 160) && COLS == 160);
-    static_assert(D::Compact == CompactMode::RowPlusOne);
-    static_assert(S::Cols == ROWS * COLS / 2);
-    constexpr uint16_t PANELS = COLS / 32, BLOCKS = ROWS / 16;
-    __ubuf__ uint8_t* out = (__ubuf__ uint8_t*)__cce_get_tile_ptr(dst);
-    __ubuf__ uint8_t* in = (__ubuf__ uint8_t*)__cce_get_tile_ptr(src);
+    OP_TYPE(element_wise) void buildRoutedTables(typename Table::TileDType __out__ dst) {
+    static_assert(Table::Rows == 1 && Table::Cols == 512);
+    auto tables = (__ubuf__ uint8_t*)__cce_get_tile_ptr(dst);
     __VEC_SCOPE__ {
         MaskReg mask = pset_b8(PAT_ALL);
         RegTensor<uint8_t> lut, code, highlut;
@@ -28,7 +23,31 @@ __tf__ PTO_INTERNAL OP_NAME(TCVT)
         vci((RegTensor<int8_t>&)code, static_cast<int8_t>(0), INC_ORDER);
         vshrs(code, code, static_cast<uint16_t>(4), mask, MODE_ZEROING);
         vselr(highlut, lut, code);
+        vsts(lut, tables, 0, NORM_B8, mask);
+        vsts(highlut, tables, 256, NORM_B8, mask);
+    }
+}
+
+// Each 256-byte load expands into one 16 x 32 FP8 block, with a gap after each panel.
+template <class D, class S, class Table>
+__tf__ PTO_INTERNAL OP_NAME(TCVT)
+    OP_TYPE(element_wise) void widenNz(typename D::TileDType __out__ dst, typename S::TileDType __in__ src,
+                                        typename Table::TileDType __in__ lookup) {
+    constexpr uint16_t ROWS = D::ValidRow, COLS = D::Cols;
+    static_assert((ROWS == 128 || ROWS == 160) && COLS == 160);
+    static_assert(D::Compact == CompactMode::RowPlusOne);
+    static_assert(S::Cols == ROWS * COLS / 2);
+    constexpr uint16_t PANELS = COLS / 32, BLOCKS = ROWS / 16;
+    __ubuf__ uint8_t* out = (__ubuf__ uint8_t*)__cce_get_tile_ptr(dst);
+    __ubuf__ uint8_t* in = (__ubuf__ uint8_t*)__cce_get_tile_ptr(src);
+    auto tables = (__ubuf__ uint8_t*)__cce_get_tile_ptr(lookup);
+    __VEC_SCOPE__ {
+        MaskReg mask = pset_b8(PAT_ALL);
+        RegTensor<uint8_t> lut, highlut;
+        vlds(lut, tables, 0, NORM);
+        vlds(highlut, tables, 256, NORM);
         for (uint16_t panel = 0; panel < PANELS; ++panel) {
+#pragma unroll
             for (uint16_t k = 0; k < BLOCKS; k += 2) {
                 RegTensor<uint8_t> a0, lo0, hi0;
                 RegTensor<uint8_t> a1, lo1, hi1;
@@ -50,23 +69,28 @@ __tf__ PTO_INTERNAL OP_NAME(TCVT)
 
 // Four W13 stripes, each with four tightly packed 128 x 32 NZ panels.
 // Twin loads concatenate two experts. Interleave their gate and up panels per stripe.
-template <bool Twin, class D, class S>
+template <bool Twin, class D, class S, class Table, int Strips = 16>
 __tf__ PTO_INTERNAL OP_NAME(TCVT)
-    OP_TYPE(element_wise) void widenW13(typename D::TileDType __out__ dst, typename S::TileDType __in__ src) {
+    OP_TYPE(element_wise) void widenW13(typename D::TileDType __out__ dst, typename S::TileDType __in__ src,
+                                        typename Table::TileDType __in__ lookup) {
     static_assert(D::Rows == 16 && D::Cols == 4096 && S::Rows == 1 && S::Cols == 32768);
     auto out = (__ubuf__ uint8_t*)__cce_get_tile_ptr(dst);
     auto in = (__ubuf__ uint8_t*)__cce_get_tile_ptr(src);
+    auto tables = (__ubuf__ uint8_t*)__cce_get_tile_ptr(lookup);
     __VEC_SCOPE__ {
         MaskReg mask = pset_b8(PAT_ALL);
-        RegTensor<uint8_t> lut, code, highlut;
-        buildFp4E2M1ToE4M3Lut(lut, mask);
-        vci((RegTensor<int8_t>&)code, static_cast<int8_t>(0), INC_ORDER);
-        vshrs(code, code, static_cast<uint16_t>(4), mask, MODE_ZEROING);
-        vselr(highlut, lut, code);
-        for (uint16_t panel = 0; panel < 16; ++panel) {
+        RegTensor<uint8_t> lut, highlut;
+        vlds(lut, tables, 0, NORM);
+        vlds(highlut, tables, 256, NORM);
+        // The full panel is contiguous. Only twins interleave the two
+        // experts by alternating 2048-byte strips.
+        constexpr uint16_t panels = Twin ? 16 : 1;
+        constexpr uint16_t cells = Twin ? 8 : 8 * Strips;
+        for (uint16_t panel = 0; panel < panels; ++panel) {
             uint32_t srcPanel = Twin ? (panel & 1) * 8 + panel / 2 : panel;
             uint32_t srcOffset = srcPanel * 2048;
-            for (uint16_t k = 0; k < 8; k += 2) {
+#pragma unroll 4
+            for (uint16_t k = 0; k < cells; k += 2) {
                 RegTensor<uint8_t> a0, lo0, hi0;
                 RegTensor<uint8_t> a1, lo1, hi1;
                 uint32_t offset = srcOffset + k * 256;
@@ -93,7 +117,7 @@ __tf__ PTO_INTERNAL OP_NAME(TCVT)
                                         typename Q::TileDType __out__ packed,
                                         typename E::TileDType __out__ exponent, uint16_t activeRows = 16) {
     constexpr uint16_t rows = I::Rows;
-    static_assert((rows == 8 || rows == 16) && I::Cols == 128 && Y::Rows == rows && Y::Cols == 64);
+    static_assert((rows == 8 || rows == 16) && (I::Cols == 128 || I::Cols == 64) && Y::Rows == rows && Y::Cols == 64);
     auto x = (__ubuf__ float*)__cce_get_tile_ptr(input);
     auto y = (__ubuf__ float*)__cce_get_tile_ptr(scratch);
     auto m = (__ubuf__ float*)__cce_get_tile_ptr(maximum);
@@ -110,8 +134,18 @@ __tf__ PTO_INTERNAL OP_NAME(TCVT)
         for (uint16_t i = 0; i < activeRows; ++i) {
             vector_f32 a, b, g, u, t, sig, z, absz, lo, hi;
             vector_bf16 roundedA, roundedB;
-            vlds(a, x, i * 128, NORM);
-            vlds(b, x + 64, i * 128, NORM);
+            vlds(a, x, i * I::Cols, NORM);
+            if constexpr (I::Cols == 64) {
+                // The low half of the only register is gate, the high half
+                // is up. Only the first group is kept by splitTwinMxVF.
+                vector_u32 index, flip;
+                vci((vector_s32&)index, 0, INC_ORDER);
+                vbr(flip, 32u);
+                vxor(index, index, flip, all, MODE_ZEROING);
+                vselr((vector_u32&)b, (vector_u32&)a, index);
+            } else {
+                vlds(b, x + 64, i * I::Cols, NORM);
+            }
             vcvt(roundedA, a, all, ROUND_R, RS_DISABLE, PART_EVEN);
             vcvt(roundedB, b, all, ROUND_R, RS_DISABLE, PART_EVEN);
             vcvt(g, roundedA, all, PART_EVEN);

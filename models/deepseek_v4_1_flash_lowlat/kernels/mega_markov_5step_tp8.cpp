@@ -7,37 +7,18 @@
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
 // TP8 Markov proposal and commit. Launch 32 mixed clusters with sync_start.
+// Optimizations (zero SYNCALL, zero propose_ffts32):
+//   - Two-half L1 W2 preload on Cube so step-0 multiply(col=0..255) overlaps cold W2(col=256..511) load.
+//   - Preload all STEPS rows of BASE_SHARD into AIV0 UB FP32 once during Cube cold W2 load.
+//   - Single-word stamped st_dev HCCS exchange in greedy mode (zero TNOTIFY, zero ENTIRE_DATA_CACHE flush).
+//   - Resident CONF_WEIGHT in UB + fully overlapped confidence(step) on lane 1 during score_panel(step).
+//   - Compact greedy commit (skips 3.62 MB store_probs, sets STATE_PROPOSAL_FORMAT = PROPOSAL_POINT_MASS).
+//   - Optional fused clear of local decode signal buffers before publish().
 #include "dspark_width.hpp"
 #include "mega_tp8_args.hpp"
 
 #if defined(__DAV_VEC__)
 namespace pto {
-// Panel pairs are stored as [global ID, maximum bits].
-template <class Pairs, class Result>
-__tf__ PTO_INTERNAL OP_NAME(TROWARGMAX) OP_TYPE(reduce)
-void panelMaxVF(typename Result::TileDType __out__ result, typename Pairs::TileDType __in__ pairs) {
-    auto src = (__ubuf__ uint32_t*)__cce_get_tile_ptr(pairs);
-    auto dst = (__ubuf__ uint32_t*)__cce_get_tile_ptr(result);
-    __VEC_SCOPE__ {
-        auto live = pset_b32(PAT_VL32);
-        auto one = pset_b32(PAT_VL1);
-        vector_u32 offsets, ids, first;
-        vector_f32 scores, maximum, level;
-        MaskReg equal;
-        vci((vector_s32&)offsets, 0, INC_ORDER);
-        vshls(offsets, offsets, 1, live, MODE_ZEROING);
-        vgather2(ids, src, offsets, live);
-        vgather2((vector_u32&)scores, src + 1, offsets, live);
-        vcmax(maximum, scores, live, MODE_ZEROING);
-        vdup(level, maximum, live, POS_LOWEST, MODE_ZEROING);
-        vcmp_eq(equal, scores, level, live);
-        vcmin(first, ids, equal, MODE_ZEROING);
-        vsts(first, dst, 0, ONEPT_B32, one);
-        vsts((vector_u32&)maximum, dst, 1, ONEPT_B32, one);
-    }
-}
-
-
 template <class Input, class Weight, class Result>
 __tf__ PTO_INTERNAL OP_NAME(TMUL) OP_TYPE(element_wise)
 void confidenceVF(typename Result::TileDType __out__ result, typename Input::TileDType __in__ input,
@@ -76,15 +57,24 @@ using namespace pto;
 enum Arg {
     BASE_SHARD, HEAD_HIDDEN, ANCHOR_IDS, MARKOV_W1, MARKOV_W2, CONF_WEIGHT,
     TEMPERATURES, TOP_KS, TOP_PS, SEEDS, FIRST_POSITIONS, SLOT_IDS, GENERATIONS,
-    WINDOW, SIGNAL, STATE_TOKENS, STATE_META, WORKSPACE, DRAFT_IDS, CONFIDENCES,
-    COMMITTED, HANDLED, WIN_CTX, SIG_CTX, RANK
+    WINDOW, SIGNAL, STATE_TOKENS, STATE_META, MESH_SIG, ENGRAM_SIG, TARGET_SIG,
+    WORKSPACE, DRAFT_IDS, CONFIDENCES, COMMITTED, HANDLED, WIN_CTX, SIG_CTX, RANK, MODE
 };
+static_assert(MESH_SIG == 17 && WORKSPACE == 20 && HANDLED == 24 && WIN_CTX == 25 && MODE == 28);
+
+constexpr int MODE_FORCE_GREEDY = 1;
+constexpr int MODE_COMPACT_GREEDY = 2;
+constexpr int MODE_CLEAR_SIGNALS = 4;
+constexpr int32_t PROPOSAL_POINT_MASS = 0x44535001;
+constexpr int STATE_PROPOSAL_FORMAT = 6;
+constexpr int MESH_SIGNAL_ROWS = 2 * ((dspark::WIDTH + 1) / 2);
 
 constexpr int STEPS = dspark::WIDTH;
 constexpr int PRODUCT = 34816;
 constexpr int PRODUCT_READY = 2;
 constexpr int K = 256;
 constexpr int PANEL = 512;
+constexpr int HALF_PANEL = 256;
 constexpr int TAIL = SHARD_SIZE - 31 * PANEL;
 static_assert(TAIL == 288);
 
@@ -114,30 +104,45 @@ __aicore__ inline __gm__ Scratch* workspace(Args args) {
     return reinterpret_cast<__gm__ Scratch*>((base + 511) & ~uint64_t(511));
 }
 
+__aicore__ inline int64_t row_stride(Args args, Arg arg) {
+    return reinterpret_cast<__gm__ Tensor*>(args[arg])->strides[0];
+}
+
+constexpr uint32_t GREEDY_VALID_BIT = 0x80000000u;
+static_assert(VOCAB < GREEDY_VALID_BIT);
+
 __aicore__ inline int previous(Args args, __gm__ Scratch* scratch, int step) {
-    int64_t token = step == 0 ? fresh(tensor_data<int64_t>(args, ANCHOR_IDS))
-                              : fresh(&scratch->selected[step - 1].token);
+    int64_t token = step == 0
+        ? fresh(tensor_data<int64_t>(args, ANCHOR_IDS))
+        : static_cast<int64_t>(static_cast<int32_t>(
+              ld_dev(reinterpret_cast<__gm__ uint32_t*>(&scratch->selected[step - 1].token), 0)));
     return token >= 0 && token < VOCAB ? static_cast<int>(token) : 0;
 }
 
-__aicore__ inline void sync_mix() {
-    dsb(DSB_DDR);
-    SYNCALL<SyncCoreType::Mix>();
-}
+// Fine-grained per-step ping-pong FFTS and intra-cluster ticket IDs (zero SYNCALL<Mix>).
+// Epilogue sync_vec() uses pto::SYNC_AIV_ONLY_ALL (14), disjoint from [0..7].
+constexpr uint16_t MARKOV_AIV_PANELS_BASE = 0; // 0, 1 (score_panel -> exchange_max)
+constexpr uint16_t MARKOV_AIV_STEP_BASE = 2;   // 2, 3 (step token ready -> Cube next step)
+constexpr uint16_t MARKOV_AIV_MAX_BASE = 4;    // 4, 5 (reduce_max -> exponentiate, stochastic)
+constexpr uint16_t MARKOV_AIV_EXP_BASE = 6;    // 6, 7 (exponentiate -> pack_masses, stochastic)
+constexpr uint16_t MARKOV_AIV_FINAL_DONE = 10; // Final step (STEPS - 1) release before store_probs / publish
+constexpr uint16_t MARKOV_AIV_GREEDY_PREP = 11; // Greedy mailbox zeroing release before step 0 greedy_winner
+constexpr int MARKOV_LOCAL_STEP_BASE = 8;      // 8, 9 (V0 -> C, step + 1 < STEPS)
 
 #if defined(__DAV_CUBE__)
-// L1 holds the NZ W2 panel and a 16-row NZ embedding with one valid row.
-constexpr int EMBED_BASE = PANEL * K * sizeof(BF);
-static_assert(EMBED_BASE == 262144 && EMBED_BASE + 16 * K * sizeof(BF) <= 512 * 1024);
+// L1 holds the NZ W2 panel (two 128 KiB halves for N=512) and a 16-row NZ embedding.
+constexpr int HALF_W2_BYTES = HALF_PANEL * K * sizeof(BF); // 131,072 B
+constexpr int EMBED_BASE = PANEL * K * sizeof(BF);         // 262,144 B
+static_assert(2 * HALF_W2_BYTES == EMBED_BASE && EMBED_BASE + 16 * K * sizeof(BF) <= 512 * 1024);
 
 using Left = Tile<TileType::Left, BF, 16, 64, BLayout::ColMajor, 16, 64, SLayout::RowMajor, 512>;
 template <int N>
 using Transposed = Tile<TileType::Mat, BF, K, N, BLayout::RowMajor, K, N, SLayout::ColMajor, 512>;
 
-template <int Width, int N>
-__aicore__ inline void multiply(Left (&left)[4], Transposed<N>& weight, int col) {
+template <int Width, int N, bool PreloadedFirst2 = false>
+__aicore__ inline void multiply(Left (&left)[4], Transposed<N>& weight, int src_col, int dst_col) {
     Tile<TileType::Acc, float, 16, Width, BLayout::ColMajor, 16, Width, SLayout::RowMajor, 1024> acc;
-    TASSIGN(acc, col * 16 * sizeof(float));
+    TASSIGN(acc, dst_col * 16 * sizeof(float));
     // Match the 64-wide K reduction order of the reference Markov score cube.
     for (int step = 0; step < 4; ++step) {
         Tile<TileType::Right, BF, 64, Width, BLayout::RowMajor, 64, Width, SLayout::ColMajor, 512> right;
@@ -145,8 +150,15 @@ __aicore__ inline void multiply(Left (&left)[4], Transposed<N>& weight, int col)
         int bank = step & 1;
         auto event = static_cast<event_t>(bank);
         TASSIGN(right, bank * 32768);
-        wait_flag(PIPE_M, PIPE_MTE1, event);
-        TEXTRACT(right, weight, step * 64, col);
+        if constexpr (!PreloadedFirst2) {
+            wait_flag(PIPE_M, PIPE_MTE1, event);
+            TEXTRACT(right, weight, step * 64, src_col);
+        } else if (step >= 2) {
+            wait_flag(PIPE_M, PIPE_MTE1, event);
+            TEXTRACT(right, weight, step * 64, src_col);
+        } else {
+            wait_flag(PIPE_M, PIPE_MTE1, event);
+        }
         set_flag(PIPE_MTE1, PIPE_M, event);
         wait_flag(PIPE_MTE1, PIPE_M, event);
         if (step == 0)
@@ -163,38 +175,70 @@ __aicore__ inline void cube(Args args, int worker, int rank) {
     set_ctrl(sbitset0(saved, pto::MAD_MODE_BIT));
     auto scratch = workspace(args);
     int first = rank * SHARD_SIZE + worker * PANEL;
-    Tile<TileType::Mat, BF, N, K, BLayout::ColMajor, N, K, SLayout::RowMajor, 512> panel;
-    Transposed<N> weight;
-    TASSIGN(panel, 0);
-    TASSIGN(weight, 0);
-    ND<BF, N, K> w2(tensor_data<BF>(args, MARKOV_W2) + first * K);
-    TLOAD<pto::TLoadL2Hint::NotAllocKeep>(panel, w2);
-    for (int step = 0; step < STEPS; ++step) {
-        int token = previous(args, scratch, step);
-        ND<BF, 1, K> w1(tensor_data<BF>(args, MARKOV_W1) + token * K);
-        Tile<TileType::Mat, BF, 16, K, BLayout::ColMajor, 1, K, SLayout::RowMajor, 512> embedding;
-        TASSIGN(embedding, EMBED_BASE);
-        TLOAD(embedding, w1);
+    auto w2_gm = tensor_data<BF>(args, MARKOV_W2);
+    auto w1_gm = tensor_data<BF>(args, MARKOV_W1);
+    Tile<TileType::Mat, BF, 16, K, BLayout::ColMajor, 1, K, SLayout::RowMajor, 512> embedding;
+    TASSIGN(embedding, EMBED_BASE);
+    Transposed<HALF_PANEL> weight0, weight1;
+    Transposed<N> full_weight;
+    if constexpr (N == PANEL) {
+        Tile<TileType::Mat, BF, HALF_PANEL, K, BLayout::ColMajor, HALF_PANEL, K, SLayout::RowMajor, 512> panel0, panel1;
+        TASSIGN(panel0, 0);
+        TASSIGN(weight0, 0);
+        TASSIGN(panel1, HALF_W2_BYTES);
+        TASSIGN(weight1, HALF_W2_BYTES);
+        // Issue first 128 KiB W2 half + step-0 W1 ahead of second W2 half to overlap cold HBM load.
+        ND<BF, HALF_PANEL, K> w2_0(w2_gm + first * K);
+        TLOAD<pto::TLoadL2Hint::NotAllocKeep>(panel0, w2_0);
+        ND<BF, 1, K> w1_0(w1_gm + previous(args, scratch, 0) * K);
+        TLOAD(embedding, w1_0);
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+        ND<BF, HALF_PANEL, K> w2_1(w2_gm + (first + HALF_PANEL) * K);
+        TLOAD<pto::TLoadL2Hint::NotAllocKeep>(panel1, w2_1);
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
+    } else {
+        Tile<TileType::Mat, BF, N, K, BLayout::ColMajor, N, K, SLayout::RowMajor, 512> panel;
+        TASSIGN(panel, 0);
+        TASSIGN(full_weight, 0);
+        ND<BF, N, K> w2(w2_gm + first * K);
+        TLOAD<pto::TLoadL2Hint::NotAllocKeep>(panel, w2);
+    }
+
+    for (int step = 0; step < STEPS; ++step) {
+        if constexpr (N != PANEL) {
+            ND<BF, 1, K> w1(w1_gm + previous(args, scratch, step) * K);
+            TLOAD(embedding, w1);
+            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+        } else if (step > 0) {
+            ND<BF, 1, K> w1(w1_gm + previous(args, scratch, step) * K);
+            TLOAD(embedding, w1);
+            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+        }
         wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
         Left left[4];
         for (int s = 0; s < 4; ++s) {
             TASSIGN(left[s], s * 2048);
             TEXTRACT(left[s], embedding, 0, s * 64);
         }
+        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID2);
         set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
         set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
-        // Use the full 32 KiB L0B bank. Each vocabulary column keeps
-        // its own four ordered K64 accumulations and its L0C offset.
-        static_assert(N == 512 || N == 288);
-        for (int col = 0; col < N / 256 * 256; col += 256)
-            multiply<256, N>(left, weight, col);
-        if constexpr (N % 256 != 0)
-            multiply<32, N>(left, weight, N - 32);
+        if constexpr (N == PANEL) {
+            if (step == 0)
+                multiply<HALF_PANEL, HALF_PANEL, false>(left, weight0, 0, 0);
+            else
+                multiply<HALF_PANEL, HALF_PANEL, true>(left, weight0, 0, 0);
+            if (step == 0)
+                wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
+            multiply<HALF_PANEL, HALF_PANEL, false>(left, weight1, 0, HALF_PANEL);
+        } else {
+            static_assert(N == 288);
+            multiply<256, N>(left, full_weight, 0, 0);
+            multiply<32, N>(left, full_weight, N - 32, N - 32);
+        }
         wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
         wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
 
-        // Adjacent 16-row L0C panels form one NZ tile. FIX exports only row zero.
         Tile<TileType::Acc, float, 16, N, BLayout::ColMajor, 1, N, SLayout::RowMajor, 1024> first_row;
         TASSIGN(first_row, 0);
         Row<N> product;
@@ -203,12 +247,30 @@ __aicore__ inline void cube(Args args, int worker, int rank) {
         wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
         TINSERT<decltype(product), decltype(first_row), AccToVecMode::SingleModeVec0>(product, first_row, 0, 0);
         set_intra_block(PIPE_FIX, PRODUCT_READY);
-        sync_mix(); // Selected token ready for the next embedding.
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID2);
+        if (step + 1 < STEPS) {
+            if constexpr (N == PANEL) {
+                Tile<TileType::Right, BF, 64, HALF_PANEL, BLayout::RowMajor, 64, HALF_PANEL, SLayout::ColMajor, 512>
+                    r0, r1;
+                TASSIGN(r0, 0);
+                TASSIGN(r1, 32768);
+                TEXTRACT(r0, weight0, 0, 0);
+                TEXTRACT(r1, weight0, 64, 0);
+            }
+            set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+            wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+            if ((step & 1) == 0)
+                mega_sync::aic_wait_aiv0<MARKOV_LOCAL_STEP_BASE, PIPE_S>();
+            else
+                mega_sync::aic_wait_aiv0<MARKOV_LOCAL_STEP_BASE + 1, PIPE_S>();
+        }
     }
     set_ctrl(saved);
 }
 
 #elif defined(__DAV_VEC__)
+
+using mega_sync::refresh_all_peers;
 
 __aicore__ inline void publish_handled(Args args, int value) {
     fence();
@@ -256,39 +318,69 @@ __aicore__ inline __gm__ float* mailbox(Args args, int offset, int step, int pee
 }
 
 // UB [0, 32768) stages transfers. Keep scores live above it through the max exchange.
+// [40960, 55296) caches all STEPS rows of BASE_SHARD converted to FP32 on lane 0!
 constexpr int SCORES = 32768;
 constexpr int BIAS = 36864;
 constexpr int RESULT = 37888;
+constexpr int BASE_FP32_UB = 40960;
+constexpr int BASE_RAW_UB = 57344;
 static_assert(SHARD_SIZE / 2 * sizeof(float) <= SCORES && SCORES + PANEL * sizeof(float) <= PRODUCT);
 static_assert(PRODUCT + PANEL * sizeof(float) <= BIAS && BIAS + PANEL * sizeof(BF) <= RESULT);
 static_assert(16384 + (HIDDEN + K) * sizeof(float) <= RESULT);
+static_assert(BASE_FP32_UB + STEPS * PANEL * sizeof(float) <= BASE_RAW_UB);
+static_assert(BASE_RAW_UB + STEPS * PANEL * sizeof(BF) <= 240 * 1024);
 
 template <int N>
-__aicore__ inline void score_panel(Args args, __gm__ Scratch* scratch, int panel, int step, int rank) {
+__aicore__ inline void preload_base_shard(Args args, int panel) {
     int col = panel * PANEL;
-    ND<BF, 1, N> base(tensor_data<BF>(args, BASE_SHARD) + step * SHARD_SIZE + col);
-    Vec<BF, 1, N> raw;
-    Row<N> scores, product;
-    Row<(N + 63) / 64 * 64> vectors;
+    auto base_gm = tensor_data<BF>(args, BASE_SHARD) + col;
+#pragma unroll
+    for (int s = 0; s < STEPS; ++s) {
+        Vec<BF, 1, N> raw;
+        TASSIGN(raw, BASE_RAW_UB + s * N * sizeof(BF));
+        ND<BF, 1, N> src(base_gm + s * SHARD_SIZE);
+        TLOAD(raw, src);
+    }
+    loaded();
+#pragma unroll
+    for (int s = 0; s < STEPS; ++s) {
+        Vec<BF, 1, N> raw;
+        Row<N> fp32;
+        TASSIGN(raw, BASE_RAW_UB + s * N * sizeof(BF));
+        TASSIGN(fp32, BASE_FP32_UB + s * N * sizeof(float));
+        TCVT(fp32, raw, RoundMode::CAST_ROUND, SaturationMode::OFF);
+    }
+    pipe_barrier(PIPE_ALL);
+}
+
+template <int N>
+__aicore__ inline void score_panel_cached(__gm__ Scratch* scratch, int panel, int step, int rank, bool stochastic) {
+    int col = panel * PANEL;
+    Row<N> base_row, scores, product;
+    Row<(N + 63) / 64 * 64> vectors, base_vec, prod_vec;
     Row<8> result;
     Vec<int32_t, 1, 8> ids;
-    TASSIGN(raw, BIAS);
+    TASSIGN(base_row, BASE_FP32_UB + step * N * sizeof(float));
+    TASSIGN(base_vec, BASE_FP32_UB + step * N * sizeof(float));
     TASSIGN(scores, SCORES);
     TASSIGN(vectors, SCORES);
     TASSIGN(product, PRODUCT);
+    TASSIGN(prod_vec, PRODUCT);
     TASSIGN(result, RESULT);
     TASSIGN(ids, RESULT);
-    TLOAD(raw, base);
-    loaded();
-    TCVT(scores, raw, RoundMode::CAST_ROUND, SaturationMode::OFF);
     wait_intra_block(PIPE_V, PRODUCT_READY);
-    TADD(scores, scores, product);
-    firstMaxVF<decltype(vectors), decltype(result)>(result.data(), vectors.data(), N, rank * SHARD_SIZE + col);
+    if (stochastic) {
+        TADD(scores, base_row, product);
+        firstMaxVF<decltype(vectors), decltype(result)>(result.data(), vectors.data(), N, rank * SHARD_SIZE + col);
+    } else {
+        firstMaxImplVF<true, decltype(base_vec), decltype(prod_vec), decltype(result)>(
+            result.data(), base_vec.data(), prod_vec.data(), N, rank * SHARD_SIZE + col);
+    }
     scalar_ready();
     st_dev(pack_pair(result.GetValue(0), ids.GetValue(1)), scratch->panels + panel, 0);
 }
 
-// One reducer per destination, including the local rank.
+// One reducer per destination, including the local rank (stochastic path).
 __aicore__ inline void exchange_max(Args args, __gm__ Scratch* scratch, int id, int rank, int step) {
     if (id >= TP)
         return;
@@ -297,9 +389,9 @@ __aicore__ inline void exchange_max(Args args, __gm__ Scratch* scratch, int id, 
     TASSIGN(pairs, 0);
     TASSIGN(result, 256);
     ND<uint32_t, 1, 64> src(reinterpret_cast<__gm__ uint32_t*>(scratch->panels));
-    TLOAD(pairs, src);
+    TLOAD<pto::TLoadL2Hint::NotAllocKeep>(pairs, src);
     loaded();
-    panelMaxVF<decltype(pairs), decltype(result)>(result.data(), pairs.data());
+    foldWinnerPairsVF<decltype(pairs), decltype(result)>(result.data(), pairs.data());
     auto slot = reinterpret_cast<__gm__ uint32_t*>(mailbox(args, MAX_MAILBOX_BASE, step, rank));
     int peer = (rank + id) % TP;
     ND<uint32_t, 1, 8> dst(id == 0 ? slot : peer_address(slot, args[WIN_CTX], peer));
@@ -313,6 +405,88 @@ __aicore__ inline void exchange_max(Args args, __gm__ Scratch* scratch, int id, 
     }
 }
 
+// The window may contain logits from an earlier dispatch. Each receiver owns
+// one column of slots per peer and grants the sender access after the last clear.
+__aicore__ inline void prepare_greedy_mailboxes(Args args, int worker, int rank) {
+    const int peer = worker >= rank ? worker + 1 : worker;
+    for (int step = 0; step < STEPS; ++step) {
+        auto slot = reinterpret_cast<__gm__ uint64_t*>(mailbox(args, MAX_MAILBOX_BASE, step, peer));
+        st_dev(uint64_t{0}, slot, 0);
+    }
+    dsb(DSB_DDR);
+    auto ready = peer_address(tensor_data<int32_t>(args, SIGNAL), args[SIG_CTX], peer);
+    st_dev(uint32_t{1}, reinterpret_cast<__gm__ uint32_t*>(ready + rank * row_stride(args, SIGNAL)), 0);
+    dsb(DSB_DDR);
+}
+
+// Ordered FP32 magnitude in the high word, smaller token first on ties.
+// Both signed zeros have the same score. The low word omits the ready bit.
+__aicore__ inline uint64_t greedy_key(uint64_t pair) {
+    uint32_t bits = static_cast<uint32_t>(pair >> 32);
+    if (bits == 0x80000000u)
+        bits = 0;
+    const uint32_t flip = (0u - (bits >> 31)) | 0x80000000u;
+    return (static_cast<uint64_t>(bits ^ flip) << 32) | (~static_cast<uint32_t>(pair) & ~GREEDY_VALID_BIT);
+}
+
+__aicore__ inline uint32_t greedy_winner(__gm__ uint64_t* slots, int rank, uint64_t local) {
+    constexpr int stride = SLOT_BYTES / sizeof(uint64_t);
+    uint64_t words[TP - 1];
+#pragma unroll
+    for (int i = 0; i < TP - 1; ++i)
+        words[i] = ld_dev(slots + (rank ^ (i + 1)) * stride, 0);
+
+    uint64_t best = greedy_key(local);
+#pragma unroll
+    for (int i = 0; i < TP - 1; ++i) {
+        uint64_t word = words[i];
+        while (!(word & GREEDY_VALID_BIT))
+            word = ld_dev(slots + (rank ^ (i + 1)) * stride, 0);
+        const uint64_t candidate = greedy_key(word);
+        best = candidate > best ? candidate : best;
+    }
+    return ~static_cast<uint32_t>(best) & ~GREEDY_VALID_BIT;
+}
+
+// One tagged score per step. The first send consumes the receiver's grant.
+__aicore__ inline void exchange_and_reduce_max_greedy(Args args, __gm__ Scratch* scratch, int id, int rank, int step) {
+    if (id >= TP)
+        return;
+    Vec<uint32_t, 1, 64> pairs;
+    Vec<uint32_t, 1, 8> result;
+    TASSIGN(pairs, 0);
+    TASSIGN(result, 256);
+    ND<uint32_t, 1, 64> src(reinterpret_cast<__gm__ uint32_t*>(scratch->panels));
+    TLOAD<pto::TLoadL2Hint::NotAllocKeep>(pairs, src);
+    loaded();
+    foldWinnerPairsVF<decltype(pairs), decltype(result)>(result.data(), pairs.data());
+    scalar_ready();
+    const uint32_t local_tok = result.GetValue(0);
+    const uint32_t local_score_bits = result.GetValue(1);
+    if (id < TP - 1) {
+        const int peer = id >= rank ? id + 1 : id;
+        if (step == 0) {
+            auto ready = tensor_data<int32_t>(args, SIGNAL) + peer * row_stride(args, SIGNAL);
+            auto flag = reinterpret_cast<__gm__ uint32_t*>(ready);
+            while (ld_dev(flag, 0) == 0) {}
+            st_dev(uint32_t{0}, flag, 0);
+        }
+        const uint64_t tagged =
+            (static_cast<uint64_t>(local_score_bits) << 32) | static_cast<uint64_t>(local_tok | GREEDY_VALID_BIT);
+        auto local_slot = reinterpret_cast<__gm__ uint64_t*>(mailbox(args, MAX_MAILBOX_BASE, step, rank));
+        auto remote_slot = peer_address(local_slot, args[WIN_CTX], peer);
+        st_dev(tagged, remote_slot, 0);
+        dsb(DSB_DDR);
+    } else {
+        auto slots = reinterpret_cast<__gm__ uint64_t*>(mailbox(args, MAX_MAILBOX_BASE, step, 0));
+        const uint64_t local = (static_cast<uint64_t>(local_score_bits) << 32) | local_tok;
+        const uint32_t token = greedy_winner(slots, rank, local);
+        // The next invocation clears all seven step-private slots before granting reuse.
+        st_dev(token, reinterpret_cast<__gm__ uint32_t*>(&scratch->selected[step].token), 0);
+        dsb(DSB_DDR);
+    }
+}
+
 __aicore__ inline void reduce_max(Args args, int step, __gm__ Candidate* dst) {
     auto slots = reinterpret_cast<__gm__ uint64_t*>(mailbox(args, MAX_MAILBOX_BASE, step, 0));
     uint64_t best = ld_dev(slots, 0);
@@ -322,9 +496,11 @@ __aicore__ inline void reduce_max(Args args, int step, __gm__ Candidate* dst) {
         if (high_float(pair) > high_float(best))
             best = pair;
     }
-    dst->maximum = high_float(best);
-    dst->token = static_cast<int32_t>(best);
-    flush_line(dst);
+    st_dev(__builtin_bit_cast(uint32_t, high_float(best)),
+           reinterpret_cast<__gm__ uint32_t*>(&dst->maximum), 0);
+    st_dev(static_cast<uint32_t>(best),
+           reinterpret_cast<__gm__ uint32_t*>(&dst->token), 0);
+    dsb(DSB_DDR);
 }
 
 template <int N>
@@ -343,7 +519,6 @@ __aicore__ inline void exponentiate(__gm__ Scratch* scratch, __gm__ float* dst, 
     TASSIGN(rowsum_tmp, SCORES);
     TASSIGN(parts, RESULT);
     TROWSUM(parts, grid, rowsum_tmp);
-    // The 288-column tail contributes nine live sums in its padded 16-float slot.
     Row<16> line;
     TASSIGN(line, RESULT);
     ND<float, 1, N> weights(dst + panel * PANEL);
@@ -382,7 +557,16 @@ __aicore__ inline int sample_step(Args args, int step, float draw) {
     return choose_token(weights, start, threshold);
 }
 
-__aicore__ inline float confidence(Args args, __gm__ Scratch* scratch, int step) {
+// Keep CONF_WEIGHT resident in UB at [16384, 37888) across all STEPS on the confidence worker!
+__aicore__ inline void preload_conf_weight(Args args) {
+    Row<HIDDEN + K> weights;
+    TASSIGN(weights, 16384);
+    ND<float, 1, HIDDEN + K> w(tensor_data<float>(args, CONF_WEIGHT));
+    TLOAD(weights, w);
+    loaded();
+}
+
+__aicore__ inline float confidence_cached(Args args, __gm__ Scratch* scratch, int step) {
     int token = previous(args, scratch, step);
     Vec<BF, 1, HIDDEN> hidden;
     Vec<BF, 1, K> embedding;
@@ -396,34 +580,34 @@ __aicore__ inline float confidence(Args args, __gm__ Scratch* scratch, int step)
     TASSIGN(result, RESULT);
     ND<BF, 1, HIDDEN> x(tensor_data<BF>(args, HEAD_HIDDEN) + step * HIDDEN);
     ND<BF, 1, K> w1(tensor_data<BF>(args, MARKOV_W1) + token * K);
-    ND<float, 1, HIDDEN + K> w(tensor_data<float>(args, CONF_WEIGHT));
     TLOAD(hidden, x);
     TLOAD(embedding, w1);
-    TLOAD(weights, w);
     loaded();
     confidenceVF<decltype(input), decltype(weights), decltype(result)>(result.data(), input.data(), weights.data());
     scalar_ready();
-    return result.GetValue(0);
+    float val = result.GetValue(0);
+    set_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
+    wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
+    return val;
 }
 
-// Lane one sends both halves of each shard concurrently with the next projection.
-__aicore__ inline void gather_row(Args args, __gm__ Scratch* scratch, int rank, int worker,
-                                 int step, bool stochastic) {
-    if (stochastic && worker < 2 * (TP - 1)) {
+__aicore__ inline void send_exp_row(Args args, int rank, int worker, int step) {
+    if (worker < 2 * (TP - 1)) {
         int index = worker / 2;
         int peer = index >= rank ? index + 1 : index;
         auto src = exp_row(args, step) + rank * SHARD_SIZE + (worker % 2) * (SHARD_SIZE / 2);
         put<SHARD_SIZE / 2>(src, args[WIN_CTX], peer);
         stores_ready();
-    } else if (worker == 2 * (TP - 1)) {
-        scratch->confidence[step].value = confidence(args, scratch, step);
-        flush_line(&scratch->confidence[step]);
     }
 }
 
+__aicore__ inline void store_confidence_cached(Args args, __gm__ Scratch* scratch, int step) {
+    float val = confidence_cached(args, scratch, step);
+    st_dev(__builtin_bit_cast(uint32_t, val), reinterpret_cast<__gm__ uint32_t*>(&scratch->confidence[step].value), 0);
+    dsb(DSB_DDR);
+}
+
 __aicore__ inline float partial_sum(__gm__ float* row, int lane) {
-    // Fetch all 20 blocks with one strided DMA. Keep the FP32 adds
-    // in their original order so the proposal normalization is unchanged.
     constexpr int width = LANES * NORM_TILE;
     constexpr int base = 8192;
     static_assert(base + 20 * NORM_TILE * sizeof(float) <= 240 * 1024);
@@ -499,8 +683,9 @@ __aicore__ inline void store_probs(Args args, __gm__ Scratch* scratch, int id, b
             loaded();
             TDIVS(values, raw, scratch->norm[step].value);
         } else {
-            flush_line(&scratch->selected[step]);
-            int offset = scratch->selected[step].token - start;
+            int token = static_cast<int32_t>(
+                ld_dev(reinterpret_cast<__gm__ uint32_t*>(&scratch->selected[step].token), 0));
+            int offset = token - start;
             TEXPANDS(values, 0.0f);
             if (offset >= 0 && offset < WIDTH) {
                 scalar_ready();
@@ -511,11 +696,56 @@ __aicore__ inline void store_probs(Args args, __gm__ Scratch* scratch, int id, b
         }
         ND<float, 1, WIDTH> dst(probs + tile * WIDTH);
         computed();
-        TSTORE(dst, values);
+        TSTORE<pto::TStoreL2Hint::NotAllocClean>(dst, values);
     }
 }
 
-__aicore__ inline void publish(Args args, __gm__ Scratch* scratch, bool commit) {
+__aicore__ inline void clear_signal_rows(Args args, Arg arg, int rows) {
+    auto ptr = tensor_data<int32_t>(args, arg);
+    const int64_t stride = row_stride(args, arg);
+    for (int i = 0; i < rows; ++i)
+        st_dev(uint32_t{0}, reinterpret_cast<__gm__ uint32_t*>(ptr + i * stride), 0);
+    dsb(DSB_DDR);
+}
+
+__aicore__ inline void clear_prior_signals(Args args, int worker) {
+    if (worker == 1) clear_signal_rows(args, MESH_SIG, MESH_SIGNAL_ROWS);
+    else if (worker == 2) clear_signal_rows(args, ENGRAM_SIG, TP);
+    else if (worker == 3) clear_signal_rows(args, TARGET_SIG, TP);
+}
+
+template <uint16_t Base>
+__aicore__ inline void aiv_signal_pp(bool even) {
+    if (even) mega_sync::aiv_signal<Base>();
+    else mega_sync::aiv_signal<Base + 1>();
+}
+
+template <uint16_t Base>
+__aicore__ inline void aiv_signal_scalar_pp(bool even) {
+    if (even) mega_sync::aiv_signal_after_scalar<Base>();
+    else mega_sync::aiv_signal_after_scalar<Base + 1>();
+}
+
+template <uint16_t Base, pipe_t Pipe>
+__aicore__ inline void aiv_wait_pp(bool even) {
+    if (even) mega_sync::aiv_wait<Base, Pipe>();
+    else mega_sync::aiv_wait<Base + 1, Pipe>();
+}
+
+__aicore__ inline void step_release_pp(bool even, bool wrote_scalar, bool need_scalar_wait, bool forward_cube) {
+    if (wrote_scalar) aiv_signal_scalar_pp<MARKOV_AIV_STEP_BASE>(even);
+    else aiv_signal_pp<MARKOV_AIV_STEP_BASE>(even);
+    if (need_scalar_wait) {
+        aiv_wait_pp<MARKOV_AIV_STEP_BASE, PIPE_S>(even);
+        dsb(DSB_DDR);
+    } else if (even) {
+        mega_sync::aiv_forward_to_aic<MARKOV_AIV_STEP_BASE, MARKOV_LOCAL_STEP_BASE>(forward_cube);
+    } else {
+        mega_sync::aiv_forward_to_aic<MARKOV_AIV_STEP_BASE + 1, MARKOV_LOCAL_STEP_BASE + 1>(forward_cube);
+    }
+}
+
+__aicore__ inline void publish(Args args, __gm__ Scratch* scratch, bool commit, bool compact_point_mass) {
     auto drafts = tensor_data<int32_t>(args, DRAFT_IDS);
     auto confidences = tensor_data<float>(args, CONFIDENCES);
     auto tokens = tensor_data<int64_t>(args, STATE_TOKENS);
@@ -526,11 +756,12 @@ __aicore__ inline void publish(Args args, __gm__ Scratch* scratch, bool commit) 
         flush_line(tokens + STEPS);
     }
     for (int s = 0; s < STEPS; ++s) {
-        flush_line(&scratch->selected[s]);
-        flush_line(&scratch->confidence[s]);
-        int token = scratch->selected[s].token;
+        int token = static_cast<int32_t>(
+            ld_dev(reinterpret_cast<__gm__ uint32_t*>(&scratch->selected[s].token), 0));
+        float conf = __builtin_bit_cast(
+            float, static_cast<uint32_t>(ld_dev(reinterpret_cast<__gm__ uint32_t*>(&scratch->confidence[s].value), 0)));
         drafts[s] = token;
-        confidences[s] = scratch->confidence[s].value;
+        confidences[s] = conf;
         if (commit)
             tokens[s + 1] = static_cast<int64_t>(token);
     }
@@ -544,6 +775,10 @@ __aicore__ inline void publish(Args args, __gm__ Scratch* scratch, bool commit) 
     if (commit) {
         auto state_meta = tensor_data<int32_t>(args, STATE_META);
         flush_line(state_meta);
+        if (compact_point_mass)
+            state_meta[STATE_PROPOSAL_FORMAT] = PROPOSAL_POINT_MASS;
+        else if (state_meta[STATE_PROPOSAL_FORMAT] == PROPOSAL_POINT_MASS)
+            state_meta[STATE_PROPOSAL_FORMAT] = 0;
         state_meta[4] = STEPS;
         flush_line(state_meta);
     }
@@ -552,88 +787,178 @@ __aicore__ inline void publish(Args args, __gm__ Scratch* scratch, bool commit) 
     publish_handled(args, 1);
 }
 
-__aicore__ inline void propose(Args args, int worker, int lane, int rank, float temp) {
+__aicore__ inline void propose(Args args, int worker, int lane, int rank, float temp, int mode) {
     auto scratch = workspace(args);
     int id = 2 * worker + lane;
-    bool stochastic = temp >= EPS;
+    const bool force_greedy = (mode & MODE_FORCE_GREEDY) != 0;
+    const bool compact_greedy = (mode & MODE_COMPACT_GREEDY) != 0;
+    const bool clear_signals = (mode & MODE_CLEAR_SIGNALS) != 0;
+    const bool stochastic = (!force_greedy) && (temp >= EPS);
+    const bool is_conf_worker = (lane == 1 && worker == 2 * (TP - 1));
+
+    refresh_all_peers(args[WIN_CTX]);
+    refresh_all_peers(args[SIG_CTX]);
+    dsb(DSB_DDR);
+
+    // Preload all STEPS rows of BASE_SHARD on lane 0 and CONF_WEIGHT on the confidence worker
+    // completely overlapped with Cube's 256 KiB cold MARKOV_W2 HBM load!
+    if (lane == 0) {
+        if (worker == 31)
+            preload_base_shard<TAIL>(args, worker);
+        else
+            preload_base_shard<PANEL>(args, worker);
+    } else if (!stochastic && worker < TP - 1) {
+        prepare_greedy_mailboxes(args, worker, rank);
+    } else if (is_conf_worker) {
+        preload_conf_weight(args);
+    }
+
+    if (!stochastic) {
+        // Order greedy mailbox zeroing (PIPE_S on lane 1, workers 0..TP-2) before step-0 greedy_winner.
+        // Overlapped with Cube's cold 256 KiB MARKOV_W2 HBM load.
+        if (lane == 1 && worker < TP - 1)
+            mega_sync::aiv_signal_after_scalar<MARKOV_AIV_GREEDY_PREP>();
+        else
+            mega_sync::aiv_signal<MARKOV_AIV_GREEDY_PREP>();
+        if (lane == 0 && worker == TP - 1) {
+            mega_sync::aiv_wait<MARKOV_AIV_GREEDY_PREP, PIPE_S>();
+            dsb(DSB_DDR);
+        } else {
+            mega_sync::aiv_wait<MARKOV_AIV_GREEDY_PREP, PIPE_MTE3>();
+        }
+    }
+
     uint32_t seed = 0;
     uint32_t position = 0;
     if (stochastic && id == 0) {
         seed = fresh(tensor_data<int32_t>(args, SEEDS));
         position = fresh(tensor_data<int32_t>(args, FIRST_POSITIONS));
     }
+
     for (int step = 0; step < STEPS; ++step) {
+        const bool even = (step & 1) == 0;
         if (lane == 0) {
             if (worker == 31)
-                score_panel<TAIL>(args, scratch, worker, step, rank);
+                score_panel_cached<TAIL>(scratch, worker, step, rank, stochastic);
             else
-                score_panel<PANEL>(args, scratch, worker, step, rank);
-        } else if (step > 0) {
-            gather_row(args, scratch, rank, worker, step - 1, stochastic);
-        }
-        sync_vec();
-        exchange_max(args, scratch, id, rank, step);
-        if (id == 0) {
-            wait_peers(args, 2 * step);
-            reduce_max(args, step, &scratch->selected[step]);
+                score_panel_cached<PANEL>(scratch, worker, step, rank, stochastic);
+            aiv_signal_scalar_pp<MARKOV_AIV_PANELS_BASE>(even);
+            if (worker < TP) {
+                aiv_wait_pp<MARKOV_AIV_PANELS_BASE, PIPE_MTE2>(even);
+                if (stochastic) {
+                    exchange_max(args, scratch, worker, rank, step);
+                    if (worker == 0) {
+                        wait_peers(args, 2 * step);
+                        reduce_max(args, step, &scratch->selected[step]);
+                    }
+                } else {
+                    exchange_and_reduce_max_greedy(args, scratch, worker, rank, step);
+                }
+            } else {
+                aiv_wait_pp<MARKOV_AIV_PANELS_BASE, PIPE_MTE3>(even);
+            }
+        } else {
+            // Lane 1 writes no panel scores; pre-arrive so send_exp_row, confidence, and signal clears overlap.
+            aiv_signal_pp<MARKOV_AIV_PANELS_BASE>(even);
+            if (step == 0 && clear_signals && worker >= 1 && worker <= 3)
+                clear_prior_signals(args, worker);
+            if (stochastic && step > 0)
+                send_exp_row(args, rank, worker, step - 1);
+            if (!stochastic && is_conf_worker)
+                store_confidence_cached(args, scratch, step);
+            aiv_wait_pp<MARKOV_AIV_PANELS_BASE, PIPE_MTE3>(even);
         }
 
         if (stochastic) {
-            sync_vec();
+            if (even) mega_sync::aiv_barrier_ddr<MARKOV_AIV_MAX_BASE>();
+            else mega_sync::aiv_barrier_ddr<MARKOV_AIV_MAX_BASE + 1>();
             if (lane == 0) {
                 auto dst = exp_row(args, step) + rank * SHARD_SIZE;
-                flush_line(&scratch->selected[step]);
-                float maximum = scratch->selected[step].maximum;
-                if (worker == 31)
-                    exponentiate<TAIL>(scratch, dst, worker, maximum, temp);
-                else
-                    exponentiate<PANEL>(scratch, dst, worker, maximum, temp);
+                float maximum = __builtin_bit_cast(
+                    float,
+                    static_cast<uint32_t>(ld_dev(reinterpret_cast<__gm__ uint32_t*>(&scratch->selected[step].maximum), 0)));
+                if (worker == 31) exponentiate<TAIL>(scratch, dst, worker, maximum, temp);
+                else exponentiate<PANEL>(scratch, dst, worker, maximum, temp);
             }
-            // Release local exp scores before advertising the mass slot to any peer.
-            sync_vec();
-            // Pack directly into each destination. Lane one can still send the final score row.
+            aiv_signal_pp<MARKOV_AIV_EXP_BASE>(even);
             if (lane == 0 && worker < TP) {
+                aiv_wait_pp<MARKOV_AIV_EXP_BASE, PIPE_MTE2>(even);
                 auto payload = mailbox(args, MASS_MAILBOX_BASE, step, rank);
                 int peer = (rank + worker) % TP;
                 auto dst = worker == 0 ? payload : peer_address(payload, args[WIN_CTX], peer);
                 pack_masses(scratch->sub_sums, dst, rank);
                 stores_ready();
-                if (worker == 0)
-                    dsb(DSB_DDR);
-                else
-                    notify(args, 2 * step + 1, peer);
+                if (worker == 0) dsb(DSB_DDR);
+                else notify(args, 2 * step + 1, peer);
+            } else if (lane == 1 && worker < 2 * (TP - 1)) {
+                aiv_wait_pp<MARKOV_AIV_EXP_BASE, PIPE_MTE2>(even);
+                if (step == STEPS - 1)
+                    send_exp_row(args, rank, worker, step);
+            } else {
+                aiv_wait_pp<MARKOV_AIV_EXP_BASE, PIPE_MTE3>(even);
             }
-            if (step == STEPS - 1 && lane == 1)
-                gather_row(args, scratch, rank, worker, step, true);
+            if (is_conf_worker)
+                store_confidence_cached(args, scratch, step);
             if (id == 0) {
                 float draw = uniform(seed, position + step, PROPOSAL_STREAM);
                 wait_peers(args, 2 * step + 1);
-                scratch->selected[step].token = sample_step(args, step, draw);
-                flush_line(&scratch->selected[step]);
+                int tok = sample_step(args, step, draw);
+                st_dev(static_cast<uint32_t>(tok),
+                       reinterpret_cast<__gm__ uint32_t*>(&scratch->selected[step].token), 0);
+                dsb(DSB_DDR);
             }
-        } else if (step == STEPS - 1 && lane == 1) {
-            gather_row(args, scratch, rank, worker, step, false);
+            if (step + 1 < STEPS) {
+                const bool wrote_scalar = id == 0 ||
+                                          (step == 0 && clear_signals && lane == 1 && worker >= 1 && worker <= 3);
+                step_release_pp(even, wrote_scalar, is_conf_worker, lane == 0);
+            } else {
+                if (id == 0 || is_conf_worker)
+                    mega_sync::aiv_signal_after_scalar<MARKOV_AIV_FINAL_DONE>();
+                else
+                    mega_sync::aiv_signal<MARKOV_AIV_FINAL_DONE>();
+                mega_sync::aiv_wait<MARKOV_AIV_FINAL_DONE, PIPE_S>();
+                dsb(DSB_DDR);
+            }
+        } else {
+            if (step + 1 < STEPS) {
+                const bool wrote_scalar = (lane == 0 && worker == TP - 1) ||
+                                          (step == 0 && clear_signals && lane == 1 && worker >= 1 && worker <= 3);
+                step_release_pp(even, wrote_scalar, is_conf_worker, lane == 0);
+            } else {
+                if ((lane == 0 && worker == TP - 1) || is_conf_worker)
+                    mega_sync::aiv_signal_after_scalar<MARKOV_AIV_FINAL_DONE>();
+                else
+                    mega_sync::aiv_signal<MARKOV_AIV_FINAL_DONE>();
+                if (id == 0 || !compact_greedy) {
+                    mega_sync::aiv_wait<MARKOV_AIV_FINAL_DONE, PIPE_S>();
+                    dsb(DSB_DDR);
+                } else {
+                    mega_sync::aiv_wait<MARKOV_AIV_FINAL_DONE, PIPE_MTE3>();
+                }
+            }
         }
-        sync_mix();
     }
 
     if (stochastic) {
-        // The last mixed barrier covers both half-shard transfers per step per peer.
         if (id < TP - 1)
             notify(args, 2 * STEPS, id >= rank ? id + 1 : id);
         if (id == 0)
             wait_peers(args, 2 * STEPS);
         sync_vec();
     }
-    bool commit = can_commit(args);
-    if (commit) {
+    const bool compact_point_mass = (!stochastic) && compact_greedy;
+    const bool commit = can_commit(args);
+    if (commit && !compact_point_mass) {
         if (stochastic)
             normalize(args, scratch, id);
         store_probs(args, scratch, id, stochastic);
     }
-    sync_vec();
+    if (stochastic && clear_signals && id == 4)
+        clear_signal_rows(args, SIGNAL, STEPS * TP);
+    if (stochastic || (commit && !compact_point_mass))
+        sync_vec();
     if (id == 0)
-        publish(args, scratch, commit);
+        publish(args, scratch, commit, compact_point_mass);
 }
 #endif
 } // namespace
@@ -643,17 +968,23 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
 #if defined(__DAV_VEC__)
     set_mask_norm();
     set_vector_mask(-1, -1);
+    set_ctrl(sbitset0(get_ctrl(), 60));
 #endif
-    int worker = get_block_idx(args);
-    float temp = fresh(tensor_data<float>(args, TEMPERATURES));
-    int k = fresh(tensor_data<int32_t>(args, TOP_KS));
-    float p = fresh(tensor_data<float>(args, TOP_PS));
-    if (filtered(temp, k, p)) {
+    const int worker = get_block_idx(args);
+    const int mode = static_cast<int>(args[MODE]);
+    const bool force_greedy = (mode & MODE_FORCE_GREEDY) != 0;
+    float temp = 0.0f;
+    if (!force_greedy) {
+        temp = fresh(tensor_data<float>(args, TEMPERATURES));
+        int k = fresh(tensor_data<int32_t>(args, TOP_KS));
+        float p = fresh(tensor_data<float>(args, TOP_PS));
+        if (filtered(temp, k, p)) {
 #if defined(__DAV_VEC__)
-        if (worker == 0 && get_sub_block_id(args) == 0)
-            publish_handled(args, 0);
+            if (worker == 0 && get_sub_block_id(args) == 0)
+                publish_handled(args, 0);
 #endif
-        return;
+            return;
+        }
     }
     int rank = static_cast<int>(args[RANK]);
 #if defined(__DAV_CUBE__)
@@ -662,7 +993,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     else
         cube<PANEL>(args, worker, rank);
 #elif defined(__DAV_VEC__)
-    propose(args, worker, get_sub_block_id(args), rank, temp);
+    propose(args, worker, get_sub_block_id(args), rank, temp, mode);
 #endif
     pipe_barrier(PIPE_ALL);
 }
