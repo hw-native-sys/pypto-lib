@@ -47,6 +47,12 @@ def load_dspark_kernel(
     directory: Path, scratch: Path, phase: str, *, native_w13_sha256: str | None = None,
 ) -> CompiledArtifact:
     """Validate the selected binary-ready artifact before binding the worker."""
+    pointer = json.loads((directory / "kernel.json").read_text())
+    if isinstance(pointer, dict) and pointer.get("platform") == "a5":
+        if pointer.get("routed_w13_layout") == "banked":
+            raise ValueError("Banked V4.1 graphs are for reference only. Rebuild with --routed-w13-layout native_w13")
+        if native_w13_sha256 is None and "routed_w13_layout" in pointer:
+            raise ValueError("A5 native_w13 requires a pinned manifest digest")
     if native_w13_sha256 is None:
         from config import NATIVE_DECODE  # noqa: PLC0415
 
@@ -63,7 +69,6 @@ def load_dspark_kernel(
             "cp_size": 1, "lm_head_tp_size": 1, "decode_batch": 16, "draft_tokens": 3,
             "engram_table_rows": [384006168, 384016682], "packed_routed_weights": False,
         }
-    pointer = json.loads((directory / "kernel.json").read_text())
     if not isinstance(pointer, dict) or pointer.get("request") != request:
         hint = "rerun prepare.py" if platform == "a2a3" else "check the native W13 graph"
         raise ValueError(f"Incompatible DSpark request layout in {directory}; {hint}")

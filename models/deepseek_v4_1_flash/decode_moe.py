@@ -255,7 +255,7 @@ def decode_megamoe(
         indices, normalized, weights, output,
         w1, w1_scale, w3, w3_scale, w2, w2_scale,
         shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
-        workspace, num_tokens, prepared_input=True,
+        workspace, num_tokens, prepared_input=True, native_w13_layer=0,
     )
 
 
@@ -431,6 +431,7 @@ def l2_megamoe(
 ):
     """Apply the previous attention post and run the current FFN."""
     previous.bind_dynamic(0, T_DYN)
+    pl.system.set_outer_calendar_hash(local_num_tokens)
     mhc_rows = pl.tensor.dim(previous, 0)
     x_norm = pl.create_tensor([mhc_rows, D], dtype=pl.BF16)
     mega_mhc_moe(
@@ -509,7 +510,7 @@ def l3_megamoe(
             shared_w2[r], shared_w2_scale_r, shared_w3[r], shared_w3_scale_r,
             moe_workspace, local_num_tokens, force_topk[r], output[r], next_residual[r],
             next_post_mix[r],
-            next_residual_mix[r], next_pre_mix[r], worker=r, outer_calendar_hash=local_num_tokens,
+            next_residual_mix[r], next_pre_mix[r], worker=r,
         )
 
 
@@ -971,6 +972,7 @@ def _validate_eplb_map_routes(
     balanced_ids: pl.Out[pl.Tensor[[_EPLB_TEST_CAPACITY, TOPK], pl.INT32]],
 ):
     """Standalone device entry that validates EPLB replica mapping."""
+    pl.system.set_outer_calendar_hash(num_tokens)
     physical_ids = eplb_map_routes(
         logical_ids, logical_to_physical, replica_count, physical_ids,
         num_tokens, rank, layer_id,
@@ -1136,7 +1138,7 @@ def _compare_ffn_paths(
     )
     megamoe(
         indices, normalized, weights, split, w1, s1, w3, s3, w2, s2, sw1, ss1, sw3, ss3, sw2, ss2,
-        window, active, prepared_input=True,
+        window, active, prepared_input=True, native_w13_layer=0,
     )
     # Match target and draft dispatch. The fused kernel requires all 32
     # clusters. On smaller devices compare HC-prepared MXFP8 with MegaMoE's
@@ -1164,7 +1166,7 @@ def _compare_ffn_paths(
     else:
         megamoe(
             indices, normalized, weights, fused, w1, s1, w3, s3, w2, s2, sw1, ss1, sw3, ss3, sw2, ss2,
-            window, active, prepared_input=False,
+            window, active, prepared_input=False, native_w13_layer=0,
         )
 
 
@@ -1202,6 +1204,7 @@ def _check_ffn_rank(
     draft: pl.InOut[pl.Tensor[[_EPLB_TEST_CAPACITY, D], pl.BF16]],
     draft_ref: pl.InOut[pl.Tensor[[_EPLB_TEST_CAPACITY, D], pl.BF16]],
 ):
+    pl.system.set_outer_calendar_hash(0)
     _compare_ffn_paths(
         previous, residual, pre_mix, prev_post_mix, prev_residual_mix, hc_ffn_fn, hc_ffn_scale, hc_ffn_base,
         norm_weight, gate_weight, correction_bias, l2p, counts,
