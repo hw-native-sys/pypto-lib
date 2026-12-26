@@ -19,7 +19,8 @@ from config import (
 )
 from decode_indexer import (
     c1a_index, c1a_norm_rotate_index_key, c1a_project_index_key, publish_index_rows, score_select_c1a_groups,
-    select_candidate_block_pool,
+    prepare_reindex, select_candidate_block_pool, tp2_pack_index, tp2_merge_index,
+    _score_c1a_history, _select_logical_index_topk,
 )
 from hc import hc_decode_mixes, hc_head_norm_qkv_decode
 from o_proj import ATTN_PARTIAL_WIDTH, decode_o_proj_nz_from_attention as o_proj, decode_tp_output_post
@@ -92,6 +93,11 @@ def decode_c1a_full(
     topk_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
     pool_block_ids: pl.Tensor[[T_DYN, INDEX_POOL_BLOCKS_DYN], pl.INT32],
     pool_block_counts: pl.Tensor[[T_DYN], pl.INT32],
+    pool_k: pl.Tensor,
+    pool_scales: pl.Tensor,
+    pool_valid: pl.Tensor,
+    pool_route: pl.Tensor,
+    pool_ready: pl.Array[1, pl.TASK_ID],
     output: pl.Tensor[[LOCAL_T_DYN, HC_MULT, D], pl.FP32],
     next_pre_mix: pl.Tensor[[LOCAL_T_DYN, HC_MULT], pl.FP32],
     ffn_input: pl.Tensor[[LOCAL_T_DYN, D], pl.BF16],
@@ -103,7 +109,11 @@ def decode_c1a_full(
     attention_epoch: pl.Scalar[pl.INT32],
     selected: pl.Tensor[[LOCAL_T_DYN, 640, HEAD_DIM], pl.BF16],
     indices: pl.Tensor[[LOCAL_T_DYN, 640], pl.INT32],
-    local_b4: pl.Scalar[pl.BOOL] = False,
+    local_b4: pl.Scalar[pl.BOOL],
+    index_window: pld.DistributedTensor,
+    index_signal: pld.DistributedTensor,
+    index_count: pl.Scalar[pl.INT32],
+    split_index: pl.constexpr,
 ):
     tokens = pl.tensor.dim(x_hc, 0)
     post_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
@@ -156,17 +166,53 @@ def decode_c1a_full(
         num_tokens, score_width, x_ready,
         qb_payload, qb_scales,
     )
-    topk_tid, scores_tid = score_select_c1a_groups(
-        index_query, index_query_scale, index_weights,
-        index_cache, index_cache_scale, index_block_table, request_ids, compressed_lens,
-        scores, topk_indices,
-        num_tokens, index_ready, query_tid, weights_tid,
-        pl.tensor.dim(pool_block_ids, 1),
-    )
-    pool_tid = select_candidate_block_pool(
-        scores, compressed_lens, pool_block_ids, pool_block_counts, num_tokens, scores_tid,
-    )
-    selection_ready = pl.system.task_dummy(deps=[topk_tid, pool_tid, compressed_ready])
+    local_pool = pl.array.create(1, pl.TASK_ID)
+    completed = pl.array.create(1, pl.TASK_ID)
+    if split_index:
+        if index_count < num_tokens:
+            rows = pl.cast(index_count, pl.INDEX)
+            q, qs, qw, req, lens, row_start, packed = tp2_pack_index(
+                index_query, index_query_scale, index_weights, request_ids, compressed_lens,
+                num_tokens, query_tid, weights_tid, tp_rank, rows,
+            )
+            logical = pl.create_tensor([rows, INDEX_TOPK], dtype=pl.INT32)
+            partial_scores = pl.create_tensor([rows, score_width], dtype=pl.FP32)
+            scored = _score_c1a_history(
+                q, qs, qw, index_cache, index_cache_scale, index_block_table,
+                req, lens, partial_scores, index_count, index_ready, packed, packed,
+            )
+            selected_tid = _select_logical_index_topk(
+                partial_scores, lens, index_block_table, req, logical, index_count, scored,
+            )
+            owned_pool = select_candidate_block_pool(
+                partial_scores, lens, pool_block_ids, pool_block_counts, index_count, scored,
+            )
+            merged = tp2_merge_index(
+                logical, row_start, index_block_table, request_ids, compressed_lens, topk_indices, num_tokens,
+                selected_tid, group_base, tp_rank, index_window, index_signal, False,
+            )
+            shared_selection = pl.system.task_dummy(deps=[merged, owned_pool, compressed_ready])
+            candidates = pl.system.task_dummy(deps=[index_ready, owned_pool])
+            pool_ready[0] = prepare_reindex(
+                index_cache, index_cache_scale, index_block_table, req, lens, pool_block_ids, pool_block_counts,
+                pool_k, pool_scales, pool_valid, pool_route, index_count, candidates,
+            )
+            completed[0] = shared_selection
+    if index_count == num_tokens:
+        topk_tid, scores_tid = score_select_c1a_groups(
+            index_query, index_query_scale, index_weights,
+            index_cache, index_cache_scale, index_block_table, request_ids, compressed_lens,
+            scores, topk_indices,
+            num_tokens, index_ready, query_tid, weights_tid,
+            pl.tensor.dim(pool_block_ids, 1),
+        )
+        pool_tid = select_candidate_block_pool(
+            scores, compressed_lens, pool_block_ids, pool_block_counts, num_tokens, scores_tid,
+        )
+        local_selection = pl.system.task_dummy(deps=[topk_tid, pool_tid, compressed_ready])
+        completed[0] = local_selection
+        local_pool[0] = pool_tid
+    selection_ready = completed[0]
     attended = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     selected_ret, indices_ret, gather_tid = gather_packed(
         window_cache, window_cache_scale, compressed_cache, compressed_cache_scale,
@@ -184,4 +230,11 @@ def decode_c1a_full(
         attn_out, output_window, output_arrived, group_base, tp_rank, num_tokens, attention_epoch,
         x_hc, post_mix, residual_mix, next_pre_mix, output, ffn_input, local_b4,
     )
+    # Keep the unsplit candidate gather off the attention path.
+    if index_count == num_tokens:
+        candidates_ready = pl.system.task_dummy(deps=[index_ready, local_pool[0]])
+        pool_ready[0] = prepare_reindex(
+            index_cache, index_cache_scale, index_block_table, request_ids, compressed_lens,
+            pool_block_ids, pool_block_counts, pool_k, pool_scales, pool_valid, pool_route, num_tokens, candidates_ready,
+        )
     return output

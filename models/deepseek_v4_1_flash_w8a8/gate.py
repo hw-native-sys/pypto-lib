@@ -319,7 +319,7 @@ def _gate_panel_from_fp32(
                     indices[row : row + ROUTE_SELECT_T_TILE, :] = pl.set_validshape(zero_ids, ROUTE_SELECT_T_TILE, top_k)
                     weights[row : row + ROUTE_SELECT_T_TILE, :] = pl.set_validshape(zero_weights, ROUTE_SELECT_T_TILE, top_k)
         else:
-            with pl.at(level=pl.Level.CORE_GROUP, name_hint="gate_pre_route"):
+            with pl.at(level=pl.Level.CORE_GROUP, name_hint="gate_pre_route", allow_early_resolve=decode):
                 for zt in pl.range(active_tokens, capacity):
                     for zk in pl.range(top_k):
                         zero_index = pl.cast(0, pl.INT32)
@@ -334,7 +334,7 @@ def _gate_panel_from_fp32(
     # Reserve the available clusters before any local Cube-to-Vector transfer.
     gate_bias_source = pl.reshape(gate_bias, [1, n_experts])
     gate_bias_matrix = pl.create_tensor([1, SCORE_PAD], dtype=pl.FP32)
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="gate_bias_pad"):
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="gate_bias_pad", allow_early_resolve=decode):
         bias = pl.slice(gate_bias_source, [1, SCORE_PAD], [0, 0], valid_shape=[1, n_experts])
         bias = pl.set_validshape(pl.fillpad(bias, pad_value=pl.PadValue.zero), 1, SCORE_PAD)
         gate_bias_matrix[:, :] = bias
@@ -355,7 +355,7 @@ def _gate_panel_from_fp32(
                 route_scores_buf[row : row + m_tile, expert : expert + n_tile] = dot
     else:
         gate_workers = pl.min(gate_tasks, pl.min(GATE_WORKERS, pl.system.available_cluster_count()))
-        for gate_worker in pl.spmd(gate_workers, name_hint="gate"):
+        for gate_worker in pl.spmd(gate_workers, name_hint="gate", allow_early_resolve=decode):
             # The gate matrix is streamed once per expert tile. Bypassing L2 avoids
             # evicting the activations and routing buffers used by the following sort.
             pl.set_cache_policy(gate_w, pl.CachePolicy.BYPASS)

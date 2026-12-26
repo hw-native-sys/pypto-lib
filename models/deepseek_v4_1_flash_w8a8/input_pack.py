@@ -86,6 +86,7 @@ def pack_x_hc(
     input_ids: pl.Tensor[[TOKEN_DYN], pl.INT64],
     embed_weight: pl.Tensor[[VOCAB_DYN, D], pl.BF16],
     x_hc: pl.Tensor[[TOKEN_DYN, HC_MULT, D], pl.FP32],
+    decode: pl.constexpr,
 ) -> pl.Tensor[[TOKEN_DYN, HC_MULT, D], pl.FP32]:
     """Look up token embeddings and replicate them across the HC lanes."""
     token_count = pl.tensor.dim(input_ids, 0)
@@ -93,7 +94,7 @@ def pack_x_hc(
     x_hc_flat = pl.reshape(x_hc, [token_count * HC_MULT, D])
     work_items = token_count * (D // HIDDEN_TILE)
     workers = pl.max(1, pl.min(pl.min(work_items, SPMD_BLOCKS), pl.system.available_aiv_count()))
-    for block in pl.spmd(workers, name_hint="pack_x_hc"):
+    for block in pl.spmd(workers, name_hint="pack_x_hc", allow_early_resolve=decode):
         for work_idx in pl.range(block, work_items, workers):
             token_idx = work_idx // (D // HIDDEN_TILE)
             hidden_offset = (work_idx % (D // HIDDEN_TILE)) * HIDDEN_TILE
@@ -123,7 +124,7 @@ def init_identity_pre_mix(
     """Initialize every token's mHC pre-mix vector to the identity [1, 0, 0, 0]."""
     token_count = pl.tensor.dim(pre_mix, 0)
     workers = pl.max(1, pl.min(pl.min(token_count, SPMD_BLOCKS), pl.system.available_aiv_count()))
-    with pl.spmd(workers, name_hint="init_identity_pre_mix"):
+    with pl.spmd(workers, name_hint="init_identity_pre_mix", allow_early_resolve=True):
         worker = pl.tile.get_block_idx()
         row = pl.tile.full([1, 8], dtype=pl.FP32, value=0.0)
         pl.tile.write(row, [0, 0], pl.cast(1.0, pl.FP32))
@@ -142,7 +143,7 @@ def l2_input_pack(
     input_ids.bind_dynamic(0, TOKEN_DYN)
     embed_weight.bind_dynamic(0, VOCAB_DYN)
     x_hc.bind_dynamic(0, TOKEN_DYN)
-    return pack_x_hc(input_ids, embed_weight, x_hc)
+    return pack_x_hc(input_ids, embed_weight, x_hc, decode=False)
 
 
 @pl.jit
@@ -156,7 +157,7 @@ def l2_input_pack_with_pre_mix(
     embed_weight.bind_dynamic(0, VOCAB_DYN)
     x_hc.bind_dynamic(0, TOKEN_DYN)
     pre_mix.bind_dynamic(0, TOKEN_DYN)
-    pack_x_hc(input_ids, embed_weight, x_hc)
+    pack_x_hc(input_ids, embed_weight, x_hc, decode=False)
     init_identity_pre_mix(pre_mix)
     return None
 

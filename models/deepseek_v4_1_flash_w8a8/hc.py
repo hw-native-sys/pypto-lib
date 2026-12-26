@@ -86,10 +86,17 @@ def hc_sinkhorn(
     pre_mix: pl.Tensor,
     post_mix: pl.Tensor,
     residual_mix: pl.Tensor,
+    active_rows: pl.Scalar[pl.INT32],
     one_token: pl.constexpr = False,
 ):
     """Normalize independent HC matrices in two-row tiles."""
     tokens = pl.tensor.dim(pre_mix, 0)
+    row_limit = tokens
+    if active_rows >= 0:
+        row_limit = pl.min(
+            tokens,
+            ((pl.max(pl.cast(active_rows, pl.INDEX), 1) + LINEAR_T_TILE - 1) // LINEAR_T_TILE) * LINEAR_T_TILE,
+        )
     linear_tokens = pl.tensor.dim(inv_rms, 0)
     base_row = pl.reshape(base, [1, MIX_HC])
     residual_flat = pl.reshape(residual_mix, [tokens, HC_MULT * HC_MULT])
@@ -98,11 +105,11 @@ def hc_sinkhorn(
     scale0 = pl.read(scale, [0])
     scale1 = pl.read(scale, [1])
     scale2 = pl.read(scale, [2])
-    blocks = (tokens + SINKHORN_T_TILE - 1) // SINKHORN_T_TILE
+    blocks = (row_limit + SINKHORN_T_TILE - 1) // SINKHORN_T_TILE
     if one_token:
         blocks = 1
-    workers = pl.min(pl.min(blocks, SINKHORN_WORKER_TILE), pl.system.available_aiv_count())
-    with pl.spmd(workers, name_hint="mhc_sinkhorn") as ready:
+    workers = pl.max(1, pl.min(pl.min(blocks, SINKHORN_WORKER_TILE), pl.system.available_aiv_count()))
+    with pl.spmd(workers, name_hint="mhc_sinkhorn", allow_early_resolve=True) as ready:
         worker = pl.tile.get_block_idx()
         # An 8x8 tile contains the two independent 4x4 matrices on its diagonal.
         lanes = pl.tile.arange(0, [1, HC_PAD * HC_PAD], dtype=pl.INT32)
@@ -222,10 +229,17 @@ def hc_sinkhorn_decode(
     pre_mix: pl.Tensor,
     post_mix: pl.Tensor,
     residual_mix: pl.Tensor,
+    active_rows: pl.Scalar[pl.INT32],
     one_token: pl.constexpr = False,
 ):
     """Normalize independent HC matrices in two-row tiles."""
     tokens = pl.tensor.dim(pre_mix, 0)
+    row_limit = tokens
+    if active_rows >= 0:
+        row_limit = pl.min(
+            tokens,
+            ((pl.max(pl.cast(active_rows, pl.INDEX), 1) + LINEAR_T_TILE - 1) // LINEAR_T_TILE) * LINEAR_T_TILE,
+        )
     linear_tokens = pl.tensor.dim(inv_rms, 0)
     base_row = pl.reshape(base, [1, MIX_HC])
     residual_flat = pl.reshape(residual_mix, [tokens, HC_MULT * HC_MULT])
@@ -234,11 +248,11 @@ def hc_sinkhorn_decode(
     scale0 = pl.read(scale, [0])
     scale1 = pl.read(scale, [1])
     scale2 = pl.read(scale, [2])
-    blocks = (tokens + SINKHORN_T_TILE - 1) // SINKHORN_T_TILE
+    blocks = (row_limit + SINKHORN_T_TILE - 1) // SINKHORN_T_TILE
     if one_token:
         blocks = 1
-    workers = pl.min(pl.min(blocks, SINKHORN_WORKER_TILE), pl.system.available_aiv_count())
-    with pl.spmd(workers, name_hint="mhc_sinkhorn") as ready:
+    workers = pl.max(1, pl.min(pl.min(blocks, SINKHORN_WORKER_TILE), pl.system.available_aiv_count()))
+    with pl.spmd(workers, name_hint="mhc_sinkhorn", allow_early_resolve=True) as ready:
         worker = pl.tile.get_block_idx()
         # An 8x8 tile contains the two independent 4x4 matrices on its diagonal.
         lanes = pl.tile.arange(0, [1, HC_PAD * HC_PAD], dtype=pl.INT32)
@@ -555,24 +569,41 @@ def hc_decode_mixes(
     """Select the short-slab Decode kernel or the shared multi-token path."""
     if num_tokens == 1:
         # Keep the split-K and reduction order of the physical-slab path.
-        inv_rms, partials = hc_project(x_hc, function, one_token=True)
-        hc_sinkhorn(inv_rms, partials, scale, base, pre_mix, post_mix, residual_mix, one_token=True)
-    else:
-        inv_rms_common, partials_common = hc_project(x_hc, function, one_token=False)
+        inv_rms, partials = hc_project(x_hc, function, num_tokens, one_token=True)
         hc_sinkhorn(
-            inv_rms_common, partials_common, scale, base, pre_mix, post_mix, residual_mix, one_token=False,
+            inv_rms, partials, scale, base, pre_mix, post_mix, residual_mix,
+            num_tokens, one_token=True,
+        )
+    else:
+        inv_rms_common, partials_common = hc_project(
+            x_hc, function, num_tokens, one_token=False,
+        )
+        hc_sinkhorn(
+            inv_rms_common, partials_common, scale, base, pre_mix, post_mix, residual_mix,
+            num_tokens, one_token=False,
         )
 
 
 @pl.jit.inline
-def hc_project(x_hc: pl.Tensor, function: pl.Tensor, one_token: pl.constexpr = False):
+def hc_project(
+    x_hc: pl.Tensor,
+    function: pl.Tensor,
+    active_rows: pl.Scalar[pl.INT32],
+    one_token: pl.constexpr = False,
+):
     """Compute the inverse RMS and split-K coefficient projection."""
     t_dim = pl.tensor.dim(x_hc, 0)
+    row_limit = t_dim
+    if active_rows >= 0:
+        row_limit = pl.min(
+            t_dim,
+            ((pl.max(pl.cast(active_rows, pl.INDEX), 1) + LINEAR_T_TILE - 1) // LINEAR_T_TILE) * LINEAR_T_TILE,
+        )
     t_linear = ((t_dim + LINEAR_T_TILE - 1) // LINEAR_T_TILE) * LINEAR_T_TILE
     x_flat = pl.reshape(x_hc, [t_dim, HC_DIM])
 
     inv_rms = pl.create_tensor([t_linear, 1], dtype=pl.FP32)
-    rms_blocks = (t_dim + T_TILE - 1) // T_TILE
+    rms_blocks = (row_limit + T_TILE - 1) // T_TILE
     if one_token:
         rms_blocks = 1
     rms_tiles = rms_blocks
@@ -599,7 +630,7 @@ def hc_project(x_hc: pl.Tensor, function: pl.Tensor, one_token: pl.constexpr = F
             )
 
     mixes_partials = pl.create_tensor([LINEAR_OK * t_linear, MIX_PAD], dtype=pl.FP32)
-    linear_blocks = t_linear // LINEAR_T_TILE
+    linear_blocks = (row_limit + LINEAR_T_TILE - 1) // LINEAR_T_TILE
     if one_token:
         linear_blocks = 1
     linear_tiles = linear_blocks * LINEAR_OK
@@ -640,18 +671,25 @@ def hc_project_decode(
     function: pl.Tensor,
     inv_rms: pl.Tensor,
     mixes_partials: pl.Tensor,
+    active_rows: pl.Scalar[pl.INT32],
     short_attention: pl.constexpr,
     one_token: pl.constexpr = False,
 ):
     """Compute the inverse RMS and split-K coefficient projection."""
     t_dim = pl.tensor.dim(x_hc, 0)
+    row_limit = t_dim
+    if active_rows >= 0:
+        row_limit = pl.min(
+            t_dim,
+            ((pl.max(pl.cast(active_rows, pl.INDEX), 1) + LINEAR_T_TILE - 1) // LINEAR_T_TILE) * LINEAR_T_TILE,
+        )
     t_linear = ((t_dim + LINEAR_T_TILE - 1) // LINEAR_T_TILE) * LINEAR_T_TILE
     x_flat = pl.reshape(x_hc, [t_dim, HC_DIM])
 
     if short_attention:
-        hc_decode_token_rms(x_hc, t_dim, inv_rms)
+        hc_decode_token_rms(x_hc, row_limit, inv_rms)
     else:
-        rms_blocks = (t_dim + T_TILE - 1) // T_TILE
+        rms_blocks = (row_limit + T_TILE - 1) // T_TILE
         if one_token:
             rms_blocks = 1
         rms_tiles = rms_blocks
@@ -677,7 +715,7 @@ def hc_project_decode(
                     pl.rsqrt(rms_arg, high_precision=True), [T_TILE, 1]
                 )
 
-    linear_blocks = t_linear // LINEAR_T_TILE
+    linear_blocks = (row_limit + LINEAR_T_TILE - 1) // LINEAR_T_TILE
     if one_token:
         linear_blocks = 1
     linear_tiles = linear_blocks * DECODE_LINEAR_OK
@@ -1250,6 +1288,7 @@ def hc_ffn_decode_mixes(
     pre_mix: pl.Tensor,
     post_mix: pl.Tensor,
     residual_mix: pl.Tensor,
+    active_rows: pl.Scalar[pl.INT32],
     one_token: pl.constexpr = False,
 ):
     """Compute FFN coefficients after Decode attention has collapsed the streams."""
@@ -1257,8 +1296,14 @@ def hc_ffn_decode_mixes(
     t_linear = ((t_dim + LINEAR_T_TILE - 1) // LINEAR_T_TILE) * LINEAR_T_TILE
     inv_rms = pl.create_tensor([t_linear, 1], dtype=pl.FP32)
     partials = pl.create_tensor([DECODE_LINEAR_OK * t_linear, MIX_PAD], dtype=pl.FP32)
-    hc_project_decode(x_hc, function, inv_rms, partials, short_attention=False, one_token=one_token)
-    return hc_sinkhorn_decode(inv_rms, partials, scale, base, pre_mix, post_mix, residual_mix, one_token=one_token)
+    hc_project_decode(
+        x_hc, function, inv_rms, partials, active_rows,
+        short_attention=False, one_token=one_token,
+    )
+    return hc_sinkhorn_decode(
+        inv_rms, partials, scale, base, pre_mix, post_mix, residual_mix, active_rows,
+        one_token=one_token,
+    )
 
 
 @pl.jit.inline
@@ -1314,7 +1359,8 @@ def hc_pre(
         )
     else:
         mixes_ready = hc_ffn_decode_mixes(
-            x_hc, function, scale, base, next_pre_mix, post_mix, residual_mix, one_token=False,
+            x_hc, function, scale, base, next_pre_mix, post_mix, residual_mix,
+            pl.const(-1, pl.INT32), one_token=False,
         )
         hc_head(x_hc, incoming_pre_mix, output)
     return mixes_ready
@@ -1453,28 +1499,6 @@ def hc_post_collapse_tile(
     return collapsed
 
 
-@pl.jit.inline(auto_scope=False)
-def hc_post_collapse_block(
-    sublayer: pl.Tensor,
-    residual_flat: pl.Tensor,
-    post_mix: pl.Tensor,
-    residual_mix_flat: pl.Tensor,
-    output_flat: pl.Tensor,
-    block: pl.Scalar[pl.INDEX],
-    incoming: pl.Tensor,
-    collapsed: pl.Tensor,
-    d_tile: pl.constexpr,
-):
-    """Mix one Decode tile and collapse its four FP32 streams."""
-    t = block // (D // d_tile)
-    d0 = (block % (D // d_tile)) * d_tile
-    x_tile = pl.tile.cast(pl.load(sublayer, [t, d0], [1, d_tile]), pl.FP32)
-    return hc_post_collapse_tile(
-        x_tile, residual_flat, post_mix, residual_mix_flat, output_flat,
-        t, d0, incoming, collapsed, d_tile,
-    )
-
-
 @pl.jit.inline
 def hc_post_decode_run(
     sublayer: pl.Tensor,
@@ -1522,58 +1546,6 @@ def hc_post_decode(
         hc_post_decode_run(
             sublayer, residual, post_mix, residual_mix, output, deps,
             DECODE_POST_D_TILE_WIDE,
-        )
-    return output
-
-
-@pl.jit.inline
-def hc_post_collapse_run(
-    sublayer: pl.Tensor,
-    residual: pl.Tensor,
-    post_mix: pl.Tensor,
-    residual_mix: pl.Tensor,
-    incoming: pl.Tensor,
-    output: pl.Tensor,
-    collapsed: pl.Tensor,
-    d_tile: pl.constexpr,
-):
-    """Write residual streams and the BF16 FFN input in one producer."""
-    count = pl.tensor.dim(sublayer, 0)
-    residual_flat = pl.reshape(residual, [count, HC_DIM])
-    residual_mix_flat = pl.reshape(residual_mix, [count, HC_MULT * HC_MULT])
-    output_flat = pl.reshape(output, [count, HC_DIM])
-    work = count * (D // d_tile)
-    workers = pl.max(1, pl.min(pl.min(work, POST_WORKER_TILE), pl.system.available_aiv_count()))
-    for worker in pl.spmd(workers, name_hint="hc_post_collapse"):
-        for block in pl.pipeline(worker, work, workers, stage=1):
-            hc_post_collapse_block(
-                sublayer, residual_flat, post_mix, residual_mix_flat, output_flat,
-                block, incoming, collapsed, d_tile,
-            )
-    return output
-
-
-@pl.jit.inline
-def hc_post_collapse(
-    sublayer: pl.Tensor,
-    residual: pl.Tensor,
-    post_mix: pl.Tensor,
-    residual_mix: pl.Tensor,
-    incoming: pl.Tensor,
-    output: pl.Tensor,
-    collapsed: pl.Tensor,
-):
-    """Mix the Decode attention result and prepare the FFN input."""
-    count = pl.tensor.dim(sublayer, 0)
-    if count <= 1:
-        hc_post_collapse_run(
-            sublayer, residual, post_mix, residual_mix, incoming,
-            output, collapsed, DECODE_POST_D_TILE,
-        )
-    else:
-        hc_post_collapse_run(
-            sublayer, residual, post_mix, residual_mix, incoming,
-            output, collapsed, DECODE_POST_D_TILE_WIDE,
         )
     return output
 
@@ -2004,8 +1976,11 @@ def l2_hc_decode_pre_common(
     pre_mix.bind_dynamic(0, T_DYN)
     post_mix.bind_dynamic(0, T_DYN)
     residual_mix.bind_dynamic(0, T_DYN)
-    inv_rms, partials = hc_project(x_hc, function, one_token=False)
-    hc_sinkhorn(inv_rms, partials, scale, base, pre_mix, post_mix, residual_mix, one_token=False)
+    inv_rms, partials = hc_project(x_hc, function, pl.const(-1, pl.INT32), one_token=False)
+    hc_sinkhorn(
+        inv_rms, partials, scale, base, pre_mix, post_mix, residual_mix,
+        pl.const(-1, pl.INT32), one_token=False,
+    )
     hc_head_norm(x_hc, incoming_pre_mix, attn_norm_weight, output, one_token=False)
     return output, pre_mix, post_mix, residual_mix
 
@@ -2138,7 +2113,7 @@ def l2_hc_post_collapse(
     output: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
     collapsed: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
 ):
-    """Validate both Decode outputs of the fused attention-to-FFN boundary."""
+    """Validate both Decode outputs of hc_post_collapse_tile."""
     sublayer.bind_dynamic(0, T_DYN)
     residual.bind_dynamic(0, T_DYN)
     post_mix.bind_dynamic(0, T_DYN)
@@ -2146,7 +2121,22 @@ def l2_hc_post_collapse(
     incoming.bind_dynamic(0, T_DYN)
     output.bind_dynamic(0, T_DYN)
     collapsed.bind_dynamic(0, T_DYN)
-    hc_post_collapse(sublayer, residual, post_mix, residual_mix, incoming, output, collapsed)
+    count = pl.tensor.dim(sublayer, 0)
+    residual_flat = pl.reshape(residual, [count, HC_DIM])
+    residual_mix_flat = pl.reshape(residual_mix, [count, HC_MULT * HC_MULT])
+    output_flat = pl.reshape(output, [count, HC_DIM])
+    panels = D // DECODE_POST_D_TILE
+    work = count * panels
+    workers = pl.max(1, pl.min(pl.min(work, POST_WORKER_TILE), pl.system.available_aiv_count()))
+    for worker in pl.spmd(workers, name_hint="l2_hc_post_collapse_tile"):
+        for block in pl.pipeline(worker, work, workers, stage=1):
+            t = block // panels
+            d0 = (block % panels) * DECODE_POST_D_TILE
+            x_tile = pl.tile.cast(pl.load(sublayer, [t, d0], [1, DECODE_POST_D_TILE]), pl.FP32)
+            hc_post_collapse_tile(
+                x_tile, residual_flat, post_mix, residual_mix_flat, output_flat,
+                t, d0, incoming, collapsed, DECODE_POST_D_TILE,
+            )
     return output, collapsed
 
 
@@ -2260,6 +2250,61 @@ def golden_l2_hc_decode_head_norm_quant(tensors):
     tensors["scale"].copy_(scales)
 
 
+@pl.jit
+def l2_hc_decode_pre_partial(
+    x_hc: pl.Tensor[[32, HC_MULT, D], pl.FP32],
+    function: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32],
+    scale: pl.Tensor[[3], pl.FP32],
+    base: pl.Tensor[[MIX_HC], pl.FP32],
+    pre_mix: pl.InOut[pl.Tensor[[32, HC_MULT], pl.FP32]],
+    post_mix: pl.InOut[pl.Tensor[[32, HC_MULT], pl.FP32]],
+    residual_mix: pl.InOut[pl.Tensor[[32, HC_MULT, HC_MULT], pl.FP32]],
+    ffn_pre_mix: pl.InOut[pl.Tensor[[32, HC_MULT], pl.FP32]],
+    ffn_post_mix: pl.InOut[pl.Tensor[[32, HC_MULT], pl.FP32]],
+    ffn_residual_mix: pl.InOut[pl.Tensor[[32, HC_MULT, HC_MULT], pl.FP32]],
+):
+    """Validate 16-row active trimming (0 < active_rows < tokens) for attention and FFN mHC mixes."""
+    active_rows = pl.const(10, pl.INT32)
+    hc_decode_mixes(x_hc, function, scale, base, pre_mix, post_mix, residual_mix, active_rows)
+    hc_ffn_decode_mixes(
+        x_hc, function, scale, base, ffn_pre_mix, ffn_post_mix, ffn_residual_mix,
+        active_rows, one_token=False,
+    )
+    return pre_mix, post_mix, residual_mix, ffn_pre_mix, ffn_post_mix, ffn_residual_mix
+
+
+def build_l2_hc_decode_pre_partial_specs(batch: int = 32, sequence: int = 1):
+    """Build a 32-row Decode fixture with 10 active rows and sentinel tail outputs."""
+    from golden import TensorSpec
+
+    generator = torch.Generator().manual_seed(23)
+    return [
+        TensorSpec("x_hc", [32, HC_MULT, D], torch.float32,
+                   init_value=lambda: torch.randn(32, HC_MULT, D, generator=generator)),
+        TensorSpec("function", [MIX_HC, HC_DIM], torch.float32,
+                   init_value=lambda: torch.randn(MIX_HC, HC_DIM, generator=generator) / math.sqrt(HC_DIM)),
+        TensorSpec("scale", [3], torch.float32, init_value=lambda: torch.randn(3, generator=generator)),
+        TensorSpec("base", [MIX_HC], torch.float32, init_value=lambda: torch.randn(MIX_HC, generator=generator)),
+        TensorSpec("pre_mix", [32, HC_MULT], torch.float32, init_value=-7.0),
+        TensorSpec("post_mix", [32, HC_MULT], torch.float32, init_value=-7.0),
+        TensorSpec("residual_mix", [32, HC_MULT, HC_MULT], torch.float32, init_value=-7.0),
+        TensorSpec("ffn_pre_mix", [32, HC_MULT], torch.float32, init_value=-7.0),
+        TensorSpec("ffn_post_mix", [32, HC_MULT], torch.float32, init_value=-7.0),
+        TensorSpec("ffn_residual_mix", [32, HC_MULT, HC_MULT], torch.float32, init_value=-7.0),
+    ]
+
+
+def golden_l2_hc_decode_pre_partial(tensors):
+    """Compute mixes only on the 16-row aligned prefix and preserve tail sentinels."""
+    pre_mix, post_mix, residual_mix = golden_mhc_mixes(
+        tensors["x_hc"][:16], tensors["function"], tensors["scale"], tensors["base"],
+    )
+    for prefix in ("", "ffn_"):
+        tensors[f"{prefix}pre_mix"][:16] = pre_mix
+        tensors[f"{prefix}post_mix"][:16] = post_mix
+        tensors[f"{prefix}residual_mix"][:16] = residual_mix
+
+
 if __name__ == "__main__":
     import argparse
 
@@ -2274,7 +2319,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--op",
         choices=[
-            "pre", "post", "head", "decode_pre", "decode_pre_common", "decode_post",
+            "pre", "post", "head", "decode_pre", "decode_pre_common", "decode_pre_partial", "decode_post",
             "decode_post_collapse", "prefill_sp_post", "decode_head_norm_quant", "all",
         ],
         default="all",
@@ -2293,6 +2338,12 @@ if __name__ == "__main__":
         ("head", l2_hc_head, build_l2_hc_head_specs, golden_l2_hc_head),
         ("decode_pre", l2_hc_decode_pre, build_l2_hc_decode_pre_specs, golden_l2_hc_decode_pre),
         ("decode_pre_common", l2_hc_decode_pre_common, build_l2_hc_decode_pre_specs, golden_l2_hc_decode_pre),
+        (
+            "decode_pre_partial",
+            l2_hc_decode_pre_partial,
+            build_l2_hc_decode_pre_partial_specs,
+            golden_l2_hc_decode_pre_partial,
+        ),
         ("decode_post", l2_hc_post_decode, build_l2_hc_post_specs, golden_l2_hc_post),
         ("decode_post_collapse", l2_hc_post_collapse, build_l2_hc_post_collapse_specs, golden_l2_hc_post_collapse),
     ]
@@ -2315,6 +2366,16 @@ if __name__ == "__main__":
                 "residual_mix": ratio_allclose(atol=2.5e-5, rtol=5e-3),
             }
             compare_fn["output"] = ratio_allclose(atol=1e-4, rtol=1.0 / 128)
+        elif name == "decode_pre_partial":
+            mix_cmp = ratio_allclose(atol=2.5e-5, rtol=5e-3)
+            compare_fn = {
+                "pre_mix": mix_cmp,
+                "post_mix": mix_cmp,
+                "residual_mix": mix_cmp,
+                "ffn_pre_mix": mix_cmp,
+                "ffn_post_mix": mix_cmp,
+                "ffn_residual_mix": mix_cmp,
+            }
         elif name in ("post", "decode_post"):
             compare_fn = {"output": ratio_allclose(atol=1e-6, rtol=1e-5)}
         elif name == "prefill_sp_post":

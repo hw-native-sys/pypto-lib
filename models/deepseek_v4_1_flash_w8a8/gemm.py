@@ -742,7 +742,7 @@ def golden_dynamic_int8(source, weight, scale):
     return (product.float() * activation_scale * scale.float().reshape(1, -1)).bfloat16()
 
 
-def make_gemm_bf16_native(*, k_subtile, weight_k, weight_n):
+def make_gemm_bf16_native(*, k_subtile, weight_k, weight_n, early=False):
     @pl.jit.inline(auto_scope=False)
     def gemm_bf16_native(
         source: pl.Tensor,
@@ -766,7 +766,7 @@ def make_gemm_bf16_native(*, k_subtile, weight_k, weight_n):
         row_blocks = (num_tokens + row_tile - 1) // row_tile
         worker_limit = pl.min(workers, pl.system.available_cluster_count())
         task_workers = pl.max(1, pl.min(row_blocks * col_blocks, worker_limit))
-        with pl.spmd(task_workers, name_hint=name_hint):
+        with pl.spmd(task_workers, name_hint=name_hint, allow_early_resolve=early):
             worker = pl.tile.get_block_idx()
             if col_blocks == 4:
                 inverse = 1

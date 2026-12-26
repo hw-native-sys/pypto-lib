@@ -20,8 +20,8 @@ from expert_shared import expert_shared_nz
 from gate import gate_from_fp32, gate_normalized as npu_gate
 from hc import hc_ffn_decode_mixes, hc_post, hc_pre
 from o_proj import (
-    decode_local_output_post_token, decode_local_tp_post, decode_tp_output_post_token, decode_tp_owned_rows_post,
-    prefill_tp_gather_ffn_rows, prefill_tp_output_all_reduce,
+    decode_local_output_post_token, decode_local_tp_post, decode_tp_output_post_token,
+    decode_tp_rows_post, prefill_tp_gather_ffn_rows,
 )
 from quant import _quantize_projection_activation_into_5120
 from rmsnorm import decode_ffn_norm_gate_input, decode_rms_norm_owner_row, rms_norm_tiled
@@ -959,11 +959,13 @@ def moe_sublayer(
             )
         elif num_tokens == 1:
             hc_ffn_decode_mixes(
-                x_hc, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix, one_token=True,
+                x_hc, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix,
+                num_tokens, one_token=True,
             )
-        elif not (TP_SIZE == 1 and num_tokens == 0):
+        elif num_tokens > 0:
             hc_ffn_decode_mixes(
-                x_hc, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix, one_token=False,
+                x_hc, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix,
+                num_tokens, one_token=False,
             )
     recv_capacity = EP_SIZE * slab_rows * top_k + local_experts * RECV_TILE
     local_num_tokens = _local_token_count(num_tokens, tp_rank)
@@ -1126,9 +1128,9 @@ def moe_sublayer(
             # EP window. Local mHC restore and attention can use this result now.
             scatter_deps = pl.array.create(1, pl.TASK_ID)
             scatter_deps[0] = round_ready
-            if not prefill and TP_SIZE == 1:
+            if not prefill:
                 next_round_deps[0] = round_ready
-                if overlap_round_fence:
+                if TP_SIZE == 1 and overlap_round_fence:
                     scatter_deps[0] = output_ready
             scatter_ready = scatter_deps[0]
             _scatter_local_tokens(local_ffn_owned, ffn_owned, num_tokens, tp_rank, scatter_ready)
@@ -1175,18 +1177,9 @@ def prefill_ffn_restore(
                 ffn_owned, ffn_window, ffn_arrived, group_base, tp_rank, num_tokens, ffn_epoch,
                 x_hc, post_mix, residual_mix, post_mix, x_hc_out, ffn_output, True,
             )
-    elif PACKED_ROUTED_WEIGHTS and num_tokens == 2 * TP_SIZE:
-        decode_tp_owned_rows_post(
-            ffn_owned, ffn_window, ffn_arrived, group_base, tp_rank, num_tokens, ffn_epoch,
-            x_hc, post_mix, residual_mix, x_hc_out, ffn_output,
-        )
     else:
-        prefill_tp_output_all_reduce(
-            ffn_owned, ffn_window, ffn_arrived, ffn_output, group_base, tp_rank, num_tokens, ffn_epoch, owner_rows=True,
-        )
-        hc_post_deps = pl.array.create(2, pl.TASK_ID)
-        hc_post(
-            ffn_output, x_hc, post_mix, residual_mix, x_hc_out,
-            deps=hc_post_deps, prefill=False,
+        decode_tp_rows_post(
+            ffn_owned, ffn_window, ffn_arrived, group_base, tp_rank, num_tokens, ffn_epoch,
+            x_hc, post_mix, residual_mix, post_mix, x_hc_out, ffn_output, True,
         )
     return x_hc_out

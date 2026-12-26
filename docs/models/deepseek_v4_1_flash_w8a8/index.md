@@ -27,7 +27,7 @@ model's epsilon before importing either forward module.
 
 For a packed Decode graph, set `tp`, `request_slots` and `decode_capacity`
 in the same configuration call. The supported capacities are 16, 32 and
-80 rows. TP2 with four slots and TP4 with eight slots use transposed NZ
+80 rows. TP2 with four slots and TP4 with eight or sixteen slots use transposed NZ
 routed weights. The default TP4 graph uses ND routed weights. Allocate
 eight state slots per state block. The target forward entries accept a
 tap-row map and a BF16 output buffer for taps from layers 37, 38 and 39.
@@ -87,18 +87,29 @@ target taps for committed rows through `l3_context`, starting at the old
 anchor position, and wait for publication before the next `l3_drafter` call.
 Do not publish taps for draft rows that were not committed.
 
-For TP1/DP16/EP16 DSpark K=5 decoding, `decode_fwd_dspark.l3_decode_fwd_dspark`
-fuses in-graph slot seeding (`dspark_apply_seeds`), drafter proposal, batched
-Markov recurrence, target verification, on-device Engram hashing and lookup
-(`engram_device._lookup_rows_hccs`), local TP1 greedy sampling, acceptance and
-accepted-context KV publication into a single L3 dispatch. Configure
+For TP1/DP16/EP16 and TP2/DP8/EP16 DSpark K=5 decoding,
+`decode_fwd_dspark.l3_decode_fwd_dspark` fuses in-graph slot seeding
+(`dspark_apply_seeds`), drafter proposal, batched Markov recurrence, target
+verification, on-device Engram hashing and lookup
+(`engram_device._lookup_rows_hccs`), local TP1 or TP2-all-gathered
+greedy/stochastic rejection sampling, acceptance, and accepted-context KV
+publication into a single L3 dispatch. Configure
 `config.configure(input_dtype="BF16", tp=1, decode_capacity=16|32,
-capture_decode_taps=True, engram_storage="device")` before importing
-`decode_fwd_dspark`. Request slot `req` occupies fixed slices `[req * 5, req * 5 + 5)`
-in the proposal slab and `[req * 6, req * 6 + 6)` in the verification slab, so
-callers must pass slot-end row spans (`(last_active_req + 1) * 5` and
-`(last_active_req + 1) * 6`, or `0` when idle) in `propose_num_tokens` and
-`attention_num_tokens`.
+capture_decode_taps=True, engram_storage="device")` (2 or 5 active requests per DP step)
+or `config.configure(input_dtype="BF16", tp=2, decode_capacity=16|32|80,
+capture_decode_taps=True, engram_storage="device")` (2, 4, or 12 active
+requests per DP step) before importing `decode_fwd_dspark`. TP1 can keep up to
+32 resident state slots on the 32-row graph. TP2 can keep up to 64 on the
+80-row graph. Use `slot_ids` to map each active row group to a resident slot.
+Active request `req` occupies
+fixed slices `[req * 5, req * 5 + 5)` in the proposal slab and
+`[req * 6, req * 6 + 6)` in the verification slab, so callers must pass
+slot-end row spans (`(last_active_req + 1) * 5` and `(last_active_req + 1) * 6`,
+or `0` when idle) in `propose_num_tokens` and `attention_num_tokens`. When
+`tp=2`, both peers in each TP2 group must receive identical per-slot request
+mappings, `propose_num_tokens`, `moe_num_tokens`, and `attention_num_tokens` so
+that `_project_tp_vocab_active`, `decode_tp_output_post`, and
+`prefill_ffn_restore` enter or skip TP collectives symmetrically.
 
 For device-side embedding lookup, `input_pack.l3_input_pack` gathers rows from
 a dynamically sized `embedding` table (`[EP_SIZE, VOCAB_DYN, D]`, BF16) and

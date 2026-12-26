@@ -39,13 +39,16 @@ def configure(*, input_dtype="I8", rms_norm_eps=1e-6, tp=4, dp=None, ep=16, requ
         raise ValueError("fused_moe must be a boolean")
     if tp not in SUPPORTED_TP_SIZES or ep != EP_SIZE or dp not in (None, EP_SIZE // tp):
         raise ValueError("A3 requires TP1/2/4 and DP * TP = EP = 16")
-    if not 1 <= request_slots <= MAX_PACKED_REQUESTS_PER_DP:
-        raise ValueError("request_slots must be between 1 and 32")
+    # TP2 keeps state for up to 64 residents while scheduling at most 12 per step.
+    fused_tp2 = tp == 2 and capture_decode_taps and engram_storage == "device"
+    slot_limit = 64 if fused_tp2 else MAX_PACKED_REQUESTS_PER_DP
+    if not 1 <= request_slots <= slot_limit:
+        raise ValueError(f"request_slots must be between 1 and {slot_limit}")
     capacity = DECODE_INPUT_MAX_TOKENS if decode_capacity is None else decode_capacity
     if capacity not in DECODE_CAPACITIES or request_slots > capacity:
         raise ValueError("decode_capacity must cover the request slots and be one of " + str(DECODE_CAPACITIES))
     # FusedDeepMoE requires native Ascend INT8 NZ routed weights (shared with Prefill in the same process).
-    packed = fused_moe or (tp, request_slots) in ((2, 4), (4, 8))
+    packed = fused_moe or (tp, request_slots) in ((2, 4), (4, 8), (4, 16))
     if _bound and (
         fused_moe != FUSED_MOE
         or (tp, packed, capacity) != (TP_SIZE, PACKED_ROUTED_WEIGHTS, DECODE_CAPACITY)

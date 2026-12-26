@@ -776,7 +776,7 @@ def l2_prefill_fwd(
             c1a_compressed_lens, decoder_count, pl.tensor.dim(c1a_index_block_table, 1), pl.tensor.dim(pool_block_ids, 1),
         )
     if first_layer == 0:
-        pack_x_hc(embedding_ids, embedding, initial_hidden)
+        pack_x_hc(embedding_ids, embedding, initial_hidden, decode=False)
     else:
         replay_hidden = pl.reshape(x_hc_out, [CAPACITY, HC_DIM])
         replay_initial = pl.reshape(initial_hidden, [CAPACITY, HC_DIM])
