@@ -280,12 +280,38 @@ def entry(orch, world_size):
     assert _is_collective_schedule(path, 2) is eligible
 
 
-@pytest.mark.parametrize("platform, runtime, device_gate", [
-    ("a5", "host_build_graph", True),
-    ("a5", "tensormap_and_ringbuffer", False),
-    ("a2a3", "tensormap_and_ringbuffer", False),
+@pytest.mark.parametrize("runtime_metadata", [True, False])
+def test_a5_host_graph_uses_unmodified_worker(tmp_path, runtime_metadata):
+    from golden.runner import _rank_start
+
+    if runtime_metadata:
+        chip = tmp_path / "next_levels" / "chip"
+        chip.mkdir(parents=True)
+        (chip / "kernel_config.py").write_text("RUNTIME_CONFIG = {'runtime': 'host_build_graph'}\n")
+    dc = types.SimpleNamespace(device_ids=[3, 1])
+    compiled = types.SimpleNamespace(_distributed_config=dc, output_dir=tmp_path)
+    factory = MagicMock()
+    distributed_runner = types.SimpleNamespace(_construct_worker=factory)
+    with (
+        patch.object(sys.modules["pypto.runtime"], "distributed_runner", distributed_runner, create=True),
+        patch("golden.runner._is_collective_schedule", return_value=True),
+        patch("golden.runner._build_rank_start_adapter") as build,
+        _rank_start(compiled, types.SimpleNamespace(platform="a5")),
+    ):
+        worker = distributed_runner._construct_worker(dc, "a5", "host_build_graph")
+        worker._start_hierarchical()
+    build.assert_not_called()
+    factory.assert_called_once_with(dc, "a5", "host_build_graph")
+    worker._ensure_comm_base.assert_not_called()
+    assert distributed_runner._construct_worker is factory
+
+
+@pytest.mark.parametrize("platform, runtime", [
+    ("a5", "tensormap_and_ringbuffer"),
+    ("a2a3", "host_build_graph"),
+    ("a2a3", "tensormap_and_ringbuffer"),
 ])
-def test_rank_start_selects_barrier_and_restores_factory(tmp_path, platform, runtime, device_gate):
+def test_rank_start_selects_barrier_and_restores_factory(tmp_path, platform, runtime):
     from golden.runner import _rank_start
 
     @dataclass
@@ -315,7 +341,7 @@ def test_rank_start_selects_barrier_and_restores_factory(tmp_path, platform, run
     ):
         worker = distributed_runner._construct_worker(dc, platform, runtime)
         worker._start_hierarchical()
-    build.assert_called_once_with(Path("host.so"), tmp_path, device_gate=device_gate)
+    build.assert_called_once_with(Path("host.so"), tmp_path)
     factory.assert_called_once_with(dc, platform, runtime, use_direct_mpi=False)
     assert distributed_runner._construct_worker is factory
 
@@ -1417,6 +1443,32 @@ class TestRuntimeDir:
         benchmark.assert_called_once()
         assert benchmark.call_args.args[0] is compiled
 
+    def test_a5_host_graph_bench_does_not_require_barrier_eligibility(self, tmp_path, monkeypatch):
+        compiled = _artifact(tmp_path)
+        compiled._distributed_config = types.SimpleNamespace(device_ids=[0, 1])
+        chip = tmp_path / "next_levels" / "chip"
+        chip.mkdir(parents=True)
+        (chip / "kernel_config.py").write_text("RUNTIME_CONFIG = {'runtime': 'host_build_graph'}\n")
+        monkeypatch.setenv("PYPTO_BENCH", "1")
+        with (
+            patch("golden.runner._stale_cpps", return_value=[]),
+            _l3_abi_environment(),
+            patch("golden.runner._reload_from_dir", return_value=compiled),
+            patch("golden.runner._validate_compiled_spec_abi"),
+            patch("golden.runner._is_collective_schedule", return_value=False) as schedule,
+            patch("golden.runner._run_benchmark_l3") as benchmark,
+            patch("golden.runner._dispatch") as execute,
+        ):
+            result = run(
+                fn=object(), specs=[TensorSpec("x", [1], torch.float32)],
+                runtime_dir=str(tmp_path), config={"backend_type": "a5", "execution_mode": False},
+            )
+
+        assert result.passed, result.error
+        execute.assert_called_once()
+        schedule.assert_not_called()
+        benchmark.assert_called_once()
+
     def test_unsupported_multi_card_schedule_validates_without_timing(self, tmp_path, monkeypatch, capsys):
         compiled = _artifact(tmp_path)
         compiled._distributed_config = types.SimpleNamespace(device_ids=[0, 1])
@@ -2349,8 +2401,6 @@ class TestGeneratedCppCache:
         assert _stale_cpps(tmp_path, platform="a5sim") == [cpp]
 
     def test_relocation_keeps_generated_code_identity(self, tmp_path):
-        import shutil
-
         original = tmp_path / "original"
         kernel = self._kernel(original)
         self._config(original, [kernel])
@@ -2964,20 +3014,6 @@ class TestResidentPath:
         assert bound.arguments["constexpr"] is constexpr
         assert bound.arguments["dispatch_slots"] == 1
 
-    def test_rank_start_state_keeps_interleaved_dispatch_results_separate(self, tmp_path):
-        compiler = shutil.which("c++") or shutil.which("g++")
-        if compiler is None:
-            pytest.skip("a C++ compiler is required for the rank-start state test")
-        source = Path(__file__).with_name("rank_start_state_test.cpp")
-        executable = tmp_path / "rank_start_state_test"
-        subprocess.run(
-            [compiler, "-std=c++17", "-I", str(Path(__file__).parents[2]), str(source), "-o", str(executable)],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        subprocess.run([str(executable)], check=True, capture_output=True, text=True)
-
     def test_resident_routes_to_l3_resident_not_single_chip(self, build_dir):
         """A resident spec dispatches via _run_l3_resident; execute_compiled never runs."""
 
@@ -3060,6 +3096,150 @@ class TestResidentPath:
         assert [args[1].item() for args, _cfg in dispatched] == [0, 43, 86, 129, 172]
         assert all(args[0] is state_handle for args, _cfg in dispatched)
         assert torch.equal(rt.payloads("alloc_stacked")[0][2], state_init)
+
+    @pytest.mark.parametrize("resident", [False, True])
+    @pytest.mark.parametrize("counts", [(1, 2, 3), (1, 3, 2), (2, 2, 2)])
+    def test_a5_host_graph_checks_warmup_and_measured_run_ids(self, tmp_path, monkeypatch, counts, resident):
+        """Six identical CHIP calls can divide evenly while crossing a run boundary."""
+        self._check_a5_run_ids(tmp_path, monkeypatch, counts, resident)
+
+    def test_a5_host_graph_lost_last_root(self, tmp_path, monkeypatch, capsys):
+        """Losing only the last chip.run turns 2/2/3 into apparently valid 2/2/2."""
+        self._check_a5_run_ids(tmp_path, monkeypatch, (2, 2, 3), resident=True, lost_root=True)
+        assert "dropped" in capsys.readouterr().out
+
+    def _check_a5_run_ids(self, tmp_path, monkeypatch, counts, resident, lost_root=False):
+        monkeypatch.setenv("PYPTO_BENCH_ROUNDS", "2")
+        monkeypatch.setenv("PYPTO_BENCH_WARMUP", "1")
+        _stub_l3_helpers(monkeypatch)
+        rt = _ResidentRT()
+        compiled = _resident_dcp(rt)()
+        compiled._distributed_config = types.SimpleNamespace(device_ids=[0, 1])
+        compiled.output_dir = tmp_path
+        chip = tmp_path / "next_levels" / "chip"
+        chip.mkdir(parents=True)
+        (chip / "kernel_config.py").write_text("RUNTIME_CONFIG = {'runtime': 'host_build_graph'}\n")
+        cfg = _run_config(platform="a5")
+        count = ScalarSpec("count", torch.int32, 1, compile_runtime=True, benchmark_step=1)
+
+        def parse_stats(_log, *, rounds, warmup, distributed):
+            assert distributed
+            # Mirror PyPTO's equal chunks. Rank 0 always dispatches once per run.
+            ids = [run for run, n in zip((7, 9, 11), counts, strict=True) for _ in range(n)]
+            if lost_root:
+                ids.pop()  # PyPTO skips dispatches without a root, even with device spans.
+            assert len(ids) == 6
+
+            def call(run):
+                spans = {
+                    "chip.group_read": types.SimpleNamespace(attrs="run_id=7"),
+                    "chip.run": types.SimpleNamespace(attrs=f"run_id={run} slot_id=0"),
+                }
+                return types.SimpleNamespace(by_name=lambda: spans)
+
+            rows = [
+                {0: [call(run)], 1: [call(i) for i in ids[2 * k:2 * k + 2]]}
+                for k, run in enumerate((7, 9, 11))
+            ][warmup:]
+            assert len(rows) == rounds
+            return types.SimpleNamespace(
+                rounds=rounds, warmup=warmup, rounds_dispatches=rows,
+                invocations=[iv for row in rows for rank in row.values() for iv in rank],
+                host_wall_us=[101, 51, 91][warmup:], device_wall_us=[100, 50, 90][warmup:],
+                fallback_flattened=False, unstable_dispatch_slots=False,
+            )
+
+        def benchmark(_compiled, _args, *, rounds, warmup, **kwargs):
+            return parse_stats(None, rounds=rounds, warmup=warmup, distributed=True)
+
+        mods = _resident_modules(
+            type(compiled), bench_capture=_NullCapture, parse_stats=parse_stats,
+            runtime=types.SimpleNamespace(benchmark=benchmark),
+        )
+        if lost_root:
+            log = (
+                "[STRACE] v=1 pid=1 tid=1 inv=7 hid=1 depth=2 "
+                "name=chip.run.runner_run.device_wall ts=1 dur=50000 clk=dev\n"
+                "[HOSTLOG_DROPS] v=1 pid=1 new=1 total=1 queue_full=1 "
+                "claim_exhausted=0 output_failed=0 not_admitted=0\n"
+            )
+
+            @contextmanager
+            def capture(path):
+                path.write_text(log)
+                yield
+
+            mods["pypto.runtime.bench"]._capture_fd_stderr = capture
+            mods["simpler_setup.tools.strace_timing"] = types.SimpleNamespace(
+                parse_drop_summaries=lambda lines: {1: {"total": 1}} if list(lines) == log.splitlines() else {},
+            )
+        with patch.dict(sys.modules, mods), patch("golden.runner._report_bench") as report:
+            if resident:
+                stats = _run_l3_resident(
+                    compiled, [count], {}, {"count": count}, benchmark_enabled=True,
+                    **{**_RESIDENT_KWARGS, "cfg": cfg},
+                )
+                assert [args[0].item() for args, _ in rt.payloads("dispatch")] == [1, 2, 3]
+            else:
+                stats = _run_benchmark_l3(compiled, [], {}, {}, cfg, rounds=2, warmup=1)
+        if counts == (2, 2, 2):
+            report.assert_called_once()
+            assert (stats.warmup, stats.rounds) == (1, 2)
+            assert stats.device_wall_us == [50, 90] and stats.host_wall_us == [51, 91]
+            assert len(stats.invocations) == 6
+            assert [len(row[1]) for row in stats.rounds_dispatches] == [2, 2]
+        else:
+            report.assert_not_called()
+            assert stats is None
+
+    @pytest.mark.parametrize("slots", [1, 2])
+    def test_skewed_ranks_with_caller_managed_window(self, monkeypatch, slots):
+        monkeypatch.setenv("PYPTO_BENCH_ROUNDS", "2")
+        monkeypatch.setenv("PYPTO_BENCH_WARMUP", "1")
+        _stub_l3_helpers(monkeypatch)
+        # The caller partitions one shared window by the number of in-flight
+        # calls. The slow rank returns its previous observation on each call.
+        window = torch.zeros(slots, dtype=torch.int32)
+        in_flight_at_submit = []
+        observations = []
+
+        class _SkewedRT(_ResidentRT):
+            def submit(self, compiled, output, config=None):
+                step = len(in_flight_at_submit) + 1
+                in_flight_at_submit.append(step - len(observations))
+                index = (step - 1) % slots
+                window[index] = step
+
+                def finish():
+                    output.fill_(observations[-1] if observations else 0)
+                    observations.append(window[index].item())
+
+                return types.SimpleNamespace(result=finish)
+
+            def __call__(self, output, config=None):
+                self.submit(compiled, output).result()
+
+        class _Compiled:
+            def prepare(self, config=None, *, inherited_host_tensors=None, window_sources=None, **kwargs):
+                assert window_sources["signals"][0] is window
+                return _SkewedRT()
+
+        compiled = _Compiled()
+        output = torch.full((1,), -1.0)
+        specs = _stamped([TensorSpec("y", [1], torch.float32, init_value=output)], {"y": "out"})
+        mods = _resident_modules(
+            _Compiled, bench_capture=_NullCapture,
+            parse_stats=lambda *_a, **_k: types.SimpleNamespace(host_wall_us=[]),
+        )
+        with patch.dict(sys.modules, mods):
+            _run_l3_resident(
+                compiled, specs, {"y": output}, {}, benchmark_enabled=True, persistent=True,
+                dispatch_slots=slots, window_sources={"signals": [window]},
+                **{**_RESIDENT_KWARGS, "golden_outputs": {"y": torch.zeros(1)}},
+            )
+        assert in_flight_at_submit == [1, 1, slots]
+        assert observations == [1, 2, 3]
+        assert output.item() == 2
 
     @pytest.mark.parametrize("direction", ["out", "inout"])
     def test_two_slot_rejects_shared_writable_resident_state_before_prepare(self, monkeypatch, direction):

@@ -100,11 +100,11 @@ def _assemble(compiled, cfg):
             from pypto.runtime.distributed_runner import _assemble_chip_callables
 
             _, runtime, _ = _assemble_chip_callables(replay)
-            if cfg.platform == "a5" and _rank_start_supported(replay, cfg):
+            if cfg.platform == "a5" and runtime != "host_build_graph" and _rank_start_supported(replay, cfg):
                 from simpler_setup.runtime_builder import RuntimeBuilder
 
                 host = RuntimeBuilder(cfg.platform).get_binaries(runtime).host_path
-                _build_rank_start_adapter(host, work_dir, device_gate=runtime == "host_build_graph")
+                _build_rank_start_adapter(host, work_dir)
             return asdict(compiled._distributed_config)
         replay.load()
     return None

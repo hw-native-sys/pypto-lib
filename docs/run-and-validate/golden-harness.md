@@ -232,8 +232,17 @@ accepts these prepared-worker options for that path:
 | --- | --- |
 | `window_sources` | Map each named Host window to per-domain-rank binary files or contiguous CPU tensors, bound when each Host domain is created. The caller owns the sources' lifetime. Host-window entries use the prepared path even without resident specs. |
 | `persistent` | Retain CommDomains across dispatches (`prepare(persistent=True)`). Current PyPTO preserves window contents. Kernels must manage signal counters and data validity across calls. |
+| `dispatch_slots` | One (default) waits for each call. Selecting two allows overlapping persistent L3 benchmark calls and declares that the caller orders or isolates all conflicting local and remote accesses across calls. |
 | `reset_persistent_windows` | The default `None` uses the runtime policy. `False` requests retained contents on older runtimes. `True` requires a runtime that supports clearing windows between dispatches. |
 | `return_tensors` | Expose host input/output buffers through `RunResult.tensors`. [Replay](save-and-replay.md) keeps returned inputs independent of subsequent snapshot writes. For prepared L3 runs, requested resident outputs are copied back after the final dispatch, including the last benchmark round. |
+
+With `dispatch_slots=2`, Golden requires read-only resident inputs and
+provides separate output buffers. Shared communication
+windows have no implicit cross-rank ordering. A fast rank can overwrite a
+counter for the next call before a slow rank reads it. The caller can use
+separate counter locations or order the accesses in the program. Keep one
+slot if neither is possible. A correct first result cannot establish that
+later calls are safe to overlap.
 
 ## Handle RunResult
 
