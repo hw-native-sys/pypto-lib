@@ -80,6 +80,11 @@ HC_PAD = 8
 POST_NZ_PITCH = ROW_TILE + 1
 MHC_PROJECT_SPLITS = 8
 
+# In the full 128-token case, standalone HC assigns Norm and Sinkhorn to
+# different lanes. Fused Gate must publish normalized values before routing.
+# Project releases the second post panel before writing the residual to GM.
+# SYNC selects automatic (0), Gate (1), shared HC (2), eight-split Project (3) or 256-row Project Post (4).
+
 NORM_ROW_TILE = 8
 PREFILL_NORM_ROWS = 4
 PREFILL_BANDS = ROW_TILE // PREFILL_NORM_ROWS
@@ -133,7 +138,7 @@ def _hc_sinkhorn_tile(
     start: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX],
     token_rows: pl.Scalar[pl.INDEX], partial_start: pl.Scalar[pl.INDEX],
     lane_rows: pl.Scalar[pl.INDEX], PAIRWISE_COLUMNS: pl.constexpr,
-    SPLITS: pl.constexpr, COMPLETE: pl.constexpr, origin: pl.Scalar[pl.INDEX],
+    SPLITS: pl.constexpr, COMPLETE: pl.constexpr, origin: pl.Scalar[pl.INDEX], SYNC: pl.constexpr,
 ):
     """Reduce the projection splits and normalize up to four token mixing matrices."""
     partial_rows = pl.tensor.dim(partials, 0) // SPLITS
@@ -142,9 +147,13 @@ def _hc_sinkhorn_tile(
     bias = pl.reshape(bias, [32])
     scales = pl.reshape(pl.load(scale_flat, [0, 0], [1, 8], valid_shape=[1, 3], target_memory=pl.Mem.Vec), [8])
     pl.system.sync_wait(3, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
+    if SYNC == 3:
+        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
     if COMPLETE:
         second = start + 2 - origin
         second_start = second // lane_rows * ROW_TILE + second % lane_rows
+        if SYNC == 1 or SYNC == 2:
+            pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 2)
         values0 = pl.load(by_split, [0, partial_start * MIX_PAD], [SPLITS, 2 * MIX_PAD], target_memory=pl.Mem.Vec)
         values1 = pl.load(by_split, [0, second_start * MIX_PAD], [SPLITS, 2 * MIX_PAD], target_memory=pl.Mem.Vec)
         source0 = pl.reshape(values0, [SPLITS * 2 * MIX_PAD])
@@ -166,6 +175,9 @@ def _hc_sinkhorn_tile(
     pre = pl.create_tile([64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
     post = pl.create_tile([64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
     comb = pl.create_tile([64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+    if SYNC != 0:
+        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 4)
+        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 4)
     with pl.reg_scope(auto_sync=False):
         pl.reg.mem_bar("VST_VLD")
         full = pl.reg.full_mask(lanes=64)
@@ -282,6 +294,12 @@ def _hc_sinkhorn_tile(
         _c = pl.reg.store(comb, 0, matrix, sixteen)
     pre_flat = pl.tensor.view(pre_mix, [1, token_rows * HC_MULT])
     post_flat = pl.tensor.view(post_mix, [1, token_rows * HC_MULT])
+    if SYNC == 3:
+        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 7)
+        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 7)
+    elif SYNC != 0:
+        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
     pl.store(pl.set_validshape(pl.reshape(pre, [1, 64]), 1, rows * HC_MULT), [0, start * HC_MULT], pre_flat)
     pl.store(pl.set_validshape(pl.reshape(post, [1, 64]), 1, rows * HC_MULT), [0, start * HC_MULT], post_flat)
     pl.store(pl.set_validshape(pl.reshape(comb, [4, 16]), rows, 16), [start, 0], comb_flat)
@@ -343,10 +361,12 @@ def _quantize_groups(
                     idx = pl.reg.index_gen(0, lanes=SCALE_LANES // 2, dtype=pl.UINT16)
                     if ROWS_PER_BATCH > 1 and TILE_HIDDEN != 1280 and TILE_HIDDEN != 640:
                         # Scatter [row, pair] into [pair, token] with a 16-token pitch.
-                        # Each row contributes 16 pairs for 1024 columns and eight otherwise.
+                        # A 512, 1024 or 2048 column row contributes 8, 16 or 32 pairs.
                         pair_mask = pl.reg.broadcast(GROUPS // (2 * ROWS_PER_BATCH) - 1, lanes=SCALE_LANES // 2, dtype=pl.UINT16)
                         low = pl.reg.bitwise_and(idx, pair_mask, pairs)
-                        if TILE_HIDDEN == 1024:
+                        if TILE_HIDDEN == 2048:
+                            row_number = pl.reg.shift_rights(idx, 5, pairs)
+                        elif TILE_HIDDEN == 1024:
                             row_number = pl.reg.shift_rights(idx, 4, pairs)
                         else:
                             row_number = pl.reg.shift_rights(idx, 3, pairs)
@@ -497,13 +517,20 @@ def _store_norm_tile(
     first: pl.Scalar[pl.INDEX],
     depth: pl.Scalar[pl.INDEX], active: pl.Scalar[pl.INDEX],
     TILE_ROWS: pl.constexpr, TILE_HIDDEN: pl.constexpr, ROW_MAJOR: pl.constexpr,
-    STORE_SCALES: pl.constexpr, EARLY: pl.constexpr,
+    STORE_SCALES: pl.constexpr, EARLY: pl.constexpr, SYNC: pl.constexpr, BATCH_SCALES: pl.constexpr,
 ):
     """Quantize normalized activations and emit the payload and its exponents."""
     y = pl.reshape(y, [TILE_ROWS * TILE_HIDDEN])
     # Gate reads BF16. QKV reads MXFP8. Release the Cube as soon
     # as its input is present, overlapping the remaining output stores.
     if EARLY and ROW_MAJOR:
+        if SYNC == 2:
+            pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 6)
+        if SYNC == 1:
+            pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 6)
+            pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 6)
+        if SYNC == 1 and TILE_ROWS == 4 and TILE_HIDDEN == D:
+            pl.system.barrier(pipe=pl.PipeType.MTE3, core_type=pl.KernelType.AIV)
         pl.store(pl.set_validshape(pl.reshape(y, [TILE_ROWS, TILE_HIDDEN]), active, TILE_HIDDEN), [first, depth], normalized)
         _projection_ready()
     # Each exponent covers 32 values. Whole 1024-column bands have no row padding,
@@ -525,18 +552,35 @@ def _store_norm_tile(
     ):
         # Each half of a short Decode tile holds 128 consecutive maxima.
         _quantize_groups(y, quant, sf, sf_start, TILE_ROWS, TILE_HIDDEN, ROW_MAJOR, STORE_SCALES, 128, TILE_ROWS // 2, False, 1, 128)
+    elif BATCH_SCALES and TILE_HIDDEN == 2048:
+        # Batch adjacent rows to process 128 consecutive maxima with one vector load.
+        _quantize_groups(y, quant, sf, sf_start, TILE_ROWS, TILE_HIDDEN, ROW_MAJOR, STORE_SCALES, 128, 2, False, 1, 128)
+    elif BATCH_SCALES and TILE_HIDDEN == 1024:
+        _quantize_groups(y, quant, sf, sf_start, TILE_ROWS, TILE_HIDDEN, ROW_MAJOR, STORE_SCALES, 128, 4, False, 1, 128)
     elif TILE_HIDDEN % 1024 == 0:
         _quantize_groups(y, quant, sf, sf_start, TILE_ROWS, TILE_HIDDEN, ROW_MAJOR, STORE_SCALES, 32, 1, False, 1, 128)
     else:
         _quantize_groups(y, quant, sf, sf_start, TILE_ROWS, TILE_HIDDEN, ROW_MAJOR, STORE_SCALES, 8, 1, False, 1, 8)
+    if SYNC == 2:
+        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 7)
+        if not EARLY or not ROW_MAJOR:
+            pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 6)
     quant = pl.reshape(quant, [TILE_ROWS * TILE_HIDDEN])
     if not EARLY:
         pl.store(pl.set_validshape(pl.reshape(y, [TILE_ROWS, TILE_HIDDEN]), active, TILE_HIDDEN), [first, depth], normalized)
+    if SYNC == 2:
+        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 7)
     if ROW_MAJOR:
         payload_rows = pl.tensor.view(payload, [active * D], offsets=[first * D])
         payload_view = pl.tensor.view(payload_rows, [active, D])
         payload_bytes = pl.reinterpret_view(quant, pl.UINT8, shape=[TILE_ROWS, TILE_HIDDEN])
+        if SYNC == 1:
+            pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 7)
+            pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 1)
+            pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 7)
         pl.store(pl.set_validshape(payload_bytes, active, TILE_HIDDEN), [0, depth], payload_view)
+        if SYNC == 1:
+            pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 2)
         if STORE_SCALES:
             scale_rows = pl.tensor.view(scales, [active * HC_MX_SCALE_GROUPS], offsets=[first * HC_MX_SCALE_GROUPS])
             scales_view = pl.tensor.view(scale_rows, [active, HC_MX_SCALE_GROUPS])
@@ -853,19 +897,43 @@ def _publish_slab_pairs(
     active: pl.Scalar[pl.INDEX], lane: pl.Scalar[pl.INDEX], slab: pl.Scalar[pl.INDEX],
     offset: pl.Scalar[pl.INDEX], vf_rows: pl.Scalar[pl.INDEX],
     OUTPUT_ROWS: pl.constexpr, SPLITS: pl.constexpr, BATCH_ROWS: pl.constexpr,
-    activation: pl.Tile[[PRIOR_TILE_ELEMENTS], pl.BF16, pl.Mem.Vec], COLUMNS: pl.constexpr,
+    activation: pl.Tile[[PRIOR_TILE_ELEMENTS], pl.BF16, pl.Mem.Vec], COLUMNS: pl.constexpr, SYNC: pl.constexpr,
 ):
     """Feed two pairs of routes to Cube while accumulating the token statistics."""
     # Event 4 grants both slots. Events 5 and 6 let Cube consume each pair as it becomes ready.
     # Each slot has a flat view for register stores and a padded NZ view for the transfer to L1.
     packed0 = _mix_post_slab(prior, values, post_tile, comb_tile, routes, vf_rows, OUTPUT_ROWS, 0, True)
+    if SYNC != 0:
+        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
     pl.system.wait_intra_block(4, pipe=pl.PipeType.MTE3)
-    panel = pl.assemble(panel, packed0, [lane * ROW_TILE, 0])
-    pl.system.set_intra_block(5, pipe=pl.PipeType.MTE3)
-    packed1 = _mix_post_slab(prior, values, post_tile, comb_tile, routes, vf_rows, OUTPUT_ROWS, 2, True)
+    if SYNC != 0:
+        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+    if SYNC == 2 and SPLITS == SMALL_K_SPLITS and OUTPUT_ROWS == ROW_TILE and BATCH_ROWS == 1:
+        # Keep both NZ tiles live so the second pair can run during the first transfer.
+        packed1 = _mix_post_slab(prior, values, post_tile, comb_tile, routes, vf_rows, OUTPUT_ROWS, 2, True)
+        panel = pl.assemble(panel, packed0, [lane * ROW_TILE, 0])
+        pl.system.set_intra_block(5, pipe=pl.PipeType.MTE3)
+    else:
+        panel = pl.assemble(panel, packed0, [lane * ROW_TILE, 0])
+        if SYNC != 0:
+            pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
+        pl.system.set_intra_block(5, pipe=pl.PipeType.MTE3)
+        if SYNC != 0:
+            pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
+        packed1 = _mix_post_slab(prior, values, post_tile, comb_tile, routes, vf_rows, OUTPUT_ROWS, 2, True)
+    if SYNC != 0:
+        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 1)
+        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 1)
     panel = pl.assemble(panel, packed1, [lane * ROW_TILE, 4 * QUAD_HIDDEN_TILE])
+    if SYNC == 3 and slab == 1:
+        pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 0)
     pl.system.set_intra_block(6, pipe=pl.PipeType.MTE3)
     _store_post_slab(routes, next_residual, first, offset, active, OUTPUT_ROWS, SPLITS)
+    if SYNC != 0 and SPLITS == MHC_PROJECT_SPLITS:
+        if slab == 0:
+            pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 1)
+        elif SYNC == 1:
+            pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 0)
     scratch = pl.create_tile([16], dtype=pl.FP32, target_memory=pl.Mem.Vec)
     if slab == 0:
         _preapply_slab(routes, activation, pre_tile, row_sums, scratch, slab, vf_rows, OUTPUT_ROWS, SPLITS, False, BATCH_ROWS, COLUMNS)
@@ -886,7 +954,7 @@ def _post_loaded_slab(
     active: pl.Scalar[pl.INDEX], lane: pl.Scalar[pl.INDEX], slab: pl.Scalar[pl.INDEX],
     offset: pl.Scalar[pl.INDEX], vf_rows: pl.Scalar[pl.INDEX],
     OUTPUT_ROWS: pl.constexpr, SPLITS: pl.constexpr, PANEL_SLOTS: pl.constexpr, slot: pl.Scalar[pl.INDEX],
-    SHARED_L1: pl.constexpr,
+    SHARED_L1: pl.constexpr, SYNC: pl.constexpr,
 ):
     """Publish a loaded Post panel to the Cube and accumulate the vector statistics."""
     if SPLITS <= WIDE_DECODE_SPLITS:
@@ -902,7 +970,14 @@ def _post_loaded_slab(
         # and paired reductions so that the Cube layout stays fixed.
         words: pl.Tile[[POST_NZ_PITCH * HC_MULT * QUAD_HIDDEN_TILE], pl.FP32, pl.MemRef("quad_nz"), pl.Mem.Vec] = pl.create_tile([POST_NZ_PITCH * HC_MULT * QUAD_HIDDEN_TILE], dtype=pl.FP32, target_memory=pl.Mem.Vec)
         _mix_post_slab(prior, values, post_tile, comb_tile, routes, vf_rows, OUTPUT_ROWS, 0, False)
+        if SYNC != 0:
+            pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+            pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
         _store_post_slab(routes, next_residual, first, offset, active, OUTPUT_ROWS, SPLITS)
+        if SYNC == 4:
+            # Release routes after the residual store. Only preapply reuses the L1 staging buffer.
+            pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
+            pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 1)
 
         if SPLITS == 1:
             _preapply_slab(
@@ -925,33 +1000,48 @@ def _post_loaded_slab(
         ] = pl.create_tile([ROW_TILE, HC_MULT * QUAD_HIDDEN_TILE], dtype=pl.FP32, target_memory=pl.Mem.Vec)
         # Slot 0 uses free/ready flags 4/5 and slot 1 uses 0/1. Passing the
         # slot as a scalar keeps a single NZ staging tile in UB.
+        if SYNC != 0:
+            pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 1)
+            pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 1)
+        if SYNC != 0 and SPLITS == WIDE_DECODE_SPLITS:
+            pl.system.barrier(pipe=pl.PipeType.MTE3, core_type=pl.KernelType.AIV)
         pl.system.wait_intra_block(pl.cast(4 - slot * 4, pl.INT32), pipe=pl.PipeType.MTE3)
         panel = pl.assemble(panel, packed, [(slot * 2 + lane) * ROW_TILE, 0])
         pl.system.set_intra_block(pl.cast(5 - slot * 4, pl.INT32), pipe=pl.PipeType.MTE3)
+        if SYNC != 0:
+            pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 1)
     else:
         if SHARED_L1:
             channel: pl.Tile[[32, HC_MULT * QUAD_HIDDEN_TILE * 2], pl.BF16, pl.MemRef("A_hc_post", 0, 2 * 32 * HC_MULT * QUAD_HIDDEN_TILE * 4), pl.Mem.Mat] = pl.create_tile([32, HC_MULT * QUAD_HIDDEN_TILE * 2], dtype=pl.BF16, target_memory=pl.Mem.Mat)
         else:
             channel: pl.Tile[[32, HC_MULT * QUAD_HIDDEN_TILE * 2], pl.BF16, pl.MemRef("A_hc_post"), pl.Mem.Mat] = pl.create_tile([32, HC_MULT * QUAD_HIDDEN_TILE * 2], dtype=pl.BF16, target_memory=pl.Mem.Mat)
-        if SPLITS == SMALL_K_SPLITS or (
+        if (SPLITS == SMALL_K_SPLITS and (OUTPUT_ROWS != ROW_TILE or not SHARED_L1 or SYNC == 0)) or (
             SPLITS == MHC_PROJECT_SPLITS and OUTPUT_ROWS == ROW_TILE and active <= ROW_TILE // 2
         ):
             # A runtime loop bound pays off when at most half the lane is occupied.
             _publish_slab_pairs(
                 channel,
                 prior, values, pre_tile, post_tile, comb_tile, routes, row_sums,
-                next_residual, first, active, lane, slab, offset, active, OUTPUT_ROWS, SPLITS, 1, prior, QUAD_HIDDEN_TILE,
+                next_residual, first, active, lane, slab, offset, active, OUTPUT_ROWS, SPLITS, 1, prior, QUAD_HIDDEN_TILE, SYNC,
             )
         else:
             # Keep the fixed trip count on full panels and the 72-token decode path.
             _publish_slab_pairs(
                 channel,
                 prior, values, pre_tile, post_tile, comb_tile, routes, row_sums,
-                next_residual, first, active, lane, slab, offset, OUTPUT_ROWS, OUTPUT_ROWS, SPLITS, 2 if OUTPUT_ROWS == ROW_TILE else 1, prior, QUAD_HIDDEN_TILE,
+                next_residual, first, active, lane, slab, offset, OUTPUT_ROWS, OUTPUT_ROWS, SPLITS, 2 if OUTPUT_ROWS == ROW_TILE else 1, prior, QUAD_HIDDEN_TILE, SYNC,
             )
     if SPLITS > PREFILL_PROJECT_SPLITS:
         # On short split-K tasks the L1 handoff takes priority over the activation store.
+        if SYNC != 0 and SPLITS >= MHC_PROJECT_SPLITS:
+            pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 2)
+            if SYNC == 2 and (SPLITS == SMALL_K_SPLITS or slab == 1):
+                pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
+        if SYNC != 0 and SPLITS == WIDE_DECODE_SPLITS:
+            pl.system.barrier(pipe=pl.PipeType.MTE3, core_type=pl.KernelType.AIV)
         produced = pl.set_validshape(pl.reshape(prior, [OUTPUT_ROWS, QUAD_HIDDEN_TILE]), active, QUAD_HIDDEN_TILE)
+        if SYNC != 0 and SPLITS >= MHC_PROJECT_SPLITS:
+            pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 2)
         pl.store(produced, [first, offset], normalized)
 
 
@@ -1001,7 +1091,7 @@ def _post_slab(
     split_rows: pl.Scalar[pl.INDEX], rms_offset: pl.Scalar[pl.INDEX], hc_offset: pl.Scalar[pl.INDEX],
     OUTPUT_ROWS: pl.constexpr, SPLITS: pl.constexpr, HIDDEN_TILE: pl.constexpr, SHORT: pl.constexpr, origin: pl.Scalar[pl.INDEX],
     PREFILL_TAIL: pl.constexpr,
-    VF_ROWS: pl.constexpr,
+    VF_ROWS: pl.constexpr, SYNC: pl.constexpr,
 ):
     """Compute the four residual routes and publish projection panels, activations and square sums."""
     depth = split * HIDDEN_TILE
@@ -1012,26 +1102,64 @@ def _post_slab(
     else:
         row_sums = pl.create_tile([64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
     if HIDDEN_TILE > QUAD_HIDDEN_TILE:
+        # Each wide input slot is free after its previous activation store.
+        # Let MTE2 refill the first slot while the other routes are still in use.
+        if SYNC != 0 and SPLITS == WIDE_DECODE_SPLITS:
+            pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 3)
+            pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 4)
+        if SYNC == 4:
+            pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 1)
         # Queue two adjacent input panels before running the first vector Post.
         for pair in pl.range(HIDDEN_TILE // (2 * QUAD_HIDDEN_TILE)):
             slab = pair * 2
             offset = depth + slab * QUAD_HIDDEN_TILE
+            if SYNC != 0 and SPLITS == WIDE_DECODE_SPLITS:
+                pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 3)
             prior0, values0 = _post_inputs(previous, residual, first, offset, active, OUTPUT_ROWS, QUAD_HIDDEN_TILE, SPLITS <= PREFILL_PROJECT_SPLITS)
+            if SYNC != 0:
+                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
+            if SYNC != 0 and SPLITS == WIDE_DECODE_SPLITS:
+                pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 4)
             prior1, values1 = _post_inputs(previous, residual, first, offset + QUAD_HIDDEN_TILE, active, OUTPUT_ROWS, QUAD_HIDDEN_TILE, SPLITS <= PREFILL_PROJECT_SPLITS)
+            if SYNC != 0:
+                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 1)
+                pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
             _post_loaded_slab(
                 prior0, values0, pre_tile, post_tile, comb_tile, routes, row_sums,
-                next_residual, normalized, first, active, lane, slab, offset, VF_ROWS, OUTPUT_ROWS, SPLITS, 1, 0, PREFILL_TAIL,
+                next_residual, normalized, first, active, lane, slab, offset, VF_ROWS, OUTPUT_ROWS, SPLITS, 1, 0, PREFILL_TAIL, SYNC,
             )
+            if SYNC != 0 and SPLITS == WIDE_DECODE_SPLITS:
+                pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 3)
+            if SYNC != 0:
+                if SYNC == 4:
+                    pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
+                else:
+                    pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 1)
+                pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 1)
             _post_loaded_slab(
                 prior1, values1, pre_tile, post_tile, comb_tile, routes, row_sums,
                 next_residual, normalized, first, active, lane, slab + 1, offset + QUAD_HIDDEN_TILE,
-                VF_ROWS, OUTPUT_ROWS, SPLITS, 1, 0, PREFILL_TAIL,
+                VF_ROWS, OUTPUT_ROWS, SPLITS, 1, 0, PREFILL_TAIL, SYNC,
             )
+            if SYNC != 0 and SPLITS == WIDE_DECODE_SPLITS:
+                pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 4)
+                if SYNC == 4:
+                    pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
+                else:
+                    pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 1)
+        if SYNC != 0 and SPLITS == WIDE_DECODE_SPLITS:
+            pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 3)
+            pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 4)
+        if SYNC == 4:
+            pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 1)
     else:
         prior, values = _post_inputs(previous, residual, first, depth, active, OUTPUT_ROWS, QUAD_HIDDEN_TILE, False)
+        if SYNC == 2:
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
+            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
         _post_loaded_slab(
             prior, values, pre_tile, post_tile, comb_tile, routes, row_sums,
-            next_residual, normalized, first, active, lane, 0, depth, OUTPUT_ROWS, OUTPUT_ROWS, SPLITS, 1, 0, PREFILL_TAIL,
+            next_residual, normalized, first, active, lane, 0, depth, OUTPUT_ROWS, OUTPUT_ROWS, SPLITS, 1, 0, PREFILL_TAIL, SYNC,
         )
     if SPLITS == 1:
         # A full-width task visits 16 slabs. Add their RMS and HC sums across
@@ -1047,13 +1175,26 @@ def _post_slab(
         hc = pl.tile.slice(sums, [1, 32], [1, 0], valid_shape=[1, active])
         pl.store(rm, [split, rms_offset + (first - origin)], target)
         pl.store(hc, [split, hc_offset + (first - origin)], target)
+        if SYNC == 2:
+            pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 0)
     else:
         stats = row_sums
         # Statistics immediately follow the projection, even when the output buffers have extra capacity.
         projection_rows = rms_offset // MIX_PAD
         target = pl.tensor.view(partials, [SPLITS * (MIX_PAD + 3), projection_rows])
+        if SYNC == 1 and SPLITS == MHC_PROJECT_SPLITS:
+            pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 1)
+        if SYNC != 0 and SPLITS == WIDE_DECODE_SPLITS:
+            pl.system.barrier(pipe=pl.PipeType.MTE3, core_type=pl.KernelType.AIV)
         outgoing = pl.set_validshape(pl.reshape(row_sums, [2, 32]), 2, active)
         pl.store(outgoing, [split * (MIX_PAD + 3) + MIX_PAD, first], target)
+        if SYNC == 2 and SPLITS == MHC_PROJECT_SPLITS:
+            pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 0)
+    if SYNC != 0 and SPLITS == WIDE_DECODE_SPLITS:
+        pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 5)
+        pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 5)
+        pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 6)
+        pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 6)
     return stats
 
 
@@ -1216,13 +1357,16 @@ def _mega_mhc_panel_cube(
 def _stream_inverse(
     partials: pl.Tensor, first: pl.Scalar[pl.INDEX], split_rows: pl.Scalar[pl.INDEX],
     offset: pl.Scalar[pl.INDEX], TILE_ROWS: pl.constexpr,
-    SPLITS: pl.constexpr,
+    SPLITS: pl.constexpr, SYNC: pl.constexpr,
 ):
     """Reduce the K splits to obtain the inverse HC norm for each token."""
     view = pl.tensor.view(partials, [SPLITS, split_rows * MIX_PAD])
     values = pl.load(view, [0, offset + first], [SPLITS, TILE_ROWS], target_memory=pl.Mem.Vec)
     values = pl.reshape(values, [SPLITS * TILE_ROWS])
     inverse = pl.create_tile([64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+    if SYNC != 0:
+        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 3)
+        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 3)
     with pl.reg_scope(auto_sync=False):
         pl.reg.mem_bar("VST_VLD")
         for band in pl.unroll(TILE_ROWS // 8):
@@ -1301,7 +1445,7 @@ def _resident_norm(
     rms_offset: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX], TILE_ROWS: pl.constexpr, TILE_HIDDEN: pl.constexpr,
     SPLITS: pl.constexpr, ROW_MAJOR: pl.constexpr, CLIP: pl.constexpr,
     WAIT_STATS: pl.constexpr, INV_ROWS: pl.constexpr, EARLY: pl.constexpr, origin: pl.Scalar[pl.INDEX],
-    GATE_RMS: pl.constexpr,
+    GATE_RMS: pl.constexpr, SYNC: pl.constexpr,
 ):
     """Normalize and quantize a token tile of one hidden partition."""
     group = tile % groups
@@ -1312,13 +1456,21 @@ def _resident_norm(
     else:
         active = TILE_ROWS
     # Read the weights before waiting for the other K splits to publish their square sums.
+    if SYNC == 1 and SPLITS == MHC_PROJECT_SPLITS:
+        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
+        pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 0)
     gain = pl.load(norm_weight, [depth], [TILE_HIDDEN], target_memory=pl.Mem.Vec)
     if WAIT_STATS:
         pl.system.sync_wait(2, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
     if TILE_HIDDEN == D and ROW_MAJOR and EARLY and TILE_ROWS <= 8:
+        if SYNC == 1 and SPLITS == MHC_PROJECT_SPLITS:
+            pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 1)
         raw = pl.load(normalized, [origin + first, depth], [TILE_ROWS, TILE_HIDDEN],
                       valid_shape=[active, TILE_HIDDEN], target_memory=pl.Mem.Vec)
         loaded_values = pl.reshape(pl.set_validshape(raw, TILE_ROWS, TILE_HIDDEN), [TILE_ROWS * TILE_HIDDEN])
+        if SYNC != 0:
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 2)
+            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 2)
         exact = _window_rms(loaded_values, TILE_ROWS)
         y = _norm_hidden_tile(loaded_values, exact, gain, TILE_ROWS, TILE_HIDDEN, 1, INV_ROWS, 0, 2, True)
     else:
@@ -1329,12 +1481,17 @@ def _resident_norm(
         raw = pl.load(normalized, [origin + first, depth], [TILE_ROWS, TILE_HIDDEN],
                       valid_shape=[active, TILE_HIDDEN], target_memory=pl.Mem.Vec)
         loaded_values = pl.reshape(pl.set_validshape(raw, TILE_ROWS, TILE_HIDDEN), [TILE_ROWS * TILE_HIDDEN])
+        if SYNC == 2:
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 2)
+            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 2)
         y = _norm_hidden_tile(
             loaded_values, values, gain, TILE_ROWS, TILE_HIDDEN, SPLITS, INV_ROWS, 0,
             (8 if EARLY and not ROW_MAJOR and TILE_HIDDEN == 1280 and SPLITS == WIDE_DECODE_SPLITS else
              TILE_ROWS // 2 if SPLITS == PREFILL_PROJECT_SPLITS and EARLY and ROW_MAJOR else 2),
             GATE_RMS,
         )
+    if SYNC == 2:
+        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 6)
     quant = pl.create_tile([TILE_ROWS * TILE_HIDDEN], dtype=pl.INT8, target_memory=pl.Mem.Vec)
     if ROW_MAJOR:
         sf = pl.create_tile([TILE_ROWS * ((TILE_HIDDEN + 1023) // 1024 * 16)], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
@@ -1342,7 +1499,8 @@ def _resident_norm(
         sf = pl.create_tile([TILE_HIDDEN // 64 * 16], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
     _store_norm_tile(
         y, quant, sf, 0, normalized, payload, scales, origin + first, depth, active,
-        TILE_ROWS, TILE_HIDDEN, ROW_MAJOR, True, EARLY,
+        TILE_ROWS, TILE_HIDDEN, ROW_MAJOR, True, EARLY, SYNC,
+        EARLY and not ROW_MAJOR and not CLIP and SPLITS == WIDE_DECODE_SPLITS,
     )
 
 
@@ -1358,7 +1516,7 @@ def _mix_weights(scale: pl.Tensor, base: pl.Tensor):
 @pl.jit.inline(auto_scope=False)
 def _mix_projection(
     partials: pl.Tensor, projection_row: pl.Scalar[pl.INDEX],
-    split_rows: pl.Scalar[pl.INDEX], SPLITS: pl.constexpr,
+    split_rows: pl.Scalar[pl.INDEX], SPLITS: pl.constexpr, SYNC: pl.constexpr,
 ):
     """Read the completed projection for one lane and sum K splits in order."""
     source = pl.tensor.view(partials, [SPLITS, split_rows * MIX_PAD])
@@ -1370,6 +1528,9 @@ def _mix_projection(
         sums = tile
     else:
         sums = pl.create_tile([PREFILL_SPLIT_STRIDE], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+        if SYNC != 0:
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 4)
+            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 4)
         with pl.reg_scope(auto_sync=False):
             pl.reg.mem_bar("VST_VLD")
             full = pl.reg.full_mask(lanes=64)
@@ -1511,7 +1672,7 @@ def _mix_coefficients_16(
     next_pre: pl.Tensor, next_post: pl.Tensor, next_comb: pl.Tensor,
     first: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX],
     valid_rows: pl.Scalar[pl.INDEX], inverse: pl.Tile[[64], pl.FP32, pl.Mem.Vec],
-    scratch: pl.Tile[[MIX_ELEMENTS], pl.FP32, pl.Mem.Vec], WAVES: pl.constexpr, WAVE: pl.constexpr,
+    scratch: pl.Tile[[MIX_ELEMENTS], pl.FP32, pl.Mem.Vec], WAVES: pl.constexpr, WAVE: pl.constexpr, SYNC: pl.constexpr,
 ):
     """Compute the next mixing coefficients for the assigned tokens."""
     if WAVES == 4:
@@ -1520,6 +1681,9 @@ def _mix_coefficients_16(
         cells = pl.reshape(scratch, [ROW_TILE * HC_MULT * HC_MULT])
     pre = pl.create_tile([64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
     post = pl.create_tile([64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+    if SYNC != 0:
+        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 5)
+        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 5)
     with pl.reg_scope(auto_sync=False):
         pl.reg.mem_bar("VST_VLD")
         full = pl.reg.full_mask(lanes=64)
@@ -1636,6 +1800,9 @@ def _mix_coefficients_16(
     active = pl.min(valid_rows, rows - first)
     pre_tile = pl.set_validshape(pl.reshape(pre, [1, 64]), 1, active * HC_MULT)
     post_tile = pl.set_validshape(pl.reshape(post, [1, 64]), 1, active * HC_MULT)
+    if SYNC != 0:
+        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
     pl.store(pre_tile, [0, first * HC_MULT], pre_flat)
     pl.store(post_tile, [0, first * HC_MULT], post_flat)
     if WAVES != 4:
@@ -1650,7 +1817,7 @@ def _post_wave(
     padded: pl.Scalar[pl.INDEX], block: pl.Scalar[pl.INDEX], blocks: pl.Scalar[pl.INDEX],
     lane: pl.Scalar[pl.INDEX], split: pl.Scalar[pl.INDEX], split_rows: pl.Scalar[pl.INDEX],
     rms_offset: pl.Scalar[pl.INDEX], hc_offset: pl.Scalar[pl.INDEX], SPLITS: pl.constexpr, HIDDEN_TILE: pl.constexpr,
-    CLIP: pl.constexpr,
+    CLIP: pl.constexpr, SYNC: pl.constexpr,
 ):
     """Publish residuals, projection panels and norms for a grid-strided sequence of token groups."""
     tasks = padded // (2 * ROW_TILE) * SPLITS
@@ -1671,8 +1838,33 @@ def _post_wave(
                 active = ROW_TILE
             _post_slab(
                 previous, residual, pre, post, comb, next_residual, normalized, partials,
-                first, active, lane, split, split_rows, rms_offset, hc_offset, ROW_TILE, SPLITS, HIDDEN_TILE, False, 0, False, ROW_TILE,
+                first, active, lane, split, split_rows, rms_offset, hc_offset, ROW_TILE, SPLITS, HIDDEN_TILE, False, 0, False, ROW_TILE, SYNC,
             )
+
+
+@pl.jit.inline(auto_scope=False)
+def _mix_full_band(
+    partials: pl.Tensor, scale: pl.Tensor, base: pl.Tensor,
+    next_pre: pl.Tensor, next_post: pl.Tensor, next_comb: pl.Tensor,
+    band: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX],
+    split_rows: pl.Scalar[pl.INDEX], hc_offset: pl.Scalar[pl.INDEX],
+    SPLITS: pl.constexpr, SYNC: pl.constexpr,
+):
+    """Compute the mixing coefficients for one contiguous band of tokens."""
+    inv = _stream_inverse(partials, band * PREFILL_MIX_ROWS, split_rows, hc_offset, PREFILL_MIX_ROWS, SPLITS, SYNC)
+    if SYNC == 2:
+        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 2)
+        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 2)
+    sums = _mix_projection(partials, band * PREFILL_MIX_ROWS, split_rows, SPLITS, SYNC)
+    if SYNC == 2:
+        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 1)
+        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 1)
+    multipliers, bias = _mix_weights(scale, base)
+    cells = pl.create_tile([ROW_TILE * HC_MULT * HC_MULT], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+    _mix_coefficients_16(
+        sums, multipliers, bias, next_pre, next_post, next_comb,
+        band * PREFILL_MIX_ROWS, rows, PREFILL_MIX_ROWS, inv, cells, 1, 0, SYNC,
+    )
 
 
 @pl.jit.inline(auto_scope=False)
@@ -1684,7 +1876,7 @@ def _wave_epilogue(
     SPLITS: pl.constexpr, ROW_MAJOR: pl.constexpr,
     CLIP: pl.constexpr, EARLY: pl.constexpr,
     WIDE_BAND: pl.constexpr,
-    GATE_RMS: pl.constexpr,
+    GATE_RMS: pl.constexpr, SYNC: pl.constexpr,
 ):
     """Schedule normalization and Sinkhorn across the vector lanes."""
     # A clipped final wave can leave partial tiles for both worker groups.
@@ -1694,7 +1886,7 @@ def _wave_epilogue(
     else:
         norm_limit = rows
         mix_limit = rows
-    if WIDE_BAND == 0 and CLIP and rows > WIDE_DECODE_TOKENS:
+    if SYNC == 0 and WIDE_BAND == 0 and CLIP and rows > WIDE_DECODE_TOKENS:
         norm_tiles = norm_limit // NORM_ROW_TILE
         mix_tiles = mix_limit // PREFILL_MIX_ROWS
         workers = blocks * 2
@@ -1726,7 +1918,7 @@ def _wave_epilogue(
                         normalized, payload, scales, norm_weight, partials, worker, groups,
                         split_rows, rms_offset, rows, 4, D, SPLITS, ROW_MAJOR, True,
                         False, NORM_ROW_TILE, EARLY, 0,
-                        GATE_RMS,
+                        GATE_RMS, 0,
                     )
             else:
                 groups = (rows + ROW_TILE - 1) // ROW_TILE
@@ -1735,7 +1927,7 @@ def _wave_epilogue(
                         normalized, payload, scales, norm_weight, partials, worker, groups,
                         split_rows, rms_offset, rows, ROW_TILE, WAVE_NORM_HIDDEN_TILE, SPLITS,
                         ROW_MAJOR, True, False, ROW_TILE, EARLY, 0,
-                        GATE_RMS,
+                        GATE_RMS, 0,
                     )
         elif SPLITS == WIDE_DECODE_SPLITS or (
             CLIP and SPLITS == MHC_PROJECT_SPLITS and rows <= WIDE_DECODE_TOKENS
@@ -1750,20 +1942,22 @@ def _wave_epilogue(
                         normalized, payload, scales, norm_weight, partials, worker, groups,
                         split_rows, rms_offset, rows, WIDE_NORM_ROWS, D, SPLITS, ROW_MAJOR, True,
                         False, NORM_ROW_TILE, EARLY, 0,
-                        GATE_RMS,
+                        GATE_RMS, SYNC,
                     )
                 elif EARLY:
                     _projection_ready()
-            elif (WIDE_BAND == 5 or WIDE_BAND == 6) or (WIDE_BAND == 0 and EARLY and CLIP and rows <= 192):
+            elif (WIDE_BAND == 5 or WIDE_BAND == 6) or (
+                WIDE_BAND == 0 and (EARLY or SYNC == 2) and CLIP and rows <= 192
+            ):
                 groups = (rows + ROW_TILE - 1) // ROW_TILE
                 if worker < 4 * groups:
                     _resident_norm(
                         normalized, payload, scales, norm_weight, partials, worker, groups,
                         split_rows, rms_offset, rows, ROW_TILE, 1280, SPLITS, ROW_MAJOR, CLIP,
                         WIDE_BAND == 5 or WIDE_BAND == 6, ROW_TILE, EARLY, 0,
-                        GATE_RMS,
+                        GATE_RMS, SYNC,
                     )
-                else:
+                elif EARLY:
                     if WIDE_BAND == 5 or WIDE_BAND == 6:
                         pl.system.sync_wait(2, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
                     _projection_ready()
@@ -1780,14 +1974,14 @@ def _wave_epilogue(
                         normalized, payload, scales, norm_weight, partials, worker, groups,
                         split_rows, rms_offset, rows, ROW_TILE, 2048, SPLITS, ROW_MAJOR, CLIP,
                         False, ROW_TILE, EARLY, 0,
-                        GATE_RMS,
+                        GATE_RMS, SYNC,
                     )
                 elif not CLIP or worker < 3 * groups:
                     _resident_norm(
                         normalized, payload, scales, norm_weight, partials, worker + full_bands,
                         groups, split_rows, rms_offset, rows, ROW_TILE, 1024, SPLITS, ROW_MAJOR, CLIP,
                         False, ROW_TILE, EARLY, 0,
-                        GATE_RMS,
+                        GATE_RMS, SYNC,
                     )
                 elif EARLY:
                     _projection_ready()
@@ -1799,18 +1993,18 @@ def _wave_epilogue(
                     normalized, payload, scales, norm_weight, partials, tile, norm_limit // NORM_ROW_TILE,
                     split_rows, rms_offset, rows, NORM_ROW_TILE, D, SPLITS, ROW_MAJOR, CLIP,
                     False, NORM_ROW_TILE, EARLY, 0,
-                    GATE_RMS,
+                    GATE_RMS, 0,
                 )
         pl.system.sync_wait(3, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
-        if WIDE_BAND == 0 and CLIP and first_mixer <= worker:
+        if SYNC == 0 and WIDE_BAND == 0 and CLIP and first_mixer <= worker:
             band = worker - first_mixer
-            inv = _stream_inverse(partials, band * PREFILL_MIX_ROWS, split_rows, hc_offset, PREFILL_MIX_ROWS, SPLITS)
-            sums = _mix_projection(partials, band * PREFILL_MIX_ROWS, split_rows, SPLITS)
+            inv = _stream_inverse(partials, band * PREFILL_MIX_ROWS, split_rows, hc_offset, PREFILL_MIX_ROWS, SPLITS, 0)
+            sums = _mix_projection(partials, band * PREFILL_MIX_ROWS, split_rows, SPLITS, 0)
             multipliers, bias = _mix_weights(scale, base)
             cells = pl.create_tile([ROW_TILE * HC_MULT * HC_MULT], dtype=pl.FP32, target_memory=pl.Mem.Vec)
             _mix_coefficients_16(
                 sums, multipliers, bias, next_pre, next_post, next_comb,
-                band * PREFILL_MIX_ROWS, rows, PREFILL_MIX_ROWS, inv, cells, 1, 0,
+                band * PREFILL_MIX_ROWS, rows, PREFILL_MIX_ROWS, inv, cells, 1, 0, 0,
             )
     else:
         if WIDE_BAND == 5 or WIDE_BAND == 6:
@@ -1823,23 +2017,25 @@ def _wave_epilogue(
             band = worker - norm_workers
             out_first = band * rows // 16
             out_count = (band + 1) * rows // 16 - out_first
-            inv = _stream_inverse(partials, out_first, split_rows, hc_offset, PREFILL_MIX_ROWS, SPLITS)
-            sums = _mix_projection(partials, band * PREFILL_MIX_ROWS, split_rows, SPLITS)
+            inv = _stream_inverse(partials, out_first, split_rows, hc_offset, PREFILL_MIX_ROWS, SPLITS, SYNC)
+            if SYNC == 2:
+                pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 2)
+                pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 2)
+            sums = _mix_projection(partials, band * PREFILL_MIX_ROWS, split_rows, SPLITS, SYNC)
+            if SYNC == 2:
+                pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 1)
+                pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 1)
             multipliers, bias = _mix_weights(scale, base)
             cells = pl.create_tile([ROW_TILE * HC_MULT * HC_MULT], dtype=pl.FP32, target_memory=pl.Mem.Vec)
             _mix_coefficients_16(
                 sums, multipliers, bias, next_pre, next_post, next_comb,
-                out_first, rows, out_count, inv, cells, 1, 0,
+                out_first, rows, out_count, inv, cells, 1, 0, SYNC,
             )
         else:
             for band in pl.range(worker - norm_workers, mix_limit // PREFILL_MIX_ROWS, mix_workers):
-                inv = _stream_inverse(partials, band * PREFILL_MIX_ROWS, split_rows, hc_offset, PREFILL_MIX_ROWS, SPLITS)
-                sums = _mix_projection(partials, band * PREFILL_MIX_ROWS, split_rows, SPLITS)
-                multipliers, bias = _mix_weights(scale, base)
-                cells = pl.create_tile([ROW_TILE * HC_MULT * HC_MULT], dtype=pl.FP32, target_memory=pl.Mem.Vec)
-                _mix_coefficients_16(
-                    sums, multipliers, bias, next_pre, next_post, next_comb,
-                    band * PREFILL_MIX_ROWS, rows, PREFILL_MIX_ROWS, inv, cells, 1, 0,
+                _mix_full_band(
+                    partials, scale, base, next_pre, next_post, next_comb, band,
+                    rows, split_rows, hc_offset, SPLITS, SYNC,
                 )
 
 
@@ -1854,12 +2050,21 @@ def _mega_mhc_short_vector_body(
     next_pre: pl.Out[pl.Tensor], next_post: pl.Out[pl.Tensor], next_comb: pl.Out[pl.Tensor],
     payload: pl.Out[pl.Tensor], normalized: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor],
     SPLITS: pl.constexpr, HIDDEN_TILE: pl.constexpr, POST_ROWS: pl.constexpr, ROW_MAJOR: pl.constexpr,
-    PREFILL_CAPABLE: pl.constexpr, EARLY: pl.constexpr, origin: pl.Scalar[pl.INDEX],
+    PREFILL_CAPABLE: pl.constexpr, EARLY: pl.constexpr, origin: pl.Scalar[pl.INDEX], SYNC: pl.constexpr,
 ):
     """Produce four BF16 residuals and their local statistics, then normalize or compute mixing coefficients."""
     block = pl.tile.get_block_idx()
     blocks = pl.tile.get_block_num()
     lane = pl.tile.get_subblock_idx()
+    if ROW_MAJOR and not PREFILL_CAPABLE and SPLITS == SMALL_K_SPLITS and POST_ROWS == ROW_TILE:
+        # The unmasked MoE and Gate launches here have exactly four lanes of 16 rows.
+        rows = MEDIUM_DECODE_TOKENS
+        lane_rows = ROW_TILE
+        blocks = DECODE_CLUSTERS
+    elif not EARLY and not ROW_MAJOR and not PREFILL_CAPABLE and SPLITS == MHC_PROJECT_SPLITS:
+        rows = DECODE_TOKENS
+        lane_rows = DECODE_LANE_ROWS
+        blocks = DECODE_CLUSTERS
     split = block % SPLITS
     split_rows = (DECODE_CLUSTERS // SPLITS) * 2 * ROW_TILE + 2 * STATS_TOKEN_STRIDE // MIX_PAD
     rms_offset = (DECODE_CLUSTERS // SPLITS) * 2 * ROW_TILE * MIX_PAD
@@ -1876,7 +2081,8 @@ def _mega_mhc_short_vector_body(
     if not PREFILL_CAPABLE or first < rows:
         _post_slab(
             previous, residual, pre, post, comb, next_residual, normalized, partials,
-            origin + first, active, lane, split, split_rows, rms_offset, hc_offset, POST_ROWS, SPLITS, HIDDEN_TILE, True, origin, PREFILL_CAPABLE and (not EARLY or ROW_MAJOR), POST_ROWS,
+            origin + first, active, lane, split, split_rows, rms_offset, hc_offset, POST_ROWS, SPLITS, HIDDEN_TILE,
+            True, origin, (PREFILL_CAPABLE and not EARLY) or (EARLY and ROW_MAJOR), POST_ROWS, SYNC,
         )
     else:
         # The short 64-row schedule issues two slabs per K split.
@@ -1889,11 +2095,22 @@ def _mega_mhc_short_vector_body(
     # Publish each Cube's completed projection stores to every mixing lane.
     pl.system.wait_intra_block(7, pipe=pl.PipeType.MTE3)
     pl.system.sync_set(3, pipe=pl.PipeType.MTE3, ffts_mode=0, core_type=pl.KernelType.AIV)
+    if SYNC == 2:
+        if not PREFILL_CAPABLE or first < rows:
+            pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
+            pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 0)
     if PREFILL_CAPABLE:
         groups = (rows + NORM_ROW_TILE - 1) // NORM_ROW_TILE
     else:
         groups = rows // NORM_ROW_TILE
-    if SPLITS == SMALL_K_SPLITS and POST_ROWS == ROW_TILE and (not PREFILL_CAPABLE or EARLY):
+    if EARLY and ROW_MAJOR and SPLITS == SMALL_K_SPLITS and POST_ROWS == ROW_TILE and SYNC == 2:
+        # The full Gate tile uses all 32 normalization workers, two BF16 rows each.
+        if PREFILL_CAPABLE:
+            groups = (rows + 3) // 4
+        else:
+            groups = rows // 2
+        norm_workers = groups
+    elif not ROW_MAJOR and SPLITS == SMALL_K_SPLITS and POST_ROWS == ROW_TILE and (not PREFILL_CAPABLE or EARLY):
         if PREFILL_CAPABLE:
             groups = (rows + ROW_TILE - 1) // ROW_TILE
         else:
@@ -1902,19 +2119,25 @@ def _mega_mhc_short_vector_body(
     else:
         norm_workers = groups * HIDDEN_PARTS
     if worker < norm_workers:
-        if SPLITS == SMALL_K_SPLITS and POST_ROWS == ROW_TILE and (not PREFILL_CAPABLE or EARLY):
+        if EARLY and ROW_MAJOR and SPLITS == SMALL_K_SPLITS and POST_ROWS == ROW_TILE and SYNC == 2:
+            _resident_norm(
+                normalized, payload, scales, norm_weight, partials, worker, groups,
+                split_rows, rms_offset, rows, 4 if PREFILL_CAPABLE else 2, D, SPLITS, ROW_MAJOR, PREFILL_CAPABLE,
+                True, NORM_ROW_TILE, EARLY, origin, True, SYNC,
+            )
+        elif not ROW_MAJOR and SPLITS == SMALL_K_SPLITS and POST_ROWS == ROW_TILE and (not PREFILL_CAPABLE or EARLY):
             _resident_norm(
                 normalized, payload, scales, norm_weight, partials, worker, groups,
                 split_rows, rms_offset, rows, 16, 512, SPLITS, ROW_MAJOR, PREFILL_CAPABLE,
                 True, ROW_TILE, EARLY, origin,
-                EARLY and ROW_MAJOR,
+                EARLY and ROW_MAJOR, SYNC,
             )
         else:
             _resident_norm(
                 normalized, payload, scales, norm_weight, partials, worker, groups,
                 split_rows, rms_offset, rows, NORM_ROW_TILE, NORM_HIDDEN_TILE, SPLITS, ROW_MAJOR, PREFILL_CAPABLE,
                 True, NORM_ROW_TILE, EARLY, origin,
-                EARLY and ROW_MAJOR,
+                EARLY and ROW_MAJOR, SYNC,
             )
         pl.system.sync_wait(3, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
     else:
@@ -1929,7 +2152,9 @@ def _mega_mhc_short_vector_body(
         band = worker - norm_workers
         if band < bands:
             first = band * 4
-            inv = _stream_inverse(partials, first, split_rows, hc_offset, NORM_ROW_TILE, SPLITS)
+            inv = _stream_inverse(partials, first, split_rows, hc_offset, NORM_ROW_TILE, SPLITS, SYNC)
+            if SYNC == 2:
+                pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 2)
             partial_start = first // lane_rows * ROW_TILE + first % lane_rows
             if PREFILL_CAPABLE:
                 count = pl.min(4, rows - first)
@@ -1938,7 +2163,7 @@ def _mega_mhc_short_vector_body(
             # The 16-way split always writes padded 32-row projection panels.
             # Each aligned four-token band can read both pairs and mask its stores.
             _hc_sinkhorn_tile(inv, partials, scale, base, next_pre, next_post, next_comb,
-                              origin + first, count, origin + rows, partial_start, lane_rows, False, SPLITS, not PREFILL_CAPABLE or SPLITS == SMALL_K_SPLITS, origin)
+                              origin + first, count, origin + rows, partial_start, lane_rows, False, SPLITS, not PREFILL_CAPABLE or SPLITS == SMALL_K_SPLITS or SYNC == 2, origin, SYNC)
         else:
             pl.system.sync_wait(3, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
     return next_residual, next_pre, next_post, next_comb, payload, normalized, scales
@@ -1956,12 +2181,12 @@ def _mega_mhc_short_vector(
     SPLITS: pl.constexpr, HIDDEN_TILE: pl.constexpr, POST_ROWS: pl.constexpr, ROW_MAJOR: pl.constexpr,
     PREFILL_CAPABLE: pl.constexpr,
 ):
-    pl.func_attr({"defer_tensor_addresses": True, "split_aiv": True, "split": pl.SplitMode.NONE})
+    pl.func_attr({"split_aiv": True, "split": pl.SplitMode.NONE})
     rows = pl.tensor.dim(previous, 0)
     next_residual, next_pre, next_post, next_comb, payload, normalized, scales = _mega_mhc_short_vector_body(
         rows, lane_rows, previous, residual, pre, post, comb, scale, base, norm_weight, partials, next_residual,
         next_pre, next_post, next_comb, payload, normalized, scales, SPLITS, HIDDEN_TILE, POST_ROWS,
-        ROW_MAJOR, PREFILL_CAPABLE, False, 0,
+        ROW_MAJOR, PREFILL_CAPABLE, False, 0, 2 if not PREFILL_CAPABLE and POST_ROWS >= DECODE_LANE_ROWS else 0,
     )
     return next_residual, next_pre, next_post, next_comb, payload, normalized, scales
 
@@ -2032,7 +2257,7 @@ def _finish_prefill(
     # The first wave waits for the Cube after normalization. Later waves can
     # start loading their projections immediately and overlap the FP8 stores.
     if WAVE != 0:
-        sums = _mix_projection(partials, projection_row, split_rows, 1)
+        sums = _mix_projection(partials, projection_row, split_rows, 1, 0)
     if FULL or WAVES == 4 or active == ROW_TILE:
         # Process four rows at a time to leave room in UB for the next load.
         # Only the last band on the last wave can have fewer than four rows.
@@ -2063,7 +2288,7 @@ def _finish_prefill(
             band_q = pl.create_tile([PREFILL_NORM_ROWS * D], dtype=pl.INT8, target_memory=pl.Mem.Vec)
             _store_norm_tile(
                 band_y, band_q, sf, offset, normalized, payload, scales, out_row, 0,
-                band_rows, PREFILL_NORM_ROWS, D, ROW_MAJOR, False, False,
+                band_rows, PREFILL_NORM_ROWS, D, ROW_MAJOR, False, False, 0, False,
             )
     else:
         for tile in pl.range((active + NORM_ROW_TILE - 1) // NORM_ROW_TILE):
@@ -2082,7 +2307,7 @@ def _finish_prefill(
             quant = pl.create_tile([NORM_ROW_TILE * D], dtype=pl.INT8, target_memory=pl.Mem.Vec)
             _store_norm_tile(
                 y, quant, sf, tile * NORM_ROW_TILE, normalized, payload, scales, row, 0, valid,
-                NORM_ROW_TILE, D, ROW_MAJOR, False, False,
+                NORM_ROW_TILE, D, ROW_MAJOR, False, False, 0, False,
             )
     if ROW_MAJOR:
         scale_rows = pl.tensor.view(scales, [active * HC_MX_SCALE_GROUPS], offsets=[first * HC_MX_SCALE_GROUPS])
@@ -2094,14 +2319,14 @@ def _finish_prefill(
         pl.store(pl.set_validshape(scale_tile, D // 64, active), [0, first], scales)
     if WAVE == 0:
         pl.system.wait_intra_block(7, pipe=pl.PipeType.MTE2)
-        sums = _mix_projection(partials, projection_row, split_rows, 1)
+        sums = _mix_projection(partials, projection_row, split_rows, 1, 0)
     if WAVES == 2 and WAVE == 1:
         valid_rows = active
     else:
         valid_rows = PREFILL_MIX_ROWS
     _mix_coefficients_16(
         sums, multipliers, bias, next_pre, next_post, next_comb,
-        first, rows, valid_rows, inverses, cells, WAVES, WAVE,
+        first, rows, valid_rows, inverses, cells, WAVES, WAVE, 0,
     )
 
 
@@ -2116,7 +2341,7 @@ def _mega_mhc_wave_vector_body(
     payload: pl.Out[pl.Tensor], normalized: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor], ROW_MAJOR: pl.constexpr, SPLITS: pl.constexpr,
     CLIP: pl.constexpr, WAVES: pl.constexpr, EARLY: pl.constexpr, FULL: pl.constexpr,
     WIDE_BAND: pl.constexpr,
-    GATE_RMS: pl.constexpr,
+    GATE_RMS: pl.constexpr, SYNC: pl.constexpr,
 ):
     """Finish full-width tasks locally or share normalization and Sinkhorn after a split-K projection."""
     block = pl.tile.get_block_idx()
@@ -2187,7 +2412,7 @@ def _mega_mhc_wave_vector_body(
                 )
                 _post_loaded_slab(
                     prior0, values0, pre_tile0, post_tile0, comb_tile0, values0, row_sums0,
-                    next_residual, normalized, first0, ROW_TILE, lane, slab, offset, ROW_TILE, ROW_TILE, 1, 2, 0, True,
+                    next_residual, normalized, first0, ROW_TILE, lane, slab, offset, ROW_TILE, ROW_TILE, 1, 2, 0, True, 0,
                 )
                 if WAVES == 4:
                     prior2, values2 = _residual_first(
@@ -2195,7 +2420,7 @@ def _mega_mhc_wave_vector_body(
                     )
                 _post_loaded_slab(
                     prior1, values1, pre_tile1, post_tile1, comb_tile1, values1, row_sums1,
-                    next_residual, normalized, first1, active1, lane, slab, offset, post_rows1, ROW_TILE, 1, 2, 1, True,
+                    next_residual, normalized, first1, active1, lane, slab, offset, post_rows1, ROW_TILE, 1, 2, 1, True, 0,
                 )
                 if WAVES == 4:
                     prior3, values3 = _residual_first(
@@ -2203,11 +2428,11 @@ def _mega_mhc_wave_vector_body(
                     )
                     _post_loaded_slab(
                         prior2, values2, pre_tile2, post_tile2, comb_tile2, values2, row_sums2,
-                        next_residual, normalized, first2, ROW_TILE, lane, slab, offset, ROW_TILE, ROW_TILE, 1, 2, 0, True,
+                        next_residual, normalized, first2, ROW_TILE, lane, slab, offset, ROW_TILE, ROW_TILE, 1, 2, 0, True, 0,
                     )
                     _post_loaded_slab(
                         prior3, values3, pre_tile3, post_tile3, comb_tile3, values3, row_sums3,
-                        next_residual, normalized, first3, active3, lane, slab, offset, ROW_TILE, ROW_TILE, 1, 2, 1, True,
+                        next_residual, normalized, first3, active3, lane, slab, offset, ROW_TILE, ROW_TILE, 1, 2, 1, True, 0,
                     )
             # One FIX signal per lane covers all projection stores in this group.
             # Wait for it just before computing the first set of mixing coefficients.
@@ -2255,7 +2480,7 @@ def _mega_mhc_wave_vector_body(
                 # The prefix and short suffix must write the same NZ panel at L1 offset zero.
                 inverses = _post_slab(
                     previous, residual, pre, post, comb, next_residual, normalized, partials, first, active,
-                    lane, 0, split_rows, rms_offset, hc_offset, ROW_TILE, 1, D, False, 0, FULL, ROW_TILE,
+                    lane, 0, split_rows, rms_offset, hc_offset, ROW_TILE, 1, D, False, 0, FULL, ROW_TILE, 0,
                 )
                 cells = pl.create_tile([ROW_TILE * HC_MULT * HC_MULT], dtype=pl.FP32, target_memory=pl.Mem.Vec)
                 _finish_prefill(
@@ -2279,13 +2504,13 @@ def _mega_mhc_wave_vector_body(
             _post_slab(
                 previous, residual, pre, post, comb, next_residual, normalized, partials,
                 first, active, lane, block % SPLITS, split_rows, rms_offset, hc_offset,
-                ROW_TILE, SPLITS, D // SPLITS, False, 0, False, 12,
+                ROW_TILE, SPLITS, D // SPLITS, False, 0, False, 12, 0,
             )
         else:
             _post_slab(
                 previous, residual, pre, post, comb, next_residual, normalized, partials,
                 first, active, lane, block % SPLITS, split_rows, rms_offset, hc_offset,
-                ROW_TILE, SPLITS, D // SPLITS, False, 0, False, ROW_TILE,
+                ROW_TILE, SPLITS, D // SPLITS, False, 0, False, ROW_TILE, 0,
             )
         worker = lane * blocks + block
         pl.system.sync_set(2, pipe=pl.PipeType.MTE3, ffts_mode=0, core_type=pl.KernelType.AIV)
@@ -2300,7 +2525,7 @@ def _mega_mhc_wave_vector_body(
                     normalized, payload, scales, norm_weight, partials, worker, norm_tiles,
                     split_rows, rms_offset, rows, WIDE_NORM_ROWS, D, SPLITS, ROW_MAJOR, True,
                     True, NORM_ROW_TILE, EARLY, 0,
-                    GATE_RMS,
+                    GATE_RMS, 0,
                 )
             else:
                 pl.system.sync_wait(2, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
@@ -2312,7 +2537,7 @@ def _mega_mhc_wave_vector_body(
                     normalized, payload, scales, norm_weight, partials, worker, norm_tiles,
                     split_rows, rms_offset, rows, NORM_ROW_TILE, D, SPLITS, ROW_MAJOR, True,
                     True, NORM_ROW_TILE, EARLY, 0,
-                    GATE_RMS,
+                    GATE_RMS, 0,
                 )
             else:
                 pl.system.sync_wait(2, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
@@ -2322,12 +2547,12 @@ def _mega_mhc_wave_vector_body(
             idx = worker - DECODE_CLUSTERS
             out_start = idx * rows // DECODE_CLUSTERS
             out_count = (idx + 1) * rows // DECODE_CLUSTERS - out_start
-            inv = _stream_inverse(partials, out_start, split_rows, hc_offset, ROW_TILE, SPLITS)
-            sums = _mix_projection(partials, idx * ROW_TILE, split_rows, SPLITS)
+            inv = _stream_inverse(partials, out_start, split_rows, hc_offset, ROW_TILE, SPLITS, 0)
+            sums = _mix_projection(partials, idx * ROW_TILE, split_rows, SPLITS, 0)
             multipliers, bias = _mix_weights(scale, base)
             cells = pl.create_tile([ROW_TILE * HC_MULT * HC_MULT], dtype=pl.FP32, target_memory=pl.Mem.Vec)
             _mix_coefficients_16(
-                sums, multipliers, bias, next_pre, next_post, next_comb, out_start, rows, out_count, inv, cells, 1, 0,
+                sums, multipliers, bias, next_pre, next_post, next_comb, out_start, rows, out_count, inv, cells, 1, 0, 0,
             )
     else:
         if FULL:
@@ -2340,13 +2565,14 @@ def _mega_mhc_wave_vector_body(
             padded = rows
         rms_offset = padded * MIX_PAD
         hc_offset = rms_offset + padded
-        if FULL:
-            # Here exactly 32 panel tasks cover 128 full rows and 8 K slices.
+        if FULL or (not CLIP and SPLITS == WIDE_DECODE_SPLITS and SYNC == 2):
+            # Each cluster owns one full panel and one K slice.
             first = (2 * (block // SPLITS) + lane) * ROW_TILE
             _post_slab(
                 previous, residual, pre, post, comb, next_residual, normalized, partials,
                 first, ROW_TILE, lane, block % SPLITS, split_rows, rms_offset, hc_offset,
                 ROW_TILE, SPLITS, D // SPLITS, False, 0, False, ROW_TILE,
+                4 if EARLY and not ROW_MAJOR and SPLITS == WIDE_DECODE_SPLITS and SYNC == 2 else SYNC,
             )
             worker = lane * DECODE_CLUSTERS + block
         elif CLIP and EARLY and not ROW_MAJOR and SPLITS == WIDE_DECODE_SPLITS:
@@ -2356,16 +2582,18 @@ def _mega_mhc_wave_vector_body(
             _post_slab(
                 previous, residual, pre, post, comb, next_residual, normalized, partials,
                 first, active, lane, block % SPLITS, split_rows, rms_offset, hc_offset,
-                ROW_TILE, SPLITS, D // SPLITS, False, 0, False, 2 * WIDE_BAND if WIDE_BAND <= 6 else ROW_TILE,
+                ROW_TILE, SPLITS, D // SPLITS, False, 0, False, 2 * WIDE_BAND if WIDE_BAND <= 6 else ROW_TILE, SYNC,
             )
             worker = lane * blocks + block
         else:
             _post_wave(
                 rows, previous, residual, pre, post, comb, next_residual, normalized, partials,
                 padded, block, blocks, lane, block % SPLITS, split_rows, rms_offset, hc_offset,
-                SPLITS, D // SPLITS, CLIP,
+                SPLITS, D // SPLITS, CLIP, SYNC,
             )
             worker = lane * blocks + block
+        if SYNC == 1 and SPLITS == MHC_PROJECT_SPLITS:
+            pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
         pl.system.sync_set(2, pipe=pl.PipeType.MTE3, ffts_mode=0, core_type=pl.KernelType.AIV)
         if FULL:
             # Lane 1 of every cluster observes its Cube's FIX store before the
@@ -2375,7 +2603,28 @@ def _mega_mhc_wave_vector_body(
         else:
             pl.system.wait_intra_block(7, pipe=pl.PipeType.MTE3)
         pl.system.sync_set(3, pipe=pl.PipeType.MTE3, ffts_mode=0, core_type=pl.KernelType.AIV)
-        if GATE_RMS and ROW_MAJOR and EARLY and CLIP and SPLITS == WIDE_DECODE_SPLITS:
+        if SYNC == 2 and SPLITS == MHC_PROJECT_SPLITS:
+            pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
+            pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 0)
+        if not CLIP and EARLY and not ROW_MAJOR and SPLITS == WIDE_DECODE_SPLITS and SYNC == 2:
+            # For 256-token Project, distribute four hidden partitions of each 16-row
+            # band across all 64 lanes. Publish the MX inputs before running Sinkhorn.
+            _resident_norm(
+                normalized, payload, scales, norm_weight, partials, worker, WIDE_DECODE_TOKENS // ROW_TILE,
+                split_rows, rms_offset, rows, ROW_TILE, D // WIDE_DECODE_SPLITS, SPLITS, ROW_MAJOR, CLIP,
+                True, ROW_TILE, EARLY, 0, GATE_RMS, SYNC,
+            )
+            pl.system.sync_wait(3, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
+            first_mixer = DECODE_CLUSTERS * 2 - WIDE_DECODE_TOKENS // PREFILL_MIX_ROWS
+            if worker >= first_mixer:
+                # Finish the MX stores before reusing this lane's staging area for Sinkhorn.
+                pl.system.barrier(pipe=pl.PipeType.ALL)
+                band = worker - first_mixer
+                _mix_full_band(
+                    partials, scale, base, next_pre, next_post, next_comb, band,
+                    rows, split_rows, hc_offset, SPLITS, SYNC,
+                )
+        elif GATE_RMS and ROW_MAJOR and EARLY and CLIP and SPLITS == WIDE_DECODE_SPLITS:
             # The four splits cover a single 256-row wave. Signal the projection
             # after packing each four-row tile, then compute mixing coefficients.
             norm_count = (rows + 3) // 4
@@ -2383,8 +2632,13 @@ def _mega_mhc_wave_vector_body(
                 _resident_norm(
                     normalized, payload, scales, norm_weight, partials, worker, norm_count,
                     split_rows, rms_offset, rows, 4, D, SPLITS, ROW_MAJOR, True,
-                    True, NORM_ROW_TILE, EARLY, 0, GATE_RMS,
+                    True, NORM_ROW_TILE, EARLY, 0, GATE_RMS, SYNC,
                 )
+                if SYNC != 0:
+                    pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 3)
+                    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 1)
+                    pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 2)
+                    pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 3)
             else:
                 _projection_ready()
                 pl.system.sync_wait(2, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
@@ -2392,25 +2646,38 @@ def _mega_mhc_wave_vector_body(
             if worker >= DECODE_CLUSTERS * 2 - WIDE_DECODE_TOKENS // PREFILL_MIX_ROWS:
                 mix_band = worker - (DECODE_CLUSTERS * 2 - WIDE_DECODE_TOKENS // PREFILL_MIX_ROWS)
                 if mix_band * PREFILL_MIX_ROWS < rows:
-                    inv = _stream_inverse(partials, mix_band * PREFILL_MIX_ROWS, split_rows, hc_offset, PREFILL_MIX_ROWS, SPLITS)
-                    sums = _mix_projection(partials, mix_band * PREFILL_MIX_ROWS, split_rows, SPLITS)
+                    inv = _stream_inverse(partials, mix_band * PREFILL_MIX_ROWS, split_rows, hc_offset, PREFILL_MIX_ROWS, SPLITS, SYNC)
+                    if SYNC != 0:
+                        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 2)
+                        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 2)
+                    sums = _mix_projection(partials, mix_band * PREFILL_MIX_ROWS, split_rows, SPLITS, SYNC)
                     multipliers, bias = _mix_weights(scale, base)
                     cells = pl.create_tile([ROW_TILE * HC_MULT * HC_MULT], dtype=pl.FP32, target_memory=pl.Mem.Vec)
                     _mix_coefficients_16(
                         sums, multipliers, bias, next_pre, next_post, next_comb,
-                        mix_band * PREFILL_MIX_ROWS, rows, PREFILL_MIX_ROWS, inv, cells, 1, 0,
+                        mix_band * PREFILL_MIX_ROWS, rows, PREFILL_MIX_ROWS, inv, cells, 1, 0, SYNC,
                     )
+            if SYNC != 0:
+                pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 7)
+                pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 7)
         elif GATE_RMS and ROW_MAJOR and EARLY and not CLIP and SPLITS == MHC_PROJECT_SPLITS:
             _resident_norm(
                 normalized, payload, scales, norm_weight, partials, worker, blocks * 2,
                 split_rows, rms_offset, rows, 2, D, SPLITS, ROW_MAJOR, False,
-                True, NORM_ROW_TILE, EARLY, 0, GATE_RMS,
+                True, NORM_ROW_TILE, EARLY, 0, GATE_RMS, SYNC,
             )
+            if SYNC != 0:
+                pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 3)
+                pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 1)
+                pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 2)
+                pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 3)
             if worker >= DECODE_CLUSTERS:
                 mix_row = (worker - DECODE_CLUSTERS) * 4
-                inv = _stream_inverse(partials, mix_row, split_rows, hc_offset, NORM_ROW_TILE, SPLITS)
+                inv = _stream_inverse(partials, mix_row, split_rows, hc_offset, NORM_ROW_TILE, SPLITS, SYNC)
+                if SYNC != 0:
+                    pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 2)
                 _hc_sinkhorn_tile(inv, partials, scale, base, next_pre, next_post, next_comb,
-                                  mix_row, 4, rows, mix_row, ROW_TILE, True, MHC_PROJECT_SPLITS, True, 0)
+                                  mix_row, 4, rows, mix_row, ROW_TILE, True, MHC_PROJECT_SPLITS, True, 0, SYNC)
             else:
                 pl.system.sync_wait(3, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
         elif SPLITS == MHC_PROJECT_SPLITS and (
@@ -2435,14 +2702,14 @@ def _mega_mhc_wave_vector_body(
                         normalized, payload, scales, norm_weight, partials, worker, norm_workers,
                         split_rows, rms_offset, rows, 4, D, SPLITS, ROW_MAJOR, CLIP,
                         True, NORM_ROW_TILE, EARLY, 0,
-                        GATE_RMS,
+                        GATE_RMS, SYNC,
                     )
                 elif CLIP and rows <= DECODE_PARTIAL_ROWS - ROW_TILE:
                     _resident_norm(
                         normalized, payload, scales, norm_weight, partials, worker, groups,
                         split_rows, rms_offset, rows, ROW_TILE, NORM_HIDDEN_TILE, SPLITS,
                         ROW_MAJOR, True, True, ROW_TILE, EARLY, 0,
-                        GATE_RMS,
+                        GATE_RMS, SYNC,
                     )
                 else:
                     _resident_norm(
@@ -2450,7 +2717,7 @@ def _mega_mhc_wave_vector_body(
                         split_rows, rms_offset, rows, ROW_TILE, WAVE_NORM_HIDDEN_TILE, SPLITS,
                         ROW_MAJOR, CLIP,
                         True, ROW_TILE, EARLY, 0,
-                        GATE_RMS,
+                        GATE_RMS, SYNC,
                     )
                 pl.system.sync_wait(3, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
             else:
@@ -2465,16 +2732,18 @@ def _mega_mhc_wave_vector_body(
                         active = pl.min(4, rows - first)
                     else:
                         active = 4
-                    inv = _stream_inverse(partials, first, split_rows, hc_offset, NORM_ROW_TILE, SPLITS)
+                    inv = _stream_inverse(partials, first, split_rows, hc_offset, NORM_ROW_TILE, SPLITS, SYNC)
+                    if SYNC == 2:
+                        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 2)
                     _hc_sinkhorn_tile(inv, partials, scale, base, next_pre, next_post, next_comb,
-                                      first, active, rows, first, ROW_TILE, True, MHC_PROJECT_SPLITS, not CLIP, 0)
+                                      first, active, rows, first, ROW_TILE, True, MHC_PROJECT_SPLITS, not CLIP, 0, SYNC)
         else:
             if WIDE_BAND != 5 and WIDE_BAND != 6:
                 pl.system.sync_wait(2, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
             _wave_epilogue(
                 normalized, payload, scales, norm_weight, partials, scale, base, next_pre, next_post, next_comb,
                 worker, blocks, rows, split_rows, rms_offset, hc_offset, SPLITS, ROW_MAJOR, CLIP, EARLY, WIDE_BAND,
-                GATE_RMS,
+                GATE_RMS, SYNC,
             )
         if FULL:
             if lane == 0:
@@ -2492,7 +2761,7 @@ def _mega_mhc_wave_vector(
     payload: pl.Out[pl.Tensor], normalized: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor], ROW_MAJOR: pl.constexpr, SPLITS: pl.constexpr,
     CLIP: pl.constexpr, WAVES: pl.constexpr, FULL: pl.constexpr,
 ):
-    pl.func_attr({"defer_tensor_addresses": True, "split_aiv": True, "split": pl.SplitMode.NONE})
+    pl.func_attr({"split_aiv": True, "split": pl.SplitMode.NONE})
     if FULL:
         rows = DECODE_PARTIAL_ROWS
     else:
@@ -2501,7 +2770,7 @@ def _mega_mhc_wave_vector(
         rows, previous, residual, pre, post, comb, scale, base, norm_weight, partials, next_residual, next_pre,
         next_post, next_comb, payload, normalized, scales, ROW_MAJOR, SPLITS, CLIP, WAVES,
         False, FULL, 0,
-        False,
+        False, 2 if FULL or SPLITS == WIDE_DECODE_SPLITS else 0,
     )
     return next_residual, next_pre, next_post, next_comb, payload, normalized, scales
 
@@ -2751,9 +3020,19 @@ def _mega_mhc_impl(
             wide_partials = pl.create_tensor([WIDE_DECODE_SPLITS * split_rows, MIX_PAD], dtype=pl.FP32)
             with pl.spmd(clusters, name_hint="mega_mhc_wide", sync_start=True) as ready:
                 _mega_mhc_wave_group(
-                    rows,
+                    rows, previous, residual_flat, pre, post, comb, function, scale_row, base_row, norm_weight,
+                    wide_partials, next_flat, next_pre, next_post, next_comb, payload, normalized, scales,
+                    ROW_MAJOR, WIDE_DECODE_SPLITS, False,
+                )
+        elif DECODE_PARTIAL_ROWS < rows and rows < WIDE_DECODE_TOKENS:
+            # At most eight 32-row panels use one pass over four K splits.
+            # Cube consumes padded rows and vector stores use the live row count.
+            tail_partials = pl.create_tensor([WIDE_DECODE_SPLITS * split_rows, MIX_PAD], dtype=pl.FP32)
+            with pl.spmd(clusters, name_hint="mega_mhc_wide_tail", sync_start=True) as ready:
+                _mega_mhc_prefill_group(
+                    padded,
                     previous, residual_flat, pre, post, comb, function, scale_row, base_row, norm_weight,
-                    wide_partials, next_flat, next_pre, next_post, next_comb, payload, normalized, scales, ROW_MAJOR, WIDE_DECODE_SPLITS, False,
+                    tail_partials, next_flat, next_pre, next_post, next_comb, payload, normalized, scales, ROW_MAJOR, WIDE_DECODE_SPLITS, 1,
                 )
         elif (
             rows < DECODE_PARTIAL_ROWS or rows % WAVE_ALIGNMENT != 0
@@ -2823,16 +3102,16 @@ def _prefix_tail_vector(
     next_residual: pl.Out[pl.Tensor], next_pre: pl.Out[pl.Tensor], next_post: pl.Out[pl.Tensor], next_comb: pl.Out[pl.Tensor], payload: pl.Out[pl.Tensor], normalized: pl.Out[pl.Tensor],
     scales: pl.Out[pl.Tensor], ROW_MAJOR: pl.constexpr, WAVES: pl.constexpr,
 ):
-    pl.func_attr({"defer_tensor_addresses": True, "split_aiv": True, "split": pl.SplitMode.NONE})
+    pl.func_attr({"split_aiv": True, "split": pl.SplitMode.NONE})
     tail = pl.tensor.dim(previous, 0) - prefix
     next_residual, next_pre, next_post, next_comb, payload, normalized, scales = _mega_mhc_short_vector_body(
         tail, ROW_TILE, previous, residual, pre, post, comb, scale, base, norm_weight, tail_stats,
-        next_residual, next_pre, next_post, next_comb, payload, normalized, scales, SMALL_K_SPLITS, QUAD_HIDDEN_TILE, ROW_TILE, ROW_MAJOR, True, False, prefix,
+        next_residual, next_pre, next_post, next_comb, payload, normalized, scales, SMALL_K_SPLITS, QUAD_HIDDEN_TILE, ROW_TILE, ROW_MAJOR, True, False, prefix, 0,
     )
     next_residual, next_pre, next_post, next_comb, payload, normalized, scales = _mega_mhc_wave_vector_body(
         prefix, previous, residual, pre, post, comb, scale, base, norm_weight, partials,
         next_residual, next_pre, next_post, next_comb, payload, normalized, scales, ROW_MAJOR, 1, True, WAVES, False, True, 0,
-        False,
+        False, 0,
     )
     return next_residual, next_pre, next_post, next_comb, payload, normalized, scales
 
@@ -3057,7 +3336,7 @@ def _mhc_decode_vectors(
     payload: pl.Tensor, normalized: pl.Tensor, scales: pl.Tensor,
     splits: pl.constexpr, lane_rows: pl.constexpr, clip: pl.constexpr, row_major: pl.constexpr,
     ONE_TILE: pl.constexpr,
-    WIDE_BAND: pl.constexpr,
+    WIDE_BAND: pl.constexpr, SYNC: pl.constexpr,
 ):
     """Publish the activation after both lanes of every producer have finished their stores."""
     if lane_rows > 0:
@@ -3065,7 +3344,7 @@ def _mhc_decode_vectors(
             rows, lane_rows, previous, residual, pre, post, comb, scale, base, norm_weight, partials,
             next_residual, next_pre, next_post, next_comb, payload, normalized, scales,
             splits if lane_rows > 0 else SMALL_K_SPLITS, D // splits if lane_rows > 0 else QUAD_HIDDEN_TILE,
-            lane_rows if lane_rows > 0 else ROW_TILE, row_major, clip, True, 0,
+            lane_rows if lane_rows > 0 else ROW_TILE, row_major, clip, True, 0, SYNC,
         )
     else:
         next_residual, next_pre, next_post, next_comb, payload, normalized, scales = _mega_mhc_wave_vector_body(
@@ -3073,7 +3352,7 @@ def _mhc_decode_vectors(
             next_residual, next_pre, next_post, next_comb, payload, normalized, scales,
             row_major, splits if lane_rows == 0 else MHC_PROJECT_SPLITS, clip, 1, not clip or ONE_TILE or splits == WIDE_DECODE_SPLITS or (row_major and splits == PREFILL_PROJECT_SPLITS),
             not clip and splits == MHC_PROJECT_SPLITS and row_major, WIDE_BAND,
-            row_major,
+            row_major, SYNC,
         )
     # A clipped, full-height split publishes inside the normalizer only
     # when every lane has at most one tile or explicitly signals that it is idle.
@@ -3250,12 +3529,22 @@ def _mhc_gate_vector(
     clip: pl.constexpr, gate_splits: pl.constexpr,
     rank: pl.Scalar[pl.INT32], peers: pl.constexpr, balanced_slots: pl.constexpr, topk: pl.constexpr,
 ):
-    pl.func_attr({"defer_tensor_addresses": True, "split_aiv": True, "split": pl.SplitMode.NONE})
+    pl.func_attr({"split_aiv": True, "split": pl.SplitMode.NONE})
     next_residual, next_pre, next_post, next_comb, payload, normalized, scales = _mhc_decode_vectors(
         rows, previous, residual, pre, post, comb, scale, base, norm_weight, partials,
         next_residual, next_pre, next_post, next_comb, payload, normalized, scales,
         splits, lane_rows, clip, True, False, 0,
+        2 if (
+            lane_rows > 0 and (experts == 384 or experts == 48)
+            and gate_splits == MEGA_GATE_MAX_SPLITS and topk == 6
+        ) else 1 if (
+            ((splits == MHC_PROJECT_SPLITS and not clip) or (splits == WIDE_DECODE_SPLITS and clip))
+            and lane_rows == 0 and (experts == 384 or experts == 48)
+            and gate_splits == MEGA_GATE_MAX_SPLITS and topk == 6
+        ) else 0,
     )
+    if lane_rows > 0 and (experts == 384 or experts == 48) and gate_splits == MEGA_GATE_MAX_SPLITS and topk == 6:
+        pl.system.barrier(pipe=pl.PipeType.ALL)
     indices, weights = gate_route_rows(
         logits, bias, l2p, rc, indices, weights, active, start, seed,
         experts, capacity, (experts + 63) // 64 * 64, gate_splits,
@@ -3267,6 +3556,9 @@ def _mhc_gate_vector(
         TOPK_PAD, 3, rank, peers, balanced_slots, topk, _BALANCED if balanced_slots else _REPLICA,
         True, True, 128 if (splits == WIDE_DECODE_SPLITS or splits == PREFILL_PROJECT_SPLITS)
         and experts == 384 and gate_splits == MEGA_GATE_MAX_SPLITS else 0,
+        (lane_rows > 0 or (splits == MHC_PROJECT_SPLITS and not clip) or (splits == WIDE_DECODE_SPLITS and clip))
+        and (experts == 384 or experts == 48)
+        and gate_splits == MEGA_GATE_MAX_SPLITS and topk == 6,
     )
     return next_residual, next_pre, next_post, next_comb, payload, normalized, scales, indices, weights
 
@@ -3399,6 +3691,13 @@ def mhc_gate(
             gate_weight, bias, l2p, rc, next_flat, next_pre, next_post, next_comb, payload, normalized, scales,
             indices, weights, count, table_offset, seed, experts, capacity,
             SMALL_K_SPLITS, ROW_TILE // 2, True, 32, _mhc_gate_splits(experts, topk, capacity), rank, peers, balanced_slots, topk,
+        )
+    elif experts == 384 and topk == 6 and rows == MEDIUM_DECODE_TOKENS:
+        _launch_mhc_gate(
+            previous, residual_flat, pre, post, comb, function, scale_row, base_row, norm_weight,
+            gate_weight, bias, l2p, rc, next_flat, next_pre, next_post, next_comb, payload, normalized, scales,
+            indices, weights, count, table_offset, seed, experts, capacity,
+            SMALL_K_SPLITS, ROW_TILE, False, 64, MEGA_GATE_MAX_SPLITS, rank, peers, balanced_slots, topk,
         )
     elif rows > SMALL_DECODE_TOKENS and rows <= MEDIUM_DECODE_TOKENS:
         _launch_mhc_gate(
@@ -3571,12 +3870,16 @@ def _publish_kv_band(
     down: pl.Tensor, gamma: pl.Tile[[WINDOW_HEAD_DIM], pl.BF16, pl.Mem.Vec], rope: pl.Tensor,
     positions: pl.Tensor, slots: pl.Tensor, cache: pl.Tensor, slot_count: pl.Scalar[pl.INDEX],
     block: pl.Scalar[pl.INDEX], first: pl.Scalar[pl.INDEX], live: pl.Scalar[pl.INDEX],
-    band: pl.constexpr, ONE_BAND: pl.constexpr,
+    band: pl.constexpr, ONE_BAND: pl.constexpr, MANUAL: pl.constexpr,
 ):
     """Apply the window projection only to slots owned by this vector lane."""
     slot = pl.load(slots, [first], [WINDOW_ROW_TILE], valid_shape=[live], target_memory=pl.Mem.Vec)
     pos = pl.load(positions, [first], [WINDOW_ROW_TILE], valid_shape=[live], target_memory=pl.Mem.Vec)
+    if MANUAL:
+        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.S, 0)
     angles = pl.create_tile([band, 64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+    if MANUAL:
+        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.S, 0)
     for i in pl.range(live):
         dest = pl.tile.read(slot, [i])
         if dest >= 0 and dest < slot_count:
@@ -3584,15 +3887,23 @@ def _publish_kv_band(
         else:
             turn = pl.cast(0, pl.INT32)
         angles = pl.tile.gather_row(angles, rope, [i, 0], [turn, 0], [1, 64])
+    if MANUAL:
+        pl.system.set_flag(pl.PipeType.S, pl.PipeType.MTE2, 0)
     table = pl.reshape(angles, [band * 64])
     if ONE_BAND or first == block * band:
         pl.system.wait_intra_block(8, pipe=pl.PipeType.MTE2)
+    if MANUAL:
+        pl.system.wait_flag(pl.PipeType.S, pl.PipeType.MTE2, 0)
     projected = pl.load(
         down, [first, Q_LORA], [band, WINDOW_HEAD_DIM],
         valid_shape=[live, WINDOW_HEAD_DIM], target_memory=pl.Mem.Vec,
     )
+    if MANUAL:
+        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 7)
     source = pl.set_validshape(projected, band, WINDOW_HEAD_DIM)
     raw = pl.reshape(source, [band * WINDOW_HEAD_DIM])
+    if MANUAL:
+        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 7)
     norm = _project_rms(raw, gamma, band, WINDOW_HEAD_DIM)
     with pl.reg_scope():
         full = pl.reg.full_mask(lanes=64)
@@ -3611,11 +3922,17 @@ def _publish_kv_band(
             rotated, _unused = pl.reg.intlv(real, imag, full)
             _tail = pl.reg.store(norm, offset, pl.reg.convert(rotated, dtype=pl.BF16, rounding="R", saturate=False))
     quant, _sf = _project_quant(norm, band, WINDOW_HEAD_DIM, 32, WINDOW_HEAD_DIM, 0)
+    if MANUAL:
+        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
     packed_kv = pl.reinterpret_view(quant, pl.UINT8, shape=[band, WINDOW_HEAD_DIM + 32])
+    if MANUAL:
+        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
     for j in pl.range(live):
         target = pl.tile.read(slot, [j])
         if target >= 0 and target < slot_count:
             part = pl.tile.slice(packed_kv, [1, WINDOW_HEAD_DIM + 32], [j, 0], valid_shape=[1, WINDOW_CACHE_BYTES])
+            if MANUAL:
+                pl.system.barrier(pipe=pl.PipeType.MTE3, core_type=pl.KernelType.AIV)
             pl.store(part, [target, 0], cache)
     return cache
 
@@ -3624,7 +3941,7 @@ def _publish_kv_band(
 def _decode_kv_window(
     down: pl.Tensor, weight: pl.Tensor, rope: pl.Tensor, positions: pl.Tensor, slots: pl.Tensor,
     cache: pl.Tensor, block: pl.Scalar[pl.INDEX], blocks: pl.Scalar[pl.INDEX], band: pl.constexpr,
-    ONE_BAND: pl.constexpr, FULL: pl.constexpr,
+    ONE_BAND: pl.constexpr, FULL: pl.constexpr, MANUAL: pl.constexpr,
 ):
     """Load RoPE rows before the Cube completes QKV and publish each valid window slot."""
     rows = pl.tensor.dim(down, 0)
@@ -3633,13 +3950,14 @@ def _decode_kv_window(
     if FULL:
         cache = _publish_kv_band(
             down, gamma, rope, positions, slots, cache, slot_count, block, block * band, band, band, ONE_BAND,
+            band == 4 or band == 8,
         )
     elif ONE_BAND:
         first = block * band
         if first < rows:
             live = pl.min(band, rows - first)
             cache = _publish_kv_band(
-                down, gamma, rope, positions, slots, cache, slot_count, block, first, live, band, ONE_BAND,
+                down, gamma, rope, positions, slots, cache, slot_count, block, first, live, band, ONE_BAND, MANUAL,
             )
         else:
             pl.system.wait_intra_block(8, pipe=pl.PipeType.MTE2)
@@ -3649,7 +3967,7 @@ def _decode_kv_window(
         for first in pl.range(block * band, rows, blocks * band):
             live = pl.min(band, rows - first)
             cache = _publish_kv_band(
-                down, gamma, rope, positions, slots, cache, slot_count, block, first, live, band, ONE_BAND,
+                down, gamma, rope, positions, slots, cache, slot_count, block, first, live, band, ONE_BAND, False,
             )
     return cache
 
@@ -3658,22 +3976,34 @@ def _decode_kv_window(
 def _publish_q_latent(
     down: pl.Tensor, gamma: pl.Tile[[Q_LORA], pl.BF16, pl.Mem.Vec],
     latent: pl.Tensor, latent_sf: pl.Tensor, first: pl.Scalar[pl.INDEX], live: pl.Scalar[pl.INDEX],
-    band: pl.constexpr, early: pl.constexpr,
+    band: pl.constexpr, early: pl.constexpr, MANUAL: pl.constexpr,
 ):
     """Let Q-B consume the first 256 columns as soon as the payload and its exponents are ready."""
     source = pl.load(down, [first, 0], [band, Q_LORA], valid_shape=[live, Q_LORA], target_memory=pl.Mem.Vec)
     source = pl.set_validshape(source, band, Q_LORA)
+    if MANUAL:
+        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
+        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
     norm = _project_rms(pl.reshape(source, [band * Q_LORA]), gamma, band, Q_LORA)
     if early:
         quant_head, sf_head = _project_quant(norm, band, 256, 0, Q_LORA, 0)
         fp8_head = pl.reinterpret_view(quant_head, pl.FP8E4M3FN, shape=[band, 256])
         codes_head = pl.reinterpret_view(sf_head, pl.INT16, shape=[band, 16])
+        if MANUAL:
+            pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+            pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
         pl.store(pl.set_validshape(fp8_head, live, 256), [first, 0], latent)
         pl.store(pl.set_validshape(codes_head, live, 256 // 64), [first, 0], latent_sf)
         pl.system.set_intra_block(9, pipe=pl.PipeType.MTE3)
+        if MANUAL:
+            pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
+            pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
         quant_last, sf_last = _project_quant(norm, band, 1024, 0, Q_LORA, 256)
         fp8_last = pl.reinterpret_view(quant_last, pl.FP8E4M3FN, shape=[band, 1024])
         codes_last = pl.reinterpret_view(sf_last, pl.INT16, shape=[band, 16])
+        if MANUAL:
+            pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 1)
+            pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 1)
         pl.store(pl.set_validshape(fp8_last, live, 1024), [first, 256], latent)
         pl.store(pl.set_validshape(codes_last, live, 1024 // 64), [first, 16], latent_sf)
     else:
@@ -3689,7 +4019,7 @@ def _publish_q_latent(
 def _decode_q_latent(
     down: pl.Tensor, packed: pl.Tensor, latent: pl.Tensor, latent_sf: pl.Tensor,
     block: pl.Scalar[pl.INDEX], blocks: pl.Scalar[pl.INDEX], band: pl.constexpr, early: pl.constexpr,
-    FULL: pl.constexpr,
+    FULL: pl.constexpr, MANUAL: pl.constexpr,
 ):
     """Normalize Q-A and write paired exponents ready for Q-B."""
     rows = pl.tensor.dim(down, 0)
@@ -3699,14 +4029,14 @@ def _decode_q_latent(
     if early and FULL and (band == 4 or band == 8):
         # One full band per cluster for a 128- or 256-row wave.
         latent, latent_sf = _publish_q_latent(
-            down, gamma, latent, latent_sf, block * band, band, band, early,
+            down, gamma, latent, latent_sf, block * band, band, band, early, True,
         )
-    elif early and band >= 4:
+    elif early and (band >= 4 or MANUAL):
         first = block * band
         if first < rows:
             live = pl.min(band, rows - first)
             latent, latent_sf = _publish_q_latent(
-                down, gamma, latent, latent_sf, first, live, band, early,
+                down, gamma, latent, latent_sf, first, live, band, early, MANUAL,
             )
         else:
             pl.system.set_intra_block(9, pipe=pl.PipeType.MTE3)
@@ -3716,7 +4046,7 @@ def _decode_q_latent(
         for first in pl.range(block * band, rows, blocks * band):
             live = pl.min(band, rows - first)
             latent, latent_sf = _publish_q_latent(
-                down, gamma, latent, latent_sf, first, live, band, early,
+                down, gamma, latent, latent_sf, first, live, band, early, False,
             )
     return latent, latent_sf
 
@@ -3744,6 +4074,7 @@ def _publish_wide_q(
     ring: pl.Tile[[256, 128], pl.BF16, pl.MemRef("B_q_weight", slots=2)[stage], pl.Mem.Mat] = pl.tile.create(
         [256, 128], pl.BF16, target_memory=pl.Mem.Mat,
     )
+    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 4 + stage)
     pl.system.wait_intra_block(pl.cast(stage + 2, pl.INT32), pipe=pl.PipeType.MTE3)
     ring = pl.assemble(ring, nz, [lane * 128, 0])
     pl.system.set_intra_block(pl.cast(stage, pl.INT32), pipe=pl.PipeType.MTE3)
@@ -3752,30 +4083,26 @@ def _publish_wide_q(
 @pl.jit.inline(auto_scope=False)
 def _feed_q_weight(
     raw: pl.Tile[[PANEL_ROWS, 256], pl.UINT8, pl.Mem.Vec], lane: pl.Scalar[pl.INDEX],
-    stage: pl.Scalar[pl.INDEX], large: pl.constexpr,
+    stage: pl.Scalar[pl.INDEX],
 ):
     """Convert a local weight stripe and release its L1 stage to the paired Cube."""
-    if large:
-        first = _pack_wide_q(raw)
-        _publish_wide_q(first, lane, stage)
+    ring: pl.Tile[[256, 320], pl.BF16, pl.MemRef("B_q_weight", slots=2)[stage], pl.Mem.Mat] = pl.tile.create(
+        [256, 320], pl.BF16, target_memory=pl.Mem.Mat,
+    )
+    src = pl.reshape(pl.reinterpret_view(raw, pl.BF16), [256 * 128])
+    nz: pl.Tile[[256, 128], pl.BF16, pl.Mem.Vec,
+        pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, compact=pl.CompactMode.row_plus_one),
+    ] = pl.create_tile([256, 128], dtype=pl.BF16, target_memory=pl.Mem.Vec)
+    with pl.reg_scope():
+        for line in pl.hardware_loop(256):
+            values = pl.reg.load(src, line * 128, lanes=128)
+            _nz = pl.reg.store(nz, line * 16, values, block_stride=257)
+    pl.system.wait_intra_block(pl.cast(stage + 2, pl.INT32), pipe=pl.PipeType.MTE3)
+    if lane == 0:
+        ring = pl.assemble(ring, nz, [0, 0])
     else:
-        ring: pl.Tile[[256, 320], pl.BF16, pl.MemRef("B_q_weight", slots=2)[stage], pl.Mem.Mat] = pl.tile.create(
-            [256, 320], pl.BF16, target_memory=pl.Mem.Mat,
-        )
-        src = pl.reshape(pl.reinterpret_view(raw, pl.BF16), [256 * 128])
-        nz: pl.Tile[[256, 128], pl.BF16, pl.Mem.Vec,
-            pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, compact=pl.CompactMode.row_plus_one),
-        ] = pl.create_tile([256, 128], dtype=pl.BF16, target_memory=pl.Mem.Vec)
-        with pl.reg_scope():
-            for line in pl.hardware_loop(256):
-                values = pl.reg.load(src, line * 128, lanes=128)
-                _nz = pl.reg.store(nz, line * 16, values, block_stride=257)
-        pl.system.wait_intra_block(pl.cast(stage + 2, pl.INT32), pipe=pl.PipeType.MTE3)
-        if lane == 0:
-            ring = pl.assemble(ring, nz, [0, 0])
-        else:
-            ring = pl.assemble(ring, nz, [0, 128])
-        pl.system.set_intra_block(pl.cast(stage, pl.INT32), pipe=pl.PipeType.MTE3)
+        ring = pl.assemble(ring, nz, [0, 128])
+    pl.system.set_intra_block(pl.cast(stage, pl.INT32), pipe=pl.PipeType.MTE3)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -3783,7 +4110,7 @@ def _decode_qkv_vector(
     down: pl.Tensor, packed: pl.Tensor, weight: pl.Tensor, rope: pl.Tensor,
     positions: pl.Tensor, slots: pl.Tensor, cache: pl.Tensor, latent: pl.Tensor, latent_sf: pl.Tensor,
     M_TILE: pl.constexpr, band: pl.constexpr, clip: pl.constexpr,
-    FULL: pl.constexpr,
+    FULL: pl.constexpr, CUBE_QB: pl.constexpr,
 ):
     """Run one Q normalizer and one KV publisher per cluster."""
     block = pl.tile.get_block_idx()
@@ -3795,41 +4122,99 @@ def _decode_qkv_vector(
     width = 512 - M_TILE // 256 * 256
     half = 256 - M_TILE // 256 * 128
     waves = (QUERY_WIDTH // width - block + blocks - 1) // blocks
-    # Queue the first copy while the other unit still computes Q-A and KV.
-    raw_initial = pl.load(wb, [block * width + lane * half, 0], [256 - M_TILE // 256 * 128, 256], target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-    _feed_q_weight(raw_initial, lane, 0, M_TILE == 256)
-    if M_TILE == 256:
+    # When the Cube stages Q-B directly both lanes can begin Q-A and KV immediately.
+    if CUBE_QB:
+        if M_TILE < 128:
+            pl.system.barrier(pipe=pl.PipeType.ALL)
         if lane == 0:
-            latent, latent_sf = _decode_q_latent(down, packed, latent, latent_sf, block, blocks, band, (not clip or M_TILE == 256) and M_TILE > 16, FULL)
+            latent, latent_sf = _decode_q_latent(down, packed, latent, latent_sf, block, blocks, band, not clip and M_TILE > 16, FULL, True)
         else:
-            cache = _decode_kv_window(down, weight, rope, positions, slots, cache, block, blocks, band, not clip or M_TILE == 256, FULL)
+            cache = _decode_kv_window(down, weight, rope, positions, slots, cache, block, blocks, band, not clip, FULL, True)
         if lane == 0:
             pl.system.set_intra_block(10, pipe=pl.PipeType.MTE3)
+    elif M_TILE == 256:
+        # Retire the HC stores before reusing UB for the Q-B panels.
+        pl.system.barrier(pipe=pl.PipeType.ALL)
+        raw_first = pl.load(wb, [block * width + lane * half, 0], [128, 256], target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 4)
+        pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 4)
+        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 4)
+        pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 4)
+        raw_first_nz = _pack_wide_q(raw_first)
+        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 4)
+        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 4)
+        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 4)
+        _publish_wide_q(raw_first_nz, lane, 0)
+        pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 4)
+        # Prefetch the second weight panel while the two lanes process Q-A and KV.
         raw_second = pl.load(wb, [block * width + lane * 128, 256], [128, 256], target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 5)
+        # Protect the first NZ panel before the Q/KV loads reuse its UB storage.
+        pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 4)
+        if lane == 0:
+            latent, latent_sf = _decode_q_latent(down, packed, latent, latent_sf, block, blocks, band, (not clip or M_TILE == 256) and M_TILE > 16, FULL, True)
+        else:
+            cache = _decode_kv_window(down, weight, rope, positions, slots, cache, block, blocks, band, not clip or M_TILE == 256, FULL, True)
+        if lane == 0:
+            pl.system.set_intra_block(10, pipe=pl.PipeType.MTE3)
+        # The two raw slots may overlap either lane's projection scratch.
+        pl.system.barrier(pipe=pl.PipeType.ALL)
+        pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 4)
         even = pl.load(wb, [block * width + lane * 128, 512], [128, 256], target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-        second = _pack_wide_q(raw_second)
+        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 4)
+        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 5)
+        pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 4)
+        raw_second_nz = _pack_wide_q(raw_second)
+        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 5)
+        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 5)
+        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 5)
         odd = pl.load(wb, [block * width + lane * 128, 768], [128, 256], target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-        _publish_wide_q(second, lane, 1)
+        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 5)
+        _publish_wide_q(raw_second_nz, lane, 1)
+        pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 4)
         for pair in pl.range(2, 10):
             col0 = (pair * 2 // 5 * DECODE_CLUSTERS + block) * width
             col1 = ((pair * 2 + 1) // 5 * DECODE_CLUSTERS + block) * width
-            low_nz = _pack_wide_q(even)
+            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 4)
+            pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 4)
+            even_nz = _pack_wide_q(even)
+            pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 4)
+            pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 4)
+            pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 4)
             even = pl.load(wb, [col0 + lane * 128, pair * 2 % 5 * 256], [128, 256], target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-            _publish_wide_q(low_nz, lane, 0)
-            high_nz = _pack_wide_q(odd)
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 4)
+            _publish_wide_q(even_nz, lane, 0)
+            pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 4)
+            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 5)
+            pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 4)
+            odd_nz = _pack_wide_q(odd)
+            pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 5)
+            pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 5)
+            pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 5)
             odd = pl.load(wb, [col1 + lane * 128, (pair * 2 + 1) % 5 * 256], [128, 256], target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-            _publish_wide_q(high_nz, lane, 1)
-        end0 = _pack_wide_q(even)
-        _publish_wide_q(end0, lane, 0)
-        end1 = _pack_wide_q(odd)
-        _publish_wide_q(end1, lane, 1)
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 5)
+            _publish_wide_q(odd_nz, lane, 1)
+            pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 4)
+        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 4)
+        pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 4)
+        even_nz = _pack_wide_q(even)
+        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 4)
+        _publish_wide_q(even_nz, lane, 0)
+        pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 4)
+        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 5)
+        pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 4)
+        odd_nz = _pack_wide_q(odd)
+        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 5)
+        _publish_wide_q(odd_nz, lane, 1)
     else:
+        raw_initial = pl.load(wb, [block * width + lane * half, 0], [256, 256], target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+        _feed_q_weight(raw_initial, lane, 0)
         if not clip:
             raw_one = pl.load(wb, [block * width + lane * half, 256], [256, 256], target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
         if lane == 0:
-            latent, latent_sf = _decode_q_latent(down, packed, latent, latent_sf, block, blocks, band, not clip and M_TILE > 16, FULL)
+            latent, latent_sf = _decode_q_latent(down, packed, latent, latent_sf, block, blocks, band, not clip and M_TILE > 16, FULL, False)
         else:
-            cache = _decode_kv_window(down, weight, rope, positions, slots, cache, block, blocks, band, not clip, FULL)
+            cache = _decode_kv_window(down, weight, rope, positions, slots, cache, block, blocks, band, not clip, FULL, False)
         if lane == 0:
             pl.system.set_intra_block(10, pipe=pl.PipeType.MTE3)
         if clip:
@@ -3837,23 +4222,26 @@ def _decode_qkv_vector(
             for step in pl.range(1, tiles * (Q_LORA // 256)):
                 column = (step // (Q_LORA // 256) % waves * blocks + block) * width
                 raw_tail = pl.load(wb, [column + lane * half, step % 5 * 256], [256, 256], target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                _feed_q_weight(raw_tail, lane, step % 2, False)
+                _feed_q_weight(raw_tail, lane, step % 2)
         else:
             # Each lane supplies five K tiles per stripe and two stripes per block.
             # The first two loads overlap the Q-A and KV work above.
             raw_even = pl.load(wb, [block * width + lane * half, 2 * 256], [256, 256], target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-            _feed_q_weight(raw_one, lane, 1, False)
+            _feed_q_weight(raw_one, lane, 1)
             for pair in pl.range(1, 4):
                 raw_odd = pl.load(wb, [((pair * 2 + 1) // 5 * DECODE_CLUSTERS + block) * width + lane * half, (pair * 2 + 1) % 5 * 256], [256, 256], target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                _feed_q_weight(raw_even, lane, 0, False)
+                _feed_q_weight(raw_even, lane, 0)
                 raw_even = pl.load(wb, [((pair * 2 + 2) // 5 * DECODE_CLUSTERS + block) * width + lane * half, (pair * 2 + 2) % 5 * 256], [256, 256], target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                _feed_q_weight(raw_odd, lane, 1, False)
+                _feed_q_weight(raw_odd, lane, 1)
             raw_end = pl.load(wb, [(DECODE_CLUSTERS + block) * width + lane * half, 4 * 256], [256, 256], target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-            _feed_q_weight(raw_even, lane, 0, False)
-            _feed_q_weight(raw_end, lane, 1, False)
-    pl.system.wait_intra_block(2, pipe=pl.PipeType.MTE3)
-    pl.system.wait_intra_block(3, pipe=pl.PipeType.MTE3)
+            _feed_q_weight(raw_even, lane, 0)
+            _feed_q_weight(raw_end, lane, 1)
+    if not CUBE_QB:
+        pl.system.wait_intra_block(2, pipe=pl.PipeType.MTE3)
+        pl.system.wait_intra_block(3, pipe=pl.PipeType.MTE3)
     pl.system.set_intra_block(13, pipe=pl.PipeType.MTE3)
+    if M_TILE == 256 or CUBE_QB:
+        pl.system.barrier(pipe=pl.PipeType.ALL)
     return cache, latent, latent_sf
 
 
@@ -3865,7 +4253,7 @@ def _mhc_project_cube(
     splits: pl.constexpr, lane_rows: pl.constexpr, M_TILE: pl.constexpr, K_TILE: pl.constexpr, clip: pl.constexpr,
     partial_phase: pl.constexpr, final_phase: pl.constexpr, SWEEPS: pl.constexpr,
     ONE_TILE: pl.constexpr,
-    EXACT: pl.constexpr,
+    EXACT: pl.constexpr, CUBE_QB: pl.constexpr,
 ):
     """Project HC, then Q-A and KV, then Q-B in the same Cube task.
 
@@ -4120,8 +4508,9 @@ def _mhc_project_cube(
         # The other four still join the barrier and release the two weight slots.
         tasks = (tokens + M_TILE - 1) // M_TILE * (QKV_WIDTH // 64)
         if block >= tasks:
-            pl.system.set_intra_block(2, pipe=pl.PipeType.MTE1)
-            pl.system.set_intra_block(18, pipe=pl.PipeType.MTE1)
+            if not CUBE_QB:
+                pl.system.set_intra_block(2, pipe=pl.PipeType.MTE1)
+                pl.system.set_intra_block(18, pipe=pl.PipeType.MTE1)
             pl.system.wait_intra_block(12, pipe=pl.PipeType.MTE2)
             pl.system.wait_intra_block(28, pipe=pl.PipeType.MTE2)
             pl.system.sync_set(11, pipe=pl.PipeType.MTE2, ffts_mode=0, core_type=pl.KernelType.AIC)
@@ -4251,9 +4640,10 @@ def _mhc_project_cube(
                 sa: pl.Tile[[M_TILE, K_TILE // 32], pl.FP8E8M0, pl.MemRef("mx_l0_sa", slots=2)[stage], pl.Mem.LeftScale] = pl.tile.extract(ad_scale, 0, (k) // 32, [M_TILE, K_TILE // 32], target_memory=pl.Mem.LeftScale)
                 sb: pl.Tile[[K_TILE // 32, 64], pl.FP8E8M0, pl.MemRef("mx_l0_sb", slots=2)[stage], pl.Mem.RightScale] = pl.tile.extract(bd_scale, (k) // 32, 0, [K_TILE // 32, 64], target_memory=pl.Mem.RightScale)
                 pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, stage)
-                if k == D // 2 - K_TILE and task + blocks >= tasks:
-                    pl.system.set_intra_block(2, pipe=pl.PipeType.MTE1)
-                    pl.system.set_intra_block(18, pipe=pl.PipeType.MTE1)
+                if not CUBE_QB:
+                    if k == D // 2 - K_TILE and task + blocks >= tasks:
+                        pl.system.set_intra_block(2, pipe=pl.PipeType.MTE1)
+                        pl.system.set_intra_block(18, pipe=pl.PipeType.MTE1)
                 pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, stage)
                 if k == 0:
                     acc = pl.matmul_mx(a, sa, right_0, sb, acc_phase=partial_phase)
@@ -4280,8 +4670,9 @@ def _mhc_project_cube(
     if M_TILE == 256:
         pl.system.set_intra_block(2, pipe=pl.PipeType.MTE1)
         pl.system.set_intra_block(18, pipe=pl.PipeType.MTE1)
-    pl.system.set_intra_block(3, pipe=pl.PipeType.MTE1)
-    pl.system.set_intra_block(19, pipe=pl.PipeType.MTE1)
+    if not CUBE_QB:
+        pl.system.set_intra_block(3, pipe=pl.PipeType.MTE1)
+        pl.system.set_intra_block(19, pipe=pl.PipeType.MTE1)
     # All columns must reach GM before a lane normalizes its rows.
     pl.system.sync_set(8, pipe=pl.PipeType.FIX, ffts_mode=0, core_type=pl.KernelType.AIC)
     pl.system.sync_wait(8, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
@@ -4312,6 +4703,18 @@ def _mhc_project_cube(
                 next_column_sf, wb_sf, [0, 4096], [0, 2 * (DECODE_CLUSTERS + block) * 512], [32, 1024], valid_shape=[Q_LORA // 64, 1024],
             )
     # Event 9 publishes the first 256 latent columns. Event 10 covers the rest.
+    q_bytes = pl.tensor.view(packed, [QUERY_WIDTH * Q_LORA], offsets=[up_start])
+    q_rows = pl.tensor.view(q_bytes, [QUERY_WIDTH, Q_LORA])
+    if CUBE_QB:
+        for slot_q in pl.unroll(2):
+            initial_b: pl.Tile[[256, 640], pl.UINT8, pl.MemRef("B_q_weight", slots=2)[slot_q], pl.Mem.Mat] = pl.tile.create(
+                [256, 640], pl.UINT8, target_memory=pl.Mem.Mat,
+            )
+            for stripe_q in pl.unroll(2):
+                initial_b = pl.tile.gather_row(
+                    initial_b, q_rows, [0, stripe_q * 256], [block * 512 + stripe_q * 256, slot_q * 256], [256, 256],
+                )
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 2 + slot_q)
     if (not clip or M_TILE == 256) and M_TILE > 16:
         pl.system.wait_intra_block(9, pipe=pl.PipeType.FIX)
         pl.system.sync_set(9, pipe=pl.PipeType.FIX, ffts_mode=0, core_type=pl.KernelType.AIC)
@@ -4470,8 +4873,8 @@ def _mhc_project_cube(
             pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 6)
     else:
         step = 0
-        # All Q-B columns on this core reuse the same Q-A rows. At exactly
-        # 128 rows both sweeps fit in one activation tile. A single event 6
+        # All Q-B columns on this core reuse the same Q-A rows. For a single
+        # activation tile both sweeps fit together. A single event 6
         # exchange covers their two resident scale panels.
         if SWEEPS == 2:
             project_rows = M_TILE
@@ -4588,7 +4991,10 @@ def _mhc_project_cube(
                         else:
                             pair_k = k // 32
                         a0s: pl.Tile[[M_TILE, 4], pl.FP8E8M0, pl.MemRef("mx_l0_sa", slots=2)[0], pl.Mem.LeftScale] = pl.tile.extract(au_scale, 0, pair_k, [M_TILE, 4], target_memory=pl.Mem.LeftScale)
-                        pl.system.wait_intra_block(pl.cast(stage, pl.INT32), pipe=pl.PipeType.MTE1)
+                        if CUBE_QB:
+                            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 2 + stage)
+                        else:
+                            pl.system.wait_intra_block(pl.cast(stage, pl.INT32), pipe=pl.PipeType.MTE1)
                         b0: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("mx_l0_b", slots=2)[0], pl.Mem.Right] = pl.tile.extract(wt, 0, 0, [128, 256], target_memory=pl.Mem.Right)
                         b0s: pl.Tile[[4, 256], pl.FP8E8M0, pl.MemRef("mx_l0_sb", slots=2)[0], pl.Mem.RightScale] = pl.tile.extract(bu_scale, k // 32 + 0, 2048 + 0, [4, 256], target_memory=pl.Mem.RightScale)
                         pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 0)
@@ -4609,7 +5015,8 @@ def _mhc_project_cube(
                         b1: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("mx_l0_b", slots=2)[1], pl.Mem.Right] = pl.tile.extract(wt, 128, 0, [128, 256], target_memory=pl.Mem.Right)
                         b1s: pl.Tile[[4, 256], pl.FP8E8M0, pl.MemRef("mx_l0_sb", slots=2)[1], pl.Mem.RightScale] = pl.tile.extract(bu_scale, k // 32 + 4, 2048 + 0, [4, 256], target_memory=pl.Mem.RightScale)
                         pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1)
-                        pl.system.set_intra_block(pl.cast(2 + stage, pl.INT32), pipe=pl.PipeType.MTE1)
+                        if not CUBE_QB:
+                            pl.system.set_intra_block(pl.cast(2 + stage, pl.INT32), pipe=pl.PipeType.MTE1)
                         pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1)
                         if k == Q_LORA - 256:
                             low = pl.matmul_mx_acc(low, a1, a1s, b1, b1s, acc_phase=final_phase)
@@ -4627,7 +5034,8 @@ def _mhc_project_cube(
                             low = pl.matmul_mx_acc(low, a1, a1s, b1, b1s, acc_phase=partial_phase)
                         pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1)
                         pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 0)
-                        pl.system.wait_intra_block(pl.cast(16 + stage, pl.INT32), pipe=pl.PipeType.MTE1)
+                        if not CUBE_QB:
+                            pl.system.wait_intra_block(pl.cast(16 + stage, pl.INT32), pipe=pl.PipeType.MTE1)
                         b2: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("mx_l0_b", slots=2)[0], pl.Mem.Right] = pl.tile.extract(wt, 256, 0, [128, 256], target_memory=pl.Mem.Right)
                         b2s: pl.Tile[[4, 256], pl.FP8E8M0, pl.MemRef("mx_l0_sb", slots=2)[0], pl.Mem.RightScale] = pl.tile.extract(bu_scale, k // 32 + 0, 2048 + 256, [4, 256], target_memory=pl.Mem.RightScale)
                         pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 0)
@@ -4641,7 +5049,22 @@ def _mhc_project_cube(
                         b3: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("mx_l0_b", slots=2)[1], pl.Mem.Right] = pl.tile.extract(wt, 384, 0, [128, 256], target_memory=pl.Mem.Right)
                         b3s: pl.Tile[[4, 256], pl.FP8E8M0, pl.MemRef("mx_l0_sb", slots=2)[1], pl.Mem.RightScale] = pl.tile.extract(bu_scale, k // 32 + 4, 2048 + 256, [4, 256], target_memory=pl.Mem.RightScale)
                         pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1)
-                        pl.system.set_intra_block(pl.cast(18 + stage, pl.INT32), pipe=pl.PipeType.MTE1)
+                        if CUBE_QB:
+                            if step < 8:
+                                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 2 + stage)
+                                next_column = ((step + 2) // 5 * DECODE_CLUSTERS + block) * 512
+                                next_k = (step + 2) % 5 * 256
+                                next_b: pl.Tile[[256, 640], pl.UINT8, pl.MemRef("B_q_weight", slots=2)[stage], pl.Mem.Mat] = pl.tile.create(
+                                    [256, 640], pl.UINT8, target_memory=pl.Mem.Mat,
+                                )
+                                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 2 + stage)
+                                for stripe_q in pl.unroll(2):
+                                    next_b = pl.tile.gather_row(
+                                        next_b, q_rows, [0, stripe_q * 256], [next_column + stripe_q * 256, next_k], [256, 256],
+                                    )
+                                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 2 + stage)
+                        else:
+                            pl.system.set_intra_block(pl.cast(18 + stage, pl.INT32), pipe=pl.PipeType.MTE1)
                         pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1)
                         if k == Q_LORA - 256:
                             high = pl.matmul_mx_acc(high, a1, a1s, b3, b3s, acc_phase=final_phase)
@@ -4704,32 +5127,53 @@ def _project_hc_128(
             active = ROW_TILE
         pre_tile, post_tile, comb_tile = _post_coefficients(pre, post, comb, first, active)
         prior0, values0 = _post_inputs(previous, residual, first, depth, active, ROW_TILE, QUAD_HIDDEN_TILE, False)
+        if not CLIP:
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
         prior1, values1 = _post_inputs(previous, residual, first, depth + QUAD_HIDDEN_TILE, active, ROW_TILE, QUAD_HIDDEN_TILE, False)
+        if not CLIP:
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 1)
         activation = pl.create_tile([ROW_TILE * (D // SPLITS)], dtype=pl.BF16, target_memory=pl.Mem.Vec)
         routes = pl.create_tile([ROW_TILE * HC_MULT * QUAD_HIDDEN_TILE], dtype=pl.BF16, target_memory=pl.Mem.Vec)
         row_sums = pl.create_tile([64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
         panel: pl.Tile[[32, HC_MULT * QUAD_HIDDEN_TILE * 2], pl.BF16, pl.MemRef("A_hc_post"), pl.Mem.Mat] = pl.create_tile(
             [32, HC_MULT * QUAD_HIDDEN_TILE * 2], dtype=pl.BF16, target_memory=pl.Mem.Mat,
         )
+        if not CLIP:
+            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
         _publish_slab_pairs(
             panel, prior0, values0, pre_tile, post_tile, comb_tile, routes, row_sums,
-            next_residual, first, active, lane, 0, depth, ROW_TILE, ROW_TILE, SPLITS, 2, activation, D // SPLITS,
+            next_residual, first, active, lane, 0, depth, ROW_TILE, ROW_TILE, SPLITS, 2, activation, D // SPLITS, 3 if not CLIP else 0,
         )
+        if not CLIP:
+            pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 1)
+            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 1)
         _publish_slab_pairs(
             panel, prior1, values1, pre_tile, post_tile, comb_tile, routes, row_sums,
-            next_residual, first, active, lane, 1, depth + QUAD_HIDDEN_TILE, ROW_TILE, ROW_TILE, SPLITS, 2, activation, D // SPLITS,
+            next_residual, first, active, lane, 1, depth + QUAD_HIDDEN_TILE, ROW_TILE, ROW_TILE, SPLITS, 2, activation, D // SPLITS, 3 if not CLIP else 0,
         )
         target = pl.tensor.view(partials, [SPLITS * (MIX_PAD + 3), DECODE_PARTIAL_ROWS])
         outgoing = pl.set_validshape(pl.reshape(row_sums, [2, 32]), 2, active)
+        if not CLIP:
+            pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 4)
+            pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 4)
         pl.store(outgoing, [split * (MIX_PAD + 3) + MIX_PAD, first], target)
+        if not CLIP:
+            pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 1)
         pl.system.sync_set(2, pipe=pl.PipeType.MTE3, ffts_mode=0, core_type=pl.KernelType.AIV)
         pl.system.wait_intra_block(7, pipe=pl.PipeType.MTE3)
         pl.system.sync_set(3, pipe=pl.PipeType.MTE3, ffts_mode=0, core_type=pl.KernelType.AIV)
+        if not CLIP:
+            pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 0)
         gain = pl.load(norm_weight, [depth], [D // SPLITS], target_memory=pl.Mem.Vec)
         pl.system.sync_wait(2, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
         matrix = pl.tensor.view(partials, [SPLITS, split_rows * MIX_PAD])
+        if not CLIP:
+            pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 1)
         sums = pl.load(matrix, [0, rms_offset + first], [SPLITS, ROW_TILE], target_memory=pl.Mem.Vec)
         values = pl.reshape(sums, [SPLITS * ROW_TILE])
+        if not CLIP:
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 2)
+            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 2)
         y = _norm_hidden_tile(activation, values, gain, ROW_TILE, D // SPLITS, SPLITS, ROW_TILE, 0, 4 if CLIP else 2, False)
         quant = pl.create_tile([ROW_TILE * (D // SPLITS)], dtype=pl.INT8, target_memory=pl.Mem.Vec)
         sf = pl.create_tile([D // SPLITS // 64 * ROW_TILE], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
@@ -4748,6 +5192,8 @@ def _project_hc_128(
             # Write 32-byte NZ blocks in the order consumed by the first projection.
             columns = pl.tensor.view(payload, [D // 32, DECODE_PARTIAL_ROWS * 32])
             fp8_columns = pl.reinterpret_view(quant, pl.FP8E4M3FN, shape=[D // SPLITS // 32, ROW_TILE * 32])
+            pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 5)
+            pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 5)
             pl.store(fp8_columns, [depth // 32, first * 32], columns)
             scale_tile = pl.reinterpret_view(sf, pl.INT16, shape=[D // SPLITS // 64, ROW_TILE])
             pl.store(scale_tile, [depth // 64, first], scales)
@@ -4760,7 +5206,13 @@ def _project_hc_128(
         pl.system.wait_intra_block(7, pipe=pl.PipeType.MTE3)
         pl.system.sync_set(3, pipe=pl.PipeType.MTE3, ffts_mode=0, core_type=pl.KernelType.AIV)
         pl.system.sync_wait(2, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
+    if not CLIP:
+        pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 2)
     _projection_ready()
+    if not CLIP:
+        pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 3)
+        pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 2)
+        pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 3)
     if lane == 0 or (CLIP and block * 4 >= rows):
         pl.system.sync_wait(3, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
     else:
@@ -4769,9 +5221,13 @@ def _project_hc_128(
             mix_count = pl.min(4, rows - mix_first)
         else:
             mix_count = 4
-        inv = _stream_inverse(partials, mix_first, split_rows, hc_offset, NORM_ROW_TILE, SPLITS)
+        inv = _stream_inverse(partials, mix_first, split_rows, hc_offset, NORM_ROW_TILE, SPLITS, 3 if not CLIP else 0)
+        if not CLIP:
+            pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
         _hc_sinkhorn_tile(inv, partials, scale, base, next_pre, next_post, next_comb,
-                          mix_first, mix_count, rows, mix_first, ROW_TILE, True, MHC_PROJECT_SPLITS, not CLIP, 0)
+                          mix_first, mix_count, rows, mix_first, ROW_TILE, True, MHC_PROJECT_SPLITS, not CLIP, 0, 3 if not CLIP else 0)
+    if not CLIP:
+        pl.system.barrier(pipe=pl.PipeType.ALL)
     return next_residual, next_pre, next_post, next_comb, payload, scales
 
 
@@ -4788,7 +5244,6 @@ def _mhc_project_vector(
     ONE_TILE: pl.constexpr,
 ):
     pl.func_attr({
-        "defer_tensor_addresses": True,
         "split_aiv": True,
         "split": pl.SplitMode.NONE,
     })
@@ -4803,9 +5258,11 @@ def _mhc_project_vector(
             rows, previous, residual, pre, post, comb, scale, base, norm_weight, partials,
             next_residual, next_pre, next_post, next_comb, payload, normalized, scales,
             splits, lane_rows, clip, False, ONE_TILE, band if M_TILE == 256 and clip else 0,
+            2 if splits == WIDE_DECODE_SPLITS or (lane_rows > 0 and M_TILE > 16 and M_TILE <= 80) else 0,
         )
     cache, latent, latent_sf = _decode_qkv_vector(
         down, packed, weight, rope, positions, slots, cache, latent, latent_sf, M_TILE, band, clip and not ONE_TILE, not clip,
+        (M_TILE == 128 and not clip) or (M_TILE > 16 and M_TILE <= 80),
     )
     return cache, next_residual, next_pre, next_post, next_comb, payload, normalized, scales, latent, latent_sf
 
@@ -4827,7 +5284,8 @@ def _mhc_project_group(
         rows, function, payload, scales, packed, latent, latent_sf, normalized, partials, down, query, splits, lane_rows, M_TILE, 512 if M_TILE <= 64 else 256, clip and not ONE_TILE,
         pl.AccPhase.Unspecified if clip and not ONE_TILE and M_TILE != 256 else pl.AccPhase.Partial,
         pl.AccPhase.Unspecified if clip and not ONE_TILE and M_TILE != 256 else pl.AccPhase.Final,
-        2 if (not clip or ONE_TILE) and M_TILE == DECODE_PARTIAL_ROWS else 1, ONE_TILE, not clip,
+        2 if ((not clip or ONE_TILE) and M_TILE == DECODE_PARTIAL_ROWS) or (M_TILE > 16 and M_TILE <= 80) else 1,
+        ONE_TILE, not clip, (M_TILE == 128 and not clip) or (M_TILE > 16 and M_TILE <= 80),
     )
     cache, next_residual, next_pre, next_post, next_comb, payload, normalized, scales, latent, latent_sf = _mhc_project_vector(
         previous, residual, pre, post, comb, scale, base, norm_weight, partials,
