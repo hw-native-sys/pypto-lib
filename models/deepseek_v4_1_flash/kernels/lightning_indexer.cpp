@@ -97,6 +97,9 @@
 
 // Each extern compiles one stage. Both indexers use the same FP4 layout,
 // projection, memory primitives and dense MQA pipeline.
+#if defined(INDEXER_C2A_QUERY)
+#define INDEXER_QUERY
+#endif
 #if defined(INDEXER_C1A_SCORE)
 #define INDEXER_SCORE
 #endif
@@ -2023,6 +2026,7 @@ __aicore__ inline IndexRopeRow index_rope_row(
 
 // Share a token's rotary coefficients across a contiguous group of heads. Each
 // half-head produces two UE8M0 bytes and 32 bytes of packed E2M1 data.
+template <bool Panel = false>
 __tf__ __aicore__ inline void quantize_query_heads(
     __ubuf__ bfloat16_t* src, __ubuf__ float* cosine, __ubuf__ float* sine,
     __ubuf__ uint8_t* dst, __ubuf__ int32_t* scales, uint16_t heads, bool dense) {
@@ -2034,9 +2038,19 @@ __tf__ __aicore__ inline void quantize_query_heads(
         MaskReg upper;
         pnot(upper, lower, full);
         RegTensor<float> cosv, sinv;
-        vlds(cosv, cosine, 0, NORM);
-        vlds(sinv, sine, 0, NORM);
+        if constexpr (!Panel) {
+            vlds(cosv, cosine, 0, NORM);
+            vlds(sinv, sine, 0, NORM);
+        }
         for (uint16_t head = 0; head < heads; ++head) {
+            // Each C2A panel has two full heads per token. Scatter into a
+            // sixteen-head stripe so each 32-byte scale segment has one writer.
+            const uint32_t row = Panel ? head / 2 : 0;
+            const uint32_t local = Panel ? head % 2 : head;
+            if constexpr (Panel) {
+                vlds(cosv, cosine, row * 32, NORM);
+                vlds(sinv, sine, row * 32, NORM);
+            }
             #pragma unroll
             for (uint16_t segment = 0; segment < 2; ++segment) {
                 RegTensor<bfloat16_t> bf, rounded, discard;
@@ -2076,9 +2090,10 @@ __tf__ __aicore__ inline void quantize_query_heads(
                 vdintlv(rounded, discard, bf, bf);
                 vector_f4e2m1x2 fp4;
                 vcvt(fp4, rounded, input_b16, ROUND_R, PART_P0);
-                vsts(reinterpret_cast<RegTensor<uint8_t>&>(fp4), dst, head * 64 + segment * 32, PK4_B32, input_b16);
+                vsts(reinterpret_cast<RegTensor<uint8_t>&>(fp4), dst, row * 1024 + local * 64 + segment * 32, PK4_B32, input_b16);
                 // Dense has two scale planes; sparse keeps all four UE8M0 bytes of a head together.
-                const uint32_t pair = dense ? segment * 32 + head * 2 : head * 4 + segment * 2;
+                const uint32_t pair = dense ? (segment * (Panel ? 2048 : 32) + row * 32 + local * 2)
+                                            : head * 4 + segment * 2;
                 vdup(second, exponent, full, POS_HIGHEST, MODE_ZEROING);
                 vsts(exponent, scales, pair, ONEPT_B32, full);
                 vsts(second, scales, pair + 1, ONEPT_B32, full);
@@ -2449,10 +2464,237 @@ __aicore__ inline void flush_rows(__gm__ int64_t* args, int rows, Vec<int64_t, 8
 }
 #endif
 
+#if defined(INDEXER_C2A_QUERY)
+namespace index_q_pipe {
+constexpr int Rows = 128, VecRows = Rows / 2;
+constexpr int K = 1280, Groups = K / 32, Frag = 128, N = 256;
+constexpr int Panels = 8, Stripe = Panels * N, Stripes = 4096 / Stripe;
+constexpr int SlotBytes = VecRows * N * sizeof(bfloat16_t);
+constexpr int Full = 6;
+
+#if defined(__DAV_CUBE__)
+using Fp = float8_e4m3_t;
+using Sf = float8_e8m0_t;
+template<int R, int C, TileType Loc = TileType::Mat>
+using Nz = Tile<Loc, Fp, R, C, BLayout::ColMajor, R, C, SLayout::RowMajor, 512>;
+template<int R, int C, TileType Loc, bool Left>
+using Scale = Tile<Loc, Sf, R, C, Left ? BLayout::RowMajor : BLayout::ColMajor,
+                   R, C, Left ? SLayout::RowMajor : SLayout::ColMajor, 32>;
+using A = Nz<Rows, K>;
+using AScale = Scale<Rows, Groups, TileType::Mat, true>;
+using BScale = Scale<Groups, N, TileType::Mat, false>;
+using Acc = Tile<TileType::Acc, float, Rows, N, BLayout::ColMajor, Rows, N, SLayout::RowMajor, 1024>;
+constexpr int SaOffset = Rows * K, SbOffset = SaOffset + Rows * Groups;
+constexpr int WOffset = SbOffset + Groups * N, BankBytes = 2 * Frag * N;
+static_assert(WOffset + 4 * BankBytes <= deep_gemm::L1SizeBytes);
+
+template<int Bank, int Part>
+__aicore__ inline void load_b(__gm__ Fp* w) {
+    wait_flag(PIPE_MTE1, PIPE_MTE2, event_t(Bank));
+    Nz<2 * Frag, N> b;
+    TASSIGN(b, WOffset + Bank * BankBytes);
+    using FragB = Shape<1, N / 32, 2 * Frag / 16, 16, 32>;
+    using Strides = pto::Stride<4096 * K, K * 32, 512, 32, 1>;
+    GlobalTensor<Fp, FragB, Strides, Layout::NZ> src(w + Part * (2 * Frag) * 32);
+    TLOAD(b, src);
+    set_flag(PIPE_MTE2, PIPE_MTE1, event_t(Bank));
+}
+
+template<int Bank, int Part, int Half>
+__aicore__ inline void mac(A& a, AScale& sa, BScale& sb, Acc& acc, event_t acc_slot) {
+    constexpr int k = (2 * Part + Half) * Frag;
+    Nz<2 * Frag, N> b;
+    Nz<Rows, Frag, TileType::Left> left;
+    Tile<TileType::Right, Fp, Frag, N, BLayout::RowMajor, Frag, N, SLayout::ColMajor, 512> right;
+    Scale<Rows, Frag / 32, TileType::ScaleLeft, true> ls;
+    Scale<Frag / 32, N, TileType::ScaleRight, false> rs;
+    TASSIGN(b, WOffset + Bank * BankBytes);
+    TASSIGN(left, Half * Rows * Frag);
+    TASSIGN(right, Half * N * Frag);
+    TASSIGN(ls, GetScaleAddr(left.data()));
+    TASSIGN(rs, GetScaleAddr(right.data()));
+    if constexpr (Half == 0) wait_flag(PIPE_MTE2, PIPE_MTE1, event_t(Bank));
+    wait_flag(PIPE_M, PIPE_MTE1, event_t(Half));
+    TEXTRACT(left, a, 0, k);
+    TEXTRACT(ls, sa, 0, k / 32);
+    TEXTRACT(right, b, Half * Frag, 0);
+    TEXTRACT(rs, sb, k / 32, 0);
+    if constexpr (Half == 1) set_flag(PIPE_MTE1, PIPE_MTE2, event_t(Bank));
+    set_flag(PIPE_MTE1, PIPE_M, event_t(Half));
+    wait_flag(PIPE_MTE1, PIPE_M, event_t(Half));
+    if constexpr (k == 0) {
+        wait_flag(PIPE_FIX, PIPE_M, acc_slot);
+        TMATMUL_MX(acc, left, ls, right, rs);
+    } else {
+        TMATMUL_MX(acc, acc, left, ls, right, rs);
+    }
+    set_flag(PIPE_M, PIPE_MTE1, event_t(Half));
+}
+
+__aicore__ inline void project(__gm__ int64_t* args, int row, int first) {
+    A a;
+    AScale sa;
+    TASSIGN(a, 0);
+    TASSIGN(sa, SaOffset);
+    using X = TileShape2D<Fp, Rows, K>;
+    using Xs = TileShape2D<Sf, Rows, Groups, Layout::MX_A_ZZ>;
+    GlobalTensor<Fp, X, BaseShape2D<Fp, Rows, K>> src(data<Fp>(args, 0) + row * K);
+    GlobalTensor<Sf, Xs, BaseShape2D<Sf, Rows, Groups, Layout::MX_A_ZZ>, Layout::MX_A_ZZ>
+        scale(data<Sf>(args, 1) + row * Groups);
+    TLOAD(a, src);
+    TLOAD(sa, scale);
+    for (int p = 0; p < Panels; ++p) {
+        const int col = first + p * N;
+        const int slot = p & 1;
+        Acc acc;
+        TASSIGN(acc, slot * Rows * N * sizeof(float));
+        BScale sb;
+        TASSIGN(sb, SbOffset);
+        using SB = TileShape2D<Sf, Groups, N, Layout::MX_B_NN>;
+        GlobalTensor<Sf, SB, BaseShape2D<Sf, Groups, N, Layout::MX_B_NN>, Layout::MX_B_NN>
+            sb_src(data<Sf>(args, 3) + col * Groups);
+        auto* w = data<Fp>(args, 2) + col * K;
+        TLOAD(sb, sb_src);
+        load_b<0, 0>(w);
+        load_b<1, 1>(w);
+        load_b<2, 2>(w);
+        load_b<3, 3>(w);
+        mac<0, 0, 0>(a, sa, sb, acc, event_t(slot));
+        mac<0, 0, 1>(a, sa, sb, acc, event_t(slot));
+        load_b<0, 4>(w);
+        mac<1, 1, 0>(a, sa, sb, acc, event_t(slot));
+        mac<1, 1, 1>(a, sa, sb, acc, event_t(slot));
+        mac<2, 2, 0>(a, sa, sb, acc, event_t(slot));
+        mac<2, 2, 1>(a, sa, sb, acc, event_t(slot));
+        mac<3, 3, 0>(a, sa, sb, acc, event_t(slot));
+        mac<3, 3, 1>(a, sa, sb, acc, event_t(slot));
+        mac<0, 4, 0>(a, sa, sb, acc, event_t(slot));
+        mac<0, 4, 1>(a, sa, sb, acc, event_t(slot));
+        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID4);
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID4);
+        set_flag(PIPE_M, PIPE_FIX, event_t(slot));
+        wait_flag(PIPE_M, PIPE_FIX, event_t(slot));
+        // Dual-destination FIX cannot round FP32 to BF16. Route each 64-row
+        // slice separately, keeping the full source pitch of the NZ accumulator.
+        auto* dst = reinterpret_cast<__ubuf__ bfloat16_t*>(slot * SlotBytes);
+        asc_set_l0c2gm_nz2nd(1, 0, 0);
+        #pragma unroll
+        for (int lane = 0; lane < 2; ++lane) {
+            deep_gemm::wait_intra_block(PIPE_FIX, lane, Full + slot);
+            asc_copy_l0c2ub(dst, acc.data() + lane * VecRows * 16, N, VecRows, N, Rows,
+                            lane, asc_dual_dst_mode::DUAL_DST_DISABLE, asc_unit_flag_mode::DISABLE,
+                            asc_quant_mode::F322BF16, asc_relu_pre_mode::NONE, false, true, false, false);
+            deep_gemm::set_intra_block(PIPE_FIX, lane, Full + slot);
+        }
+        set_flag(PIPE_FIX, PIPE_M, event_t(slot));
+    }
+}
+
+__aicore__ inline void run(__gm__ int64_t* args) {
+    const auto ctrl = get_ctrl();
+    set_atomic_none();
+    set_ctrl(sbitset0(ctrl, pto::MAD_MODE_BIT));
+    const int start = args[9], count = args[10];
+    const int tiles = (count + Rows - 1) / Rows * Stripes;
+    for (int b = 0; b < 4; ++b) set_flag(PIPE_MTE1, PIPE_MTE2, event_t(b));
+    for (int s = 0; s < 2; ++s) {
+        set_flag(PIPE_M, PIPE_MTE1, event_t(s));
+        set_flag(PIPE_FIX, PIPE_M, event_t(s));
+    }
+    for (int i = get_block_idx(args); i < tiles; i += get_block_num(args)) {
+        project(args, start + i / Stripes * Rows, i % Stripes * Stripe);
+    }
+    for (int b = 0; b < 4; ++b) wait_flag(PIPE_MTE1, PIPE_MTE2, event_t(b));
+    for (int s = 0; s < 2; ++s) {
+        wait_flag(PIPE_M, PIPE_MTE1, event_t(s));
+        wait_flag(PIPE_FIX, PIPE_M, event_t(s));
+        deep_gemm::wait_intra_block(PIPE_FIX, 0, Full + s);
+        deep_gemm::wait_intra_block(PIPE_FIX, 1, Full + s);
+    }
+    pipe_barrier(PIPE_ALL);
+    set_ctrl(ctrl);
+}
+#else
+__aicore__ inline void run(__gm__ int64_t* args) {
+    set_atomic_none();
+    set_mask_norm();
+    set_vector_mask(-1, -1);
+    const int start = args[9], count = args[10];
+    const int lane = get_sub_block_id(args);
+    const int tiles = (count + Rows - 1) / Rows * Stripes;
+    constexpr int Packed = VecRows * Stripe / 2, Codes = VecRows * Stripe / 32;
+    constexpr int PayloadBase = 2 * SlotBytes, ScaleBase = PayloadBase + 2 * Packed;
+    constexpr int ExpBase = ScaleBase + 2 * Codes, CosBase = ExpBase + Codes * sizeof(int32_t);
+    constexpr int SinBase = CosBase + (VecRows + 1) * 32 * sizeof(float);
+    static_assert(SinBase + (VecRows + 1) * 32 * sizeof(float) <= 256 * 1024);
+    auto* exp = reinterpret_cast<__ubuf__ int32_t*>(ExpBase);
+    auto* cos = reinterpret_cast<__ubuf__ float*>(CosBase);
+    auto* sin = reinterpret_cast<__ubuf__ float*>(SinBase);
+    for (int s = 0; s < 2; ++s) {
+        deep_gemm::set_intra_block(PIPE_V, lane, Full + s);
+        set_flag(PIPE_MTE3, PIPE_V, event_t(s));
+    }
+    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+    int output_slot = 0;
+    for (int i = get_block_idx(args); i < tiles; i += get_block_num(args), output_slot ^= 1) {
+        const int row = i / Stripes * Rows + lane * VecRows;
+        const int stripe = i % Stripes;
+        const int valid = row >= count ? 0 : (count - row < VecRows ? count - row : VecRows);
+        auto* packed = reinterpret_cast<__ubuf__ uint8_t*>(PayloadBase + output_slot * Packed);
+        auto* codes = reinterpret_cast<__ubuf__ uint8_t*>(ScaleBase + output_slot * Codes);
+        wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+        for (int r = 0; r < valid; ++r) {
+            const auto rope = index_rope_row(args, 4, data<int32_t>(args, 6) + start + row + r);
+            deep_gemm::copy_gm_to_ub(cos + r * 32, rope.cosine, 1, 32, 0);
+            deep_gemm::copy_gm_to_ub(sin + r * 32, rope.sine, 1, 32, 0);
+        }
+        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        wait_flag(PIPE_MTE3, PIPE_V, event_t(output_slot));
+        for (int p = 0; p < Panels; ++p) {
+            const int slot = p & 1;
+            auto* src = reinterpret_cast<__ubuf__ bfloat16_t*>(slot * SlotBytes);
+            deep_gemm::wait_intra_block(PIPE_V, lane, Full + slot);
+            if (valid > 0) {
+                quantize_query_heads<true>(src, cos, sin, packed + p * 128, exp + p * 4, valid * 2, true);
+            }
+            // A padded half still participates in both sides of the handshake.
+            deep_gemm::set_intra_block(PIPE_V, lane, Full + slot);
+        }
+        set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+        if (valid > 0) {
+            Vec<int32_t, Codes> source;
+            Vec<uint8_t, Codes> dest;
+            TASSIGN(source, ExpBase);
+            TASSIGN(dest, ScaleBase + output_slot * Codes);
+            TCVT(dest, source, RoundMode::CAST_RINT);
+        }
+        set_flag(PIPE_V, PIPE_MTE3, event_t(output_slot));
+        wait_flag(PIPE_V, PIPE_MTE3, event_t(output_slot));
+        if (valid > 0) {
+            deep_gemm::copy_ub_to_gm(data<uint8_t>(args, 7) + row * 2048 + stripe * 1024, packed, valid, 1024, 2048);
+            for (int pair = 0; pair < 2; ++pair) {
+                auto* plane = data<uint8_t>(args, 8) + (pair * count + row) * 64 + stripe * 32;
+                deep_gemm::copy_ub_to_gm(plane, codes + pair * VecRows * 32, valid, 32, 64);
+            }
+        }
+        set_flag(PIPE_MTE3, PIPE_V, event_t(output_slot));
+    }
+    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+    pipe_barrier(PIPE_ALL);
+}
+#endif
+}  // namespace index_q_pipe
+#endif
+
 }  // namespace
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
-#if defined(__DAV_CUBE__)
+#if defined(INDEXER_C2A_QUERY)
+    index_q_pipe::run(args);
+#elif defined(__DAV_CUBE__)
     asc_init();
     if (reinterpret_cast<__gm__ Tensor*>(args[2])->shapes[1] == 128)
         project<128, 512>(args);
