@@ -6,11 +6,12 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Token-embedding lookup, HC input packing and cache lengths for DeepSeek-V4.1 Flash."""
+"""PD6 compressed lengths and the shared QKV window writer helper."""
 
 import pypto.language as pl
 
 from config import T_DYN
+from models.deepseek_v4_1_flash.input_pack import standalone_window_writers as standalone_window_writers
 
 
 TOKEN_DYN = T_DYN

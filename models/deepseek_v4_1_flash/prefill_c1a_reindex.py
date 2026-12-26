@@ -20,14 +20,16 @@ from config import (
     INDEX_POOL_BLOCKS_DYN, CP_SIZE, PREFILL_ATTN_RANKS, PREFILL_MAX_TOKENS, WINDOW_CACHE_BYTES, CMP_BLOCKS_DYN, COMPRESSED_CACHE_BYTES,
 )
 from prefill_indexer import (
-    load_prefill_kv_native, map_short_prefill, prefill_index_query, prefill_sparse_metadata_bytes,
-    score_prefill_sparse_native,
+    allocate_prefill_index_q,
+    load_prefill_kv_native, map_short_prefill, pack_prefill_index_q, prefill_sparse_metadata_bytes,
+    project_prefill_index_q, score_prefill_sparse_native,
 )
 from flashmla import merge_prefill_indices, prefill_mla
+from input_pack import standalone_window_writers
 from rope_tables import rope_row_ids
 from qkv_proj_rope import (
-    NATIVE_CORES,
-    qa_kv_proj, prefill_q_norm, qb_proj,
+    KERNELS, NATIVE_CORES, prefill_projection_source,
+    qa_kv_proj, prefill_q_norm, qb_proj, use_short_qb_tile,
     PREFILL_QKV_M_TILE, prefill_cp_window_kv, prefill_window_kv, prepare_prefill_main,
 )
 from quant import MX_GROUP
@@ -62,14 +64,26 @@ Q_WIDTH = LOCAL_H * HEAD_DIM
 # tiling
 INDEX_POOL_BLOCKS = M.candidate_topk_blocks
 Q_TILE = 1024
+SINGLE_Q_LIMIT = Q_TILE + 128
+
+
+@pl.jit.inline(auto_scope=False)
+def reindex_query_tile(rows: pl.Scalar[pl.INT32]):
+    """Fold a final partial M128 into a single CP1 launch. Longer inputs retain aligned 1024-row starts."""
+    tile = pl.const(Q_TILE, pl.INT32)
+    if CP_SIZE == 1 and rows <= SINGLE_Q_LIMIT:
+        tile = pl.const(SINGLE_Q_LIMIT, pl.INT32)
+    return tile
 
 
 @pl.jit.inline(auto_scope=False)
 def allocate_reindex_metadata(num_tokens: pl.Scalar[pl.INT32]):
     """Reserve one schedule per active chunk and only the rows needed by the last chunk."""
     rows = pl.max(1, num_tokens)
-    full_chunks = (rows - 1) // Q_TILE
-    tail_rows = rows - full_chunks * Q_TILE
+    tile = reindex_query_tile(rows)
+    full_chunks = (rows - 1) // tile
+    tail_rows = rows - full_chunks * tile
+    # Multiple schedules only occur with the regular tile.
     stride = prefill_sparse_metadata_bytes(Q_TILE, INDEX_POOL_BLOCKS)
     tail_bytes = prefill_sparse_metadata_bytes(tail_rows, INDEX_POOL_BLOCKS)
     metadata = pl.create_tensor([full_chunks * stride + tail_bytes], dtype=pl.UINT8)
@@ -77,10 +91,21 @@ def allocate_reindex_metadata(num_tokens: pl.Scalar[pl.INT32]):
     return metadata, compact_lens
 
 
+@pl.jit.extern(core_type="aic", source=prefill_projection_source("prefill_reindex_qb.cpp"), include_dirs=(KERNELS,))
+def _reindex_qb_proj(
+    payload: pl.Tensor, scales: pl.Tensor,
+    wq_b: pl.Tensor, wq_b_scale: pl.Tensor, w_index_q: pl.Tensor, w_index_q_scale: pl.Tensor,
+    q: pl.Out[pl.Tensor], index_q: pl.Out[pl.Tensor], active: pl.Scalar[pl.INT32],
+) -> None:
+    ...
+
+
 @pl.jit.inline(auto_scope=False)
-def prefill_c1a_reindex_index_chunk(
-    qb_payload: pl.Tensor,
-    qb_scales: pl.Tensor,
+def project_reindex_q_and_select_topk(
+    projected: pl.Tensor,
+    wq_norm: pl.Tensor,
+    wq_b: pl.Tensor,
+    wq_b_scale: pl.Tensor,
     chunk_hidden: pl.Tensor,
     chunk_rope_cos: pl.Tensor,
     chunk_rope_sin: pl.Tensor,
@@ -92,7 +117,6 @@ def prefill_c1a_reindex_index_chunk(
     index_ks: pl.Tensor,
     index_ke: pl.Tensor,
     index_klen: pl.Tensor,
-    index_total_k: pl.Scalar[pl.INDEX],
     chunk_pool_block_ids: pl.Tensor,
     chunk_topk_indices: pl.Tensor,
     sparse_metadata: pl.Tensor,
@@ -102,34 +126,54 @@ def prefill_c1a_reindex_index_chunk(
     active: pl.Scalar[pl.INT32],
     positions: pl.Tensor,
 ):
-    """Native DeepInfer sparse index scoring for one reindex query chunk.
+    """Return the main Q for MLA and write TopK indices for one reindex chunk.
 
-    The candidate blocks come from the candidate source layer (request-relative block ids). DeepInfer anchors
-    them with ``floor(ks / 8)`` for the sparse schedule, scores the compact KV, and restores ``block * 8 + c % 8 + ks``.
+    The candidate source layer supplies request-relative block ids. DeepInfer anchors them with
+    ``floor(ks / 8)`` for the sparse schedule, scores the compact KV, and restores ``block * 8 + c % 8 + ks``.
     """
+    q_rows = (active + 255) // 256 * 256
+    q = pl.create_tensor([q_rows, Q_WIDTH], dtype=pl.BF16)
+    _latent, qb_payload, qb_scales = prefill_q_norm(projected, wq_norm, start, active, write_latent=False)
+    index_total_k = pl.tensor.dim(index_kv, 0)
+    short_rows = use_short_qb_tile(active)
+    joint = index_total_k > INDEX_TOPK and short_rows
+    if not joint:
+        qb_proj(
+            qb_payload, wq_b, qb_scales, wq_b_scale, q, active, pl.tensor.dim(wq_b, 1), 0,
+            128, 256, 128, 32, pl.system.task_invalid(),
+        )
     # The gathered length bounds every row, including packed requests with nonzero ks.
-    index_ready = pl.system.task_invalid()
     if index_total_k <= INDEX_TOPK:
-        with pl.spmd(pl.min(active, pl.system.available_aiv_count()), name_hint="prefill_map_short") as mapped:
-            _short_output = map_short_prefill(index_klen, chunk_pool_block_ids, index_ks, chunk_topk_indices, active)
-        index_ready = mapped
+        with pl.spmd(pl.min(active, pl.system.available_aiv_count()), name_hint="prefill_map_short"):
+            _short_output = map_short_prefill(
+                index_klen, chunk_pool_block_ids, index_ks, chunk_topk_indices, active,
+            )
     else:
         index_query_scale = pl.create_tensor([active * INDEX_H, 4], dtype=pl.FP8E8M0)
-        index_query, index_weights = prefill_index_query(
-            qb_payload, qb_scales, chunk_hidden, chunk_rope_cos, chunk_rope_sin,
-            w_index_q, w_index_q_scale, w_index_score, index_query_scale, active,
-            positions=positions,
+        index_projected = allocate_prefill_index_q(active)
+        if joint:
+            workers = pl.min(32, pl.system.available_cluster_count())
+            with pl.spmd(workers, name_hint="reindex_qb_proj"):
+                _reindex_qb_proj(
+                    qb_payload, qb_scales, wq_b, wq_b_scale, w_index_q, w_index_q_scale,
+                    q, index_projected, active,
+                )
+        else:
+            project_prefill_index_q(qb_payload, qb_scales, w_index_q, w_index_q_scale, index_projected, active)
+        index_query, index_weights = pack_prefill_index_q(
+            index_projected, chunk_hidden, chunk_rope_cos, chunk_rope_sin, w_index_score, index_query_scale,
+            active, positions,
         )
         stride = prefill_sparse_metadata_bytes(Q_TILE, INDEX_POOL_BLOCKS)
         offset = start // Q_TILE * stride
         size = prefill_sparse_metadata_bytes(active, INDEX_POOL_BLOCKS)
         metadata = sparse_metadata[offset:offset + size]
-        index_ready = score_prefill_sparse_native(
-            index_query, index_query_scale, index_weights, index_kv, index_kv_sf, index_ks, index_ke, index_klen,
-            chunk_pool_block_ids, metadata, compact_lens[start:start + active], chunk_topk_indices,
-            active, index_total_k, prepare_candidates,
+        score_prefill_sparse_native(
+            index_query, index_query_scale, index_weights, index_kv, index_kv_sf,
+            index_ks, index_ke, index_klen, chunk_pool_block_ids, metadata, compact_lens[start:start + active],
+            chunk_topk_indices, active, index_total_k, prepare_candidates,
         )
-    return index_ready
+    return q
 
 
 @pl.jit.inline(auto_scope=False)
@@ -165,7 +209,7 @@ def prefill_c1a_reindex(
     # Global KV metadata and cache.
     kv_rope_cos: pl.Tensor,
     kv_rope_sin: pl.Tensor,
-    kv_write_slots: pl.Tensor[[T_DYN], pl.INT64],
+    kv_write_slots: pl.Tensor[[T_DYN], pl.INT32],
     kv_token_count: pl.Scalar[pl.INT32],
     window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
     # Gathered keys and per-chunk sparse schedules shared by the C1A layers.
@@ -201,27 +245,19 @@ def prefill_c1a_reindex(
         )
         main_offset = history_rows + kv_token_count
 
-        index_total_k = pl.tensor.dim(index_kv, 0)
-        for start in pl.range(0, kv_token_count, Q_TILE):
-            active = pl.min(Q_TILE, kv_token_count - start)
+        tile = reindex_query_tile(kv_token_count)
+        for start in pl.range(0, kv_token_count, tile):
+            active = pl.min(tile, kv_token_count - start)
             end = start + active
-            q_rows = (active + 255) // 256 * 256
-            q = pl.create_tensor([q_rows, Q_WIDTH], dtype=pl.BF16)
-            _latent, qb_payload, qb_scales = prefill_q_norm(projected, wq_norm, start, active, write_latent=False)
-            _query = qb_proj(
-                qb_payload, wq_b, qb_scales, wq_b_scale, q, active, pl.tensor.dim(wq_b, 1), 0,
-                128, 256, 128, 32, pl.system.task_invalid(),
-            )
-
             chunk_cos = kv_rope_cos
             chunk_sin = kv_rope_sin
             chunk_positions = positions[start:start + active]
             chunk_topk = q_topk_indices[start:end, :]
-            _selected = prefill_c1a_reindex_index_chunk(
-                qb_payload, qb_scales, kv_hidden[start:end, :], chunk_cos, chunk_sin,
+            q = project_reindex_q_and_select_topk(
+                projected, wq_norm, wq_b, wq_b_scale, kv_hidden[start:end, :], chunk_cos, chunk_sin,
                 w_index_q, w_index_q_scale, w_index_score, index_kv, index_kv_sf,
                 index_ks[start:end], index_ke[start:end], index_klen[start:end],
-                index_total_k, q_pool_block_ids[start:end, :], chunk_topk,
+                q_pool_block_ids[start:end, :], chunk_topk,
                 sparse_metadata, compact_lens, prepare_candidates, start, active,
                 positions=chunk_positions,
             )
@@ -341,6 +377,7 @@ def l2_prefill_c1a_reindex(
         main_slots, index_cache, pl.tensor.dim(main_slots, 0), sparse=True, index_scales=index_cache_scale,
     )
     sparse_metadata, compact_lens = allocate_reindex_metadata(kv_tokenactive)
+    writers = standalone_window_writers(kv_write_slots, kv_tokenactive, window_cache)
     prefill_c1a_reindex(
         wq_a, wq_a_scale, wq_norm, wq_b, wq_b_scale,
         wkv, wkv_scale, wkv_norm, attn_sink,
@@ -349,7 +386,7 @@ def l2_prefill_c1a_reindex(
         history_slots, kv_work, merged_work, q_window_indices,
         index_ks, index_ke, index_klen,
         q_pool_block_ids,
-        kv_rope_cos, kv_rope_sin, kv_write_slots, kv_tokenactive,
+        kv_rope_cos, kv_rope_sin, writers, kv_tokenactive,
         window_cache,
         index_kv, index_kv_sf, sparse_metadata, compact_lens, pl.const(1, pl.INT32),
         kv_hidden,
@@ -536,29 +573,19 @@ def prefill_c1a_reindex_cp(
     )
     window_ready[0] = gathered
 
-
     if q_token_count > 0:
-        index_total_k = pl.tensor.dim(index_kv, 0)
         for start in pl.range(0, q_token_count, Q_TILE):
             active = pl.min(Q_TILE, q_token_count - start)
             end = start + active
-            q_rows = (active + 255) // 256 * 256
-            q = pl.create_tensor([q_rows, Q_WIDTH], dtype=pl.BF16)
-            _latent, qb_payload, qb_scales = prefill_q_norm(projected, wq_norm, start, active, write_latent=False)
-            _query = qb_proj(
-                qb_payload, wq_b, qb_scales, wq_b_scale, q, active, pl.tensor.dim(wq_b, 1), 0,
-                128, 256, 128, 32, pl.system.task_invalid(),
-            )
-
             chunk_cos = q_rope_cos
             chunk_sin = q_rope_sin
             chunk_positions = q_positions[start:start + active]
             chunk_topk = q_topk_indices[start:end, :]
-            _selected = prefill_c1a_reindex_index_chunk(
-                qb_payload, qb_scales, q_hidden[start:end, :], chunk_cos, chunk_sin,
+            q = project_reindex_q_and_select_topk(
+                projected, wq_norm, wq_b, wq_b_scale, q_hidden[start:end, :], chunk_cos, chunk_sin,
                 w_index_q, w_index_q_scale, w_index_score, index_kv, index_kv_sf,
                 index_ks[start:end], index_ke[start:end], index_klen[start:end],
-                index_total_k, q_pool_block_ids[start:end, :], chunk_topk,
+                q_pool_block_ids[start:end, :], chunk_topk,
                 sparse_metadata, compact_lens, prepare_candidates, start, active,
                 positions=chunk_positions,
             )
@@ -830,8 +857,12 @@ def _sparse_index_bytes(chunk, keys):
     return index, 0
 
 
+def _reindex_query_tile(rows):
+    return SINGLE_Q_LIMIT if CP_SIZE == 1 and rows <= SINGLE_Q_LIMIT else Q_TILE
+
+
 def c1a_reindex_workspace(local, count, active, keys):
-    indexed = prefill_indexed_bytes(active, keys, Q_TILE, _sparse_index_bytes)
+    indexed = prefill_indexed_bytes(active, keys, _reindex_query_tile(active), _sparse_index_bytes)
     return prefill_attention_peak(local, local, count, indexed=indexed)
 
 
@@ -840,8 +871,9 @@ def _reindex_span(inputs, active):
     plan = PrefillIndexWorkspace(inputs)
     plan.gather_keys(inputs.keys)
     plan.buffer(active * HEAD_DIM * 2, plan.window, plan.publish)
-    for start in range(0, active, Q_TILE):
-        chunk = min(Q_TILE, active - start)
+    tile = _reindex_query_tile(active)
+    for start in range(0, active, tile):
+        chunk = min(tile, active - start)
         plan.query(chunk)
         absolute = plan.task()
         schedule = plan.task(absolute)
@@ -869,7 +901,7 @@ def prefill_c1a_reindex_ring_heap(specs, args):
             peak = max(peak, _reindex_span(inputs, active))
             continue
         work = c1a_reindex_workspace(inputs.local, count, active, inputs.keys)
-        peak = max(peak, inputs.entry + work)
+        peak = max(peak, inputs.entry + inputs.writers + inputs.owners + work)
     return inputs.indexed_heap(peak)
 
 
@@ -934,7 +966,11 @@ if __name__ == "__main__":
             enable_chip_swimlane=args.enable_chip_swimlane,
             enable_dep_gen=args.enable_dep_gen,
         ),
-        compare_fn={
+    )
+
+    def compare_outputs(case):
+        mapping_shape = (len(devices), case.tokens)
+        return {
             "kv_hidden": ratio_allclose(atol=1e-4, rtol=1.0 / 128),
             "next_pre_mix": ratio_allclose(atol=2.5e-5, rtol=5e-3),
             "next_post_mix": ratio_allclose(atol=2.5e-5, rtol=5e-3),
@@ -944,35 +980,34 @@ if __name__ == "__main__":
             "window_cache": packed_cache_compare(
                 mapped_pool_ratio_allclose(
                     "kv_write_slots", pool_name="window_cache",
-                    mapping_shape=(len(devices), args.tokens), block_size=128, leading_rank_axis=True,
+                    mapping_shape=mapping_shape, block_size=128, leading_rank_axis=True,
                     atol=0.0, rtol=0.0, max_error_ratio=0.01,
                 ),
                 mapped_pool_ratio_allclose(
                     "kv_write_slots", pool_name="window_cache scale",
-                    mapping_shape=(len(devices), args.tokens), block_size=128, leading_rank_axis=True,
+                    mapping_shape=mapping_shape, block_size=128, leading_rank_axis=True,
                     atol=0.0, rtol=0.0, max_error_ratio=0.0,
                 ),
                 fp4=False,
             ),
-        },
-    )
+            "q_topk_indices": (
+                ratio_allclose(atol=0, rtol=0, max_error_ratio=0)
+                if getattr(case, "tied_scores", False) else
+                functools.partial(compare_compressed_topk, ratio=1, mode="reindex", cutoff_atol=5e-5, cutoff_rtol=0.03)
+            ),
+        }
 
     def launch(case):
         specs = build_c1a_specs(case, entry, mode="reindex")
         return specs, dict(run_kwargs["config"], ring_heap=prefill_c1a_reindex_ring_heap(specs, case))
 
     check_prefill_heaps(args, launch, (
-        (8192, [16] * 8, 113234, (1,) * 4), (8192, [16] * 8, 113235, (2, 1, 1, 1)),
+        (8192, [16] * 8, 113226, (1,) * 4), (8192, [16] * 8, 113227, (2, 1, 1, 1)),
         (8192, [16] * 8, 113238, (2, 1, 1, 1)),
         (8192, [64] * 8, 110080, (1,) * 4), (8192, [4096, 4096], 126976, (2, 1, 1, 1)),
     ))
     for case in prefill_index_validation_cases(args, ratio=1, reindex=True):
         specs, run_kwargs["config"] = launch(case)
-        run_kwargs["compare_fn"]["q_topk_indices"] = (
-            ratio_allclose(atol=0, rtol=0, max_error_ratio=0)
-            if getattr(case, "tied_scores", False) else
-            functools.partial(compare_compressed_topk, ratio=1, mode="reindex", cutoff_atol=5e-5, cutoff_rtol=0.03)
-        )
-        result = run(specs=specs, **run_kwargs)
+        result = run(specs=specs, compare_fn=compare_outputs(case), **run_kwargs)
         if not result.passed:
             raise SystemExit(result.error or 1)

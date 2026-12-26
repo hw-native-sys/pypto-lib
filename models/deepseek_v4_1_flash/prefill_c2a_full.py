@@ -26,13 +26,14 @@ from compressor import (
     PREFILL_WIDE_K, PREFILL_WIDE_M, PREFILL_WIDE_N, STATE_WIDTH, c2a_compressor_project, c2a_pool_normalize,
     prefill_c2a_compressor, store_c2a_latent,
 )
-from input_pack import pack_c2a_metadata, prepare_c2a_metadata
+from input_pack import pack_c2a_metadata, prepare_c2a_metadata, standalone_window_writers
 from hc import build_stacked_hc_specs, golden_prefill_attention_hc, mega_mhc
 from hc import (
     make_hc_inputs, golden_hc_head_norm, zero_bf16_padding,
 )
 from o_proj import o_proj, retire_prefill_signals
 from prefill_indexer import (
+    allocate_prefill_index_q,
     compare_compressed_topk, compare_prefill_output, dense_prefill_keys, dense_prefill_tile,
     golden_prefill_indexer, load_prefill_kv_native,
     pack_prefill_index_q, project_prefill_index_q, publish_c2a_index_key, score_prefill_dense_native,
@@ -134,7 +135,8 @@ def prefill_c2a_index_chunk(
                 pl.store(selected, [row, 0], chunk_topk_indices)
         score_ready = mapped
     else:
-        projected = project_prefill_index_q(qb_payload, qb_scales, w_index_q, w_index_q_scale, active)
+        projected = allocate_prefill_index_q(active)
+        project_prefill_index_q(qb_payload, qb_scales, w_index_q, w_index_q_scale, projected, active)
         score_tile = dense_prefill_tile(max_row_keys, max_query_rows=8192, score_budget_mib=1024)
         for start in pl.range(0, active, score_tile):
             count = pl.min(score_tile, active - start)
@@ -197,7 +199,7 @@ def prefill_c2a_full(
     # Global KV metadata and cache.
     kv_rope_cos: pl.Tensor,
     kv_rope_sin: pl.Tensor,
-    kv_write_slots: pl.Tensor[[T_DYN], pl.INT64],
+    kv_write_slots: pl.Tensor[[T_DYN], pl.INT32],
     kv_token_count: pl.Scalar[pl.INT32],
     window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
     # Compressed cache publication.
@@ -406,6 +408,7 @@ def l2_prefill_c2a_full(
         rope_positions, kv_tokenactive, pl.cast(pl.tensor.dim(state_cache, 0), pl.INT32),
         pl.tensor.dim(compressed_cache, 0) * C2A_STORAGE_ROWS,
     )
+    writers = standalone_window_writers(kv_write_slots, kv_tokenactive, window_cache)
     prefill_c2a_full(
         wq_a, wq_a_scale, wq_norm, wq_b, wq_b_scale,
         wkv, wkv_scale, wkv_norm, attn_sink,
@@ -415,7 +418,7 @@ def l2_prefill_c2a_full(
         w_index_q, w_index_q_scale, w_index_score,
         history_slots, main_slots, kv_work, merged_work, q_window_indices,
         index_ks, index_ke, index_klen,
-        kv_rope_cos, kv_rope_sin, kv_write_slots, kv_tokenactive,
+        kv_rope_cos, kv_rope_sin, writers, kv_tokenactive,
         window_cache,
         compressed_rope_cos, compressed_rope_sin, pair_metadata,
         kv_request_ids, kv_position_ids, kv_query_start,
@@ -1628,7 +1631,7 @@ def prefill_c2a_full_ring_heap(specs, args):
     peak = 0
     for count, active in inputs.workloads:
         work = c2a_full_workspace(inputs.local, inputs.current, count, active, inputs.keys, max_row_keys, requests)
-        peak = max(peak, inputs.entry + work)
+        peak = max(peak, inputs.entry + inputs.writers + inputs.owners + work)
     return inputs.indexed_heap(peak)
 
 
@@ -1640,7 +1643,7 @@ if __name__ == "__main__":
     from quant import packed_cache_compare
     from pypto.ir import DistributedConfig
 
-    from utils import parse_prefill_groups, prefill_index_validation_cases
+    from utils import check_prefill_heaps, parse_prefill_groups, prefill_index_validation_cases
 
     parser = argparse.ArgumentParser(description="DeepSeek V4.1 prefill C2A full")
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a5"], default="a5")
@@ -1741,9 +1744,15 @@ if __name__ == "__main__":
             ),
         }
 
-    for case in prefill_index_validation_cases(args, ratio=2):
+    def launch(case):
         specs = build_c2a_specs(case, entry, mode="full")
-        run_kwargs["config"]["ring_heap"] = prefill_c2a_full_ring_heap(specs, case)
+        return specs, dict(run_kwargs["config"], ring_heap=prefill_c2a_full_ring_heap(specs, case))
+
+    check_prefill_heaps(args, launch, (
+        (8192, [4096, 4096], 38751, (1,) * 4), (8192, [4096, 4096], 38752, (2, 1, 1, 1)),
+    ))
+    for case in prefill_index_validation_cases(args, ratio=2):
+        specs, run_kwargs["config"] = launch(case)
         result = run(
             specs=specs,
             compare_fn=compare_outputs((len(devices), case.tokens)),

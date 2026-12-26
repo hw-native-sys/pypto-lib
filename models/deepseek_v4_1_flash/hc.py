@@ -25,7 +25,7 @@ from config import BLOCK_SIZE, DECODE_BATCH, DSPARK_QUERY_WIDTH, FLASH as M, MOE
 from gate import MEGA_GATE_MAX_SPLITS
 from qkv_proj_rope import NATIVE_WEIGHT_BYTES
 from rmsnorm import _rms_norm_rows, golden_rms_norm
-from utils import materialize_kernel_source
+from kernel_source import materialize_kernel_source
 
 
 # Dynamic shape variables.

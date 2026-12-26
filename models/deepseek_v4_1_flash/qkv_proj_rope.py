@@ -21,11 +21,13 @@ import torch
 
 from prefill_cp_allgather import prefill_cp_gather_rows
 from rope_tables import rope_row_ids
-from config import CP_SIZE, COMPRESSED_CACHE_BYTES, DECODE_MAX_TOKENS, FLASH as M, WINDOW_CACHE_BYTES
+from config import CP_SIZE, COMPRESSED_CACHE_BYTES, DECODE_MAX_TOKENS, FLASH as M, T_DYN, WINDOW_CACHE_BYTES
 from gemm import (
     MX_M_TILE, MX_K_TILE,
     golden_gemm_bf16_via_mxfp8_to_bf16_sequential, golden_mxfp8_linear_grouped_sum,
 )
+from input_pack import standalone_window_writers
+from kernel_source import materialize_kernel_source
 from rmsnorm import EPS, golden_rms_norm
 
 
@@ -69,7 +71,6 @@ PROJ_WIDE_M_TILE = 128
 _DECODE_Q_ROWS_M80 = (DECODE_MAX_TOKENS + PROJ_M_TILE - 1) // PROJ_M_TILE * PROJ_M_TILE
 _DECODE_Q_ROWS_M128 = (DECODE_MAX_TOKENS + PROJ_WIDE_M_TILE - 1) // PROJ_WIDE_M_TILE * PROJ_WIDE_M_TILE
 DECODE_Q_M_TILE = PROJ_WIDE_M_TILE if _DECODE_Q_ROWS_M128 <= _DECODE_Q_ROWS_M80 else PROJ_M_TILE
-WINDOW_PUBLISH_WORKER_TILE = 12
 NATIVE_VALIDATION_WORKERS = 32
 Q_NORM_FOLD = 1024
 Q_NORM_SCALE_GROUP_TILE = ((Q_LORA // 64 + 7) // 8) * 8
@@ -1153,7 +1154,11 @@ MHC_ROWS_DYN = pl.dynamic("QA_WINDOW_MHC_ROWS_DYN")
 MHC_PITCH_DYN = pl.dynamic("QA_WINDOW_MHC_PITCH_DYN")
 
 
-@pl.jit.extern(core_type="aic", source=KERNELS / "prefill_qa_kv_proj.cpp")
+def prefill_projection_source(name):
+    return materialize_kernel_source(f'#include "{name}"\n', KERNELS / name, KERNELS / "prefill_qb.hpp")
+
+
+@pl.jit.extern(core_type="aic", source=prefill_projection_source("prefill_qa_kv_proj.cpp"), include_dirs=(KERNELS,))
 def _qa_kv_proj(
     payload: pl.Tensor[[MHC_ROWS_DYN, D], pl.FP8E4M3FN],
     scales: pl.Tensor[[D // 64, MHC_PITCH_DYN], pl.INT16],
@@ -1519,7 +1524,9 @@ def _publish_window_run(
 
     # A 528-byte record begins on a 16-byte boundary. Word scatters pack
     # adjacent records without padding before their single contiguous DMA.
-    words = pl.tile.create([tile_rows * (WINDOW_CACHE_BYTES // 4)], dtype=pl.UINT32, target_memory=pl.Mem.Vec)
+    # Single-row scatters need 16 bytes of UB padding, never written to the next slot.
+    words = pl.tile.create([(tile_rows * WINDOW_CACHE_BYTES + 31) // 32 * 8], dtype=pl.UINT32,
+                           target_memory=pl.Mem.Vec)
     with pl.reg_scope():
         wide = pl.reg.full_mask(lanes=256)
         groups = pl.reg.full_mask(lanes=8)
@@ -1551,9 +1558,44 @@ def _publish_window_run(
                 packed = pl.reg.bitwise_or(packed, pl.reg.shift_lefts(code3, 24, full), full)
                 scale_offsets = pl.reg.adds(lane, pl.cast(row * (WINDOW_CACHE_BYTES // 4) + WINDOW_HEAD_DIM // 4 + half * 2, pl.UINT32), full)
                 _scales = pl.reg.scatter(words, scale_offsets, packed, two)
-    data = pl.reinterpret_view(words, pl.UINT8, shape=[1, tile_rows * WINDOW_CACHE_BYTES])
-    pl.store(data, [0, slot * WINDOW_CACHE_BYTES], cache)
+    data = pl.reinterpret_view(words, pl.UINT8, shape=[1, (tile_rows * WINDOW_CACHE_BYTES + 31) // 32 * 32])
+    valid = pl.set_validshape(data, 1, tile_rows * WINDOW_CACHE_BYTES)
+    pl.store(valid, [0, slot * WINDOW_CACHE_BYTES], cache)
     return cache
+
+
+@pl.jit.incore
+def store_swa_kv_cache_resolved(
+    source: pl.Tensor, writers: pl.Tensor, cache_bytes: pl.InOut[pl.Tensor],
+    num_tokens: pl.Scalar[pl.INT32],
+) -> pl.Tensor:
+    """Publish disjoint final writers without rescanning other workers' slots."""
+    worker = pl.tile.get_block_idx()
+    workers = pl.tile.get_block_num()
+    tiles = (num_tokens + WINDOW_ROW_TILE - 1) // WINDOW_ROW_TILE
+    # Rotate consecutive waves so the retained tails of aligned 4K requests
+    # do not repeatedly land on the same workers.
+    for wave in pl.range((tiles + workers - 1) // workers):
+        tile = wave * workers + (worker + wave) % workers
+        if tile < tiles:
+            start = tile * WINDOW_ROW_TILE
+            count = pl.min(WINDOW_ROW_TILE, num_tokens - start)
+            slots = pl.load(writers, [start], [WINDOW_ROW_TILE], valid_shape=[count], target_memory=pl.Mem.Vec)
+            first = pl.tile.read(slots, [0])
+            contiguous = count == WINDOW_ROW_TILE and first >= 0
+            live = first >= 0
+            for lane in pl.range(1, count):
+                slot = pl.tile.read(slots, [lane])
+                live = live or slot >= 0
+                contiguous = contiguous and slot == first + lane
+            if contiguous:
+                _run = _publish_window_run(source, cache_bytes, start, pl.cast(first, pl.INT64), WINDOW_ROW_TILE)
+            elif live:
+                for lane in pl.range(count):
+                    slot = pl.tile.read(slots, [lane])
+                    if slot >= 0:
+                        _row = _publish_window_run(source, cache_bytes, start + lane, pl.cast(slot, pl.INT64), 1)
+    return cache_bytes
 
 
 @pl.jit.incore
@@ -1900,7 +1942,7 @@ def kv_norm_rope(
 def prefill_window_kv(
     window: pl.Tensor, history_slots: pl.Tensor, history_count: pl.Scalar[pl.INDEX],
     projection: pl.Tensor, weight: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor,
-    store_slots: pl.Tensor, current_count: pl.Scalar[pl.INDEX], kv: pl.Tensor,
+    store_slots: pl.Tensor[[T_DYN], pl.INT32], current_count: pl.Scalar[pl.INDEX], kv: pl.Tensor,
     source_column: pl.constexpr, worker_limit: pl.Scalar[pl.INDEX],
     rope_positions: pl.Tensor,
 ):
@@ -1913,17 +1955,11 @@ def prefill_window_kv(
         source_column, worker_limit, True,
         rope_positions=rope_positions,
     )
-    flat = pl.reshape(window, [pl.tensor.dim(window, 0) * pl.tensor.dim(window, 1), WINDOW_CACHE_BYTES])
     cache_bytes = pl.reshape(window, [1, pl.tensor.dim(window, 0) * pl.tensor.dim(window, 1) * WINDOW_CACHE_BYTES])
-    if current_count >= WINDOW_PAGE_SIZE:
-        # Each worker checks the entire slot table. Keep at least one worker per stripe of a retained page.
-        stripes = WINDOW_PAGE_SIZE // WINDOW_OWNER_ROWS
-        workers = pl.min(pl.max(stripes, (current_count + WINDOW_HALF_PAGE - 1) // WINDOW_HALF_PAGE),
-                         pl.system.available_aiv_count())
-    else:
-        workers = pl.max(1, pl.min(current_count, pl.min(WINDOW_PUBLISH_WORKER_TILE, pl.system.available_aiv_count())))
+    tiles = (current_count + WINDOW_ROW_TILE - 1) // WINDOW_ROW_TILE
+    workers = pl.max(1, pl.min(tiles, pl.system.available_aiv_count()))
     with pl.spmd(workers, name_hint="store_swa_kv_cache", deps=[history_loaded, current_ready]):
-        _published, _bytes = store_swa_kv_cache(current_kv, store_slots, flat, cache_bytes, current_count)
+        _stored = store_swa_kv_cache_resolved(current_kv, store_slots, cache_bytes, current_count)
     return kv
 
 
@@ -1933,6 +1969,14 @@ def prepare_prefill_main(compressed: pl.Tensor, slots: pl.Tensor, count: pl.Scal
     """Called by a KV source after publication. Consumers keep this slice until the next source."""
     _loaded = load_kv_cache_page(compressed, slots, kv, main_offset, count, True)
     return kv
+
+
+@pl.jit.inline(auto_scope=False)
+def use_short_qb_tile(rows: pl.Scalar[pl.INDEX]):
+    """Use M144 when one or two tiles save a weight pass over M128."""
+    # Target 140/280-row replay. Longer grids amortize the saved pass over more narrow N panels.
+    passes = (rows + PREFILL_QB_SHORT_M_TILE - 1) // PREFILL_QB_SHORT_M_TILE
+    return passes <= 2 and rows > passes * 128
 
 
 @pl.jit.inline(auto_scope=False)
@@ -1955,9 +1999,9 @@ def qb_proj(
     n_tiles = width // N_TILE
     # Narrow outputs spread single panels across workers before grouping four for prefetch.
     if n_tiles % 4 == 0 and n_tiles >= 4 * max_workers:
-        # A taller tile saves one weight pass on short grids. Halve N to fit both accumulators.
-        passes = (rows + PREFILL_QB_SHORT_M_TILE - 1) // PREFILL_QB_SHORT_M_TILE
-        if M_TILE == 128 and N_TILE == 256 and passes <= 2 and rows > passes * M_TILE:
+        # Halve N to fit both accumulators with the taller M tile.
+        short_rows = use_short_qb_tile(rows)
+        if M_TILE == 128 and N_TILE == 256 and short_rows:
             output = _qb_proj_wave(
                 payload, packed_weight, activation_scale, weight_scale, output, rows, width, row_start,
                 PREFILL_QB_SHORT_M_TILE, 128, K_TILE, max_workers, 4, ready,
@@ -4255,16 +4299,17 @@ def prepare_decode_qkv_specs(specs, args, param_names, golden_fn, *, indexed=Fal
 
 @pl.jit
 def packed_q_window_test(projected: pl.Tensor, q_weight: pl.Tensor, kv_weight: pl.Tensor,
-                         cos: pl.Tensor, sin: pl.Tensor, slots: pl.Tensor,
+                         cos: pl.Tensor, sin: pl.Tensor, slots: pl.Tensor[[T_DYN], pl.INT64],
                          latent: pl.InOut[pl.Tensor], cache: pl.InOut[pl.Tensor],
                          payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor], active: pl.Scalar[pl.INT32]):
     pl.system.set_outer_calendar_hash(active)
     _q_norm_with_outputs(projected, q_weight, latent, payload, scales, active, False)
     workspace = pl.create_tensor([pl.tensor.dim(projected, 0), HEAD_DIM], dtype=pl.BF16)
     positions = rope_row_ids(pl.tensor.dim(projected, 0))
+    store_slots = standalone_window_writers(slots, active, cache)
     _staged = prefill_window_kv(
-        cache, slots, 0, projected, kv_weight, cos, sin, slots, active, workspace, Q_LORA, pl.system.available_aiv_count(),
-        rope_positions=positions,
+        cache, slots, 0, projected, kv_weight, cos, sin, store_slots, active, workspace, Q_LORA,
+        pl.system.available_aiv_count(), rope_positions=positions,
     )
     return latent, cache, payload, scales
 
@@ -4279,8 +4324,13 @@ def packed_q_window_specs(rows, active):
     # Give all 16 rows in each Q tile distinct sums of squares to expose cross-row reductions.
     values[:, :Q_LORA] *= (row % MX_M_TILE + 1).float()
     sign = torch.randint(2, values.shape, generator=torch.Generator().manual_seed(31)) * 2 - 1
+    # With 1023 active rows the last store targets slot 254. The full-cache
+    # comparison checks that its UB padding does not reach sentinel slot 255.
     slots = torch.arange(rows)
     slots = torch.where(slots % 512 >= 384, slots // 512 * 128 + slots % 128, -1)
+    if 0 < active < rows:
+        # Different workers claim slot 254. The last active row must win.
+        slots[0] = slots[active - 1]
     return [
         TensorSpec("projected", [rows, QKV_WIDTH], torch.bfloat16, init_value=(sign * values).bfloat16()),
         TensorSpec("q_weight", [Q_LORA], torch.bfloat16, init_value=1.0),
@@ -4310,9 +4360,13 @@ def golden_packed_q_window(values):
     codes[:active] = encode_e8m0(scales)
     values["scales"].view(torch.uint8).copy_(pack_mx_a_scale(codes).reshape(1, -1))
     rotated = golden_rope_tail(golden_rms_norm(kv, values["kv_weight"]), values["cos"][:active], values["sin"][:active])
-    valid = values["slots"][:active] >= 0
+    slots = values["slots"][:active]
+    valid = slots >= 0
     encoded = pack_quantized_cache(*quantize_mxfp8_cache(rotated[valid]))
-    values["cache"].reshape(-1, WINDOW_CACHE_BYTES)[values["slots"][:active][valid]] = encoded
+    # Apply writes in token order. Advanced indexing has no defined winner for duplicate slots.
+    cache = values["cache"].reshape(-1, WINDOW_CACHE_BYTES)
+    for slot, record in zip(slots[valid].tolist(), encoded, strict=True):
+        cache[slot].copy_(record)
 
 
 def compare_packed_bytes(actual, expected, **kwargs):

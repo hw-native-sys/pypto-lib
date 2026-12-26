@@ -216,7 +216,7 @@ def prefill_attention(
     wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
     rope_cos: pl.Tensor,
     rope_sin: pl.Tensor,
-    window_slots: pl.Tensor[[CAPACITY], pl.INT64],
+    window_slots: pl.Tensor[[CAPACITY], pl.INT32],
     history_slots: pl.Tensor[[HIST_DYN], pl.INT32],
     main_slots: pl.Tensor[[MAIN_DYN], pl.INT32],
     kv_work: pl.Tensor,
@@ -818,6 +818,25 @@ def prefill_fwd(
 
     encoder_count = pl.read(counts, [rank, 0])
     decoder_count = pl.read(counts, [rank, 1])
+    # A partial encoder chunk can be just as short as decoder replay.
+    # Keep the workspace capacity fixed and agree on one schedule per EP group.
+    encoder_rows_ep = stage_moe_rows(counts, 0)
+    replay_rows_ep = stage_moe_rows(counts, 1)
+    # Select this rank's outer Calendar bucket from the counts and dynamic extents
+    # that determine task counts, launch widths, and graph topology.
+    bucket = pl.cast(encoder_count, pl.UINT64)
+    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(decoder_count, pl.UINT64)
+    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(encoder_rows_ep, pl.UINT64)
+    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(replay_rows_ep, pl.UINT64)
+    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(draft_count, pl.UINT64)
+    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(pl.tensor.dim(history_slots, 1), pl.UINT64)
+    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(pl.tensor.dim(main_slots, 2), pl.UINT64)
+    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(pl.tensor.dim(main_map, 2), pl.UINT64)
+    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(pl.tensor.dim(c2a_index_block_table, 1), pl.UINT64)
+    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(pl.tensor.dim(c1a_index_block_table, 1), pl.UINT64)
+    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(pl.tensor.dim(sampling_temperatures, 0), pl.UINT64)
+    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(pl.tensor.dim(query_start_loc, 1), pl.UINT64)
+    pl.system.set_outer_calendar_hash(bucket)
     compressed_cos = freqs_cos[1]
     compressed_sin = freqs_sin[1]
 
@@ -828,12 +847,17 @@ def prefill_fwd(
     q_window_indices = pl.create_tensor([2, LOCAL_CAPACITY, 128], dtype=pl.INT32)
     q_index_metadata = pl.create_tensor([2, 3, LOCAL_CAPACITY], dtype=pl.INT32)
     row_workers = pl.min(pl.system.available_aiv_count(), (CAPACITY + 255) // 256)
-    if STAGE_REUSE_SLOTS:
-        reuse_slots = pl.create_tensor([2, CAPACITY], dtype=pl.INT32)
+    if CP_SIZE == 1:
+        store_slots = pl.create_tensor([2, CAPACITY], dtype=pl.INT32)
         if encoder_count > 0 or decoder_count > 0:
             window_rows = pl.tensor.dim(window_cache, 1) * pl.tensor.dim(window_cache, 2)
             flat_slots = pl.reshape(window_slots, [2 * CAPACITY])
-            _writers = prepare_window_writers(flat_slots, encoder_count, decoder_count, window_rows, reuse_slots)
+            _writers = prepare_window_writers(flat_slots, encoder_count, decoder_count, window_rows, store_slots)
+    else:
+        store_slots = window_slots
+    # Small Reuse kernels resolve raw INT64 slots locally. Large ones share the INT32 map.
+    if STAGE_REUSE_SLOTS:
+        reuse_slots = store_slots
     else:
         reuse_slots = window_slots
     if CP_SIZE == 1:
@@ -931,10 +955,6 @@ def prefill_fwd(
     c1a_keys = pl.create_tensor([index_rows, INDEX_DIM // 2], dtype=pl.UINT8)
     c1a_key_scales = pl.create_tensor([4 * index_rows, 2], dtype=pl.UINT8)
     sparse_metadata, compact_lens = allocate_reindex_metadata(local_decoder_active)
-    # A partial encoder chunk can be just as short as decoder replay.
-    # Keep the workspace capacity fixed and agree on one schedule per EP group.
-    encoder_rows_ep = stage_moe_rows(counts, 0)
-    replay_rows_ep = stage_moe_rows(counts, 1)
     for layer in pl.range(N_LAYERS):
         prev_ready = pl.system.task_invalid()
         stage = layer // 20
@@ -1165,7 +1185,7 @@ def prefill_fwd(
                     layer_wq_a, layer_wq_a_scale, layer_q_norm, layer_wq_b, layer_wq_b_scale,
                     layer_wkv, layer_wkv_scale, layer_kv_norm, layer_attn_sink,
                     layer_wo_a, layer_wo_a_scale, layer_wo_b, layer_wo_b_scale,
-                    compressed_cos, compressed_sin, window_slots[stage], history_slots[stage],
+                    compressed_cos, compressed_sin, store_slots[stage], history_slots[stage],
                     main_slots[0, 1], kv_work, merged_work, q_window_indices[stage],
                     q_positions[stage],
                     q_index_metadata[stage, 0], q_index_metadata[stage, 1], q_index_metadata[stage, 2],
@@ -1189,7 +1209,7 @@ def prefill_fwd(
                     layer_wq_a, layer_wq_a_scale, layer_q_norm, layer_wq_b, layer_wq_b_scale,
                     layer_wkv, layer_wkv_scale, layer_kv_norm, layer_attn_sink,
                     layer_wo_a, layer_wo_a_scale, layer_wo_b, layer_wo_b_scale,
-                    compressed_cos, compressed_sin, window_slots[stage], history_slots[stage],
+                    compressed_cos, compressed_sin, store_slots[stage], history_slots[stage],
                     main_slots[stage, 0], kv_work, merged_work, q_window_indices[stage],
                     q_positions[stage],
                     q_index_metadata[stage, 0], q_index_metadata[stage, 1], q_index_metadata[stage, 2],
@@ -2738,7 +2758,7 @@ def prefill_forward_ring_heap(specs):
     window = by_name["window_indices"].shape[-1]
     hidden = heap_align((local * (3 + 2 * HC_MULT) + CAPACITY) * D * 2)
     indices = heap_align(local * (3 * window + 2 * INDEX_TOPK + INDEX_POOL_BLOCKS) * 4)
-    if STAGE_REUSE_SLOTS:
+    if CP_SIZE == 1:
         # Both stages share their write maps across layers.
         pages, rows = by_name["window_cache"].shape[-4:-2]
         indices += heap_align(2 * CAPACITY * 4) + heap_align(2 * pages * rows * 4)

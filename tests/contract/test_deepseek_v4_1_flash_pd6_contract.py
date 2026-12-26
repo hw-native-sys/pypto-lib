@@ -45,6 +45,29 @@ if __name__ == "__main__":
     ROWS = WIDTH + 1
 
     class PD6Contract(unittest.TestCase):
+        @unittest.skipUnless(find_spec("pypto"), "Standalone MoE imports PyPTO")
+        def test_standalone_rejects_replica_routing(self):
+            for args, enabled in ((["--eplb", "--logical-experts", "8"], "0"), ([], "1")):
+                result = subprocess.run(
+                    [sys.executable, "-B", str(MODEL / "decode_moe.py"), "--compile-only", *args],
+                    env=dict(os.environ, PYPTO_V41_EPLB=enabled),
+                    cwd=ROOT, capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("standalone PD6 decode_moe does not route EPLB replicas", result.stderr)
+
+        @unittest.skipUnless(find_spec("pypto"), "Shared V4.1 helpers require PyPTO")
+        def test_shared_kernel_helpers(self):
+            import input_pack
+            import kernel_source
+            import utils
+            from models.deepseek_v4_1_flash import input_pack as shared_pack
+            from models.deepseek_v4_1_flash.kernel_source import materialize_kernel_source
+
+            self.assertIs(input_pack.standalone_window_writers, shared_pack.standalone_window_writers)
+            self.assertIs(kernel_source.materialize_kernel_source, materialize_kernel_source)
+            self.assertIs(utils.materialize_kernel_source, materialize_kernel_source)
+
         @unittest.skipUnless(find_spec("pypto"), "HOST tensor annotations require PyPTO")
         def test_stacked_host_weights(self):
             import decode_moe

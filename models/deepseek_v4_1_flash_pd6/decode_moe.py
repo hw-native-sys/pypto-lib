@@ -52,6 +52,8 @@ def _parse_eplb_options():
     opts = parser.parse_known_args(sys.argv[1:])[0]
     if not opts.eplb and os.environ.get("PYPTO_V41_EPLB") == "1":
         opts.eplb = True
+    if __name__ == "__main__" and opts.eplb:
+        parser.error("standalone PD6 decode_moe does not route EPLB replicas")
     if opts.eplb_max_replicas <= 0:
         parser.error("--eplb-max-replicas must be positive")
     return opts
