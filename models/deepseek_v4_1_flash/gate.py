@@ -187,15 +187,19 @@ def _gate_write_pairs(
     row: pl.Scalar[pl.INDEX],
     valid_rows: pl.Scalar[pl.INDEX],
     topk: pl.Scalar[pl.INDEX],
-    route_width: pl.constexpr,
+    route_width: pl.constexpr, SYNC: pl.constexpr,
 ):
     index_rows = pl.reshape(index_values, [64 // route_width, route_width])
     weight_rows = pl.reshape(weight_values, [64 // route_width, route_width])
     # Keep padded row stores in ND layout even for a single-column destination.
     id_output = pl.tensor.view(indices, indices.shape, layout=pl.TensorLayout.ND)
     pl.store(pl.set_validshape(index_rows, valid_rows, topk), [row, 0], id_output)
+    if SYNC:
+        pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 7)
     weight_output = pl.tensor.view(weights, weights.shape, layout=pl.TensorLayout.ND)
     pl.store(pl.set_validshape(weight_rows, valid_rows, topk), [row, 0], weight_output)
+    if SYNC:
+        pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
     return indices, weights
 
 
@@ -473,6 +477,25 @@ def _gate_vector(
 ):
     """Select logical or physical experts from token-major partial sums."""
     pl.func_attr({"split_aiv": dual, "split": pl.SplitMode.NONE})
+    return gate_route_rows(
+        logits, gate_bias, l2p, rc, indices, weights, active, start, seed,
+        experts, capacity, columns, splits, batch, route_width, route_bits,
+        rank, peers, balanced_slots, logical_k, route_mode, shared, dual, 0, False,
+    )
+
+
+@pl.jit.inline(auto_scope=False)
+def gate_route_rows(
+    logits: pl.Tensor, gate_bias: pl.Tensor, l2p: pl.Tensor, rc: pl.Tensor,
+    indices: pl.Tensor, weights: pl.Tensor,
+    active: pl.Scalar[pl.INDEX], start: pl.Scalar[pl.INT32], seed: pl.Scalar[pl.INT32],
+    experts: pl.constexpr, capacity: pl.constexpr, columns: pl.constexpr,
+    splits: pl.constexpr, batch: pl.constexpr, route_width: pl.constexpr, route_bits: pl.constexpr,
+    rank: pl.Scalar[pl.INT32], peers: pl.constexpr, balanced_slots: pl.Scalar[pl.INT32],
+    logical_k: pl.constexpr, route_mode: pl.constexpr, shared: pl.constexpr,
+    dual: pl.constexpr, wave_rows: pl.constexpr, SYNC: pl.constexpr,
+):
+    """Select routes from full logits or successive Cube waves in the HC fusion."""
     if dual:
         worker = pl.tile.get_block_idx() * 2 + pl.tile.get_subblock_idx()
         workers = pl.tile.get_block_num() * 2
@@ -492,15 +515,40 @@ def _gate_vector(
         offset = pl.cast(start, pl.INDEX)
         # Prefer idle workers for the tail. Live rows start at worker zero.
         tail_first = (workers - 1 - worker) * GATE_T_TILE
+        if SYNC:
+            pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 5)
+            pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 4)
         for tail in pl.range(active + tail_first, capacity, workers * GATE_T_TILE):
             rows = pl.min(GATE_T_TILE, capacity - tail)
+            if SYNC:
+                pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 4)
             zero_i = pl.tile.full([GATE_T_TILE, route_width], dtype=pl.INT32, value=0)
+            if SYNC:
+                pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+                pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 5)
             zero_w = pl.tile.full([GATE_T_TILE, route_width], dtype=pl.FP32, value=0.0)
+            if SYNC:
+                pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 1)
+                pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
             id_output = pl.tensor.view(indices, indices.shape, layout=pl.TensorLayout.ND)
             pl.store(pl.set_validshape(zero_i, rows, topk), [tail, 0], id_output)
+            if SYNC:
+                pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 4)
+                pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 1)
             weight_output = pl.tensor.view(weights, weights.shape, layout=pl.TensorLayout.ND)
             pl.store(pl.set_validshape(zero_w, rows, topk), [tail, 0], weight_output)
+            if SYNC:
+                pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 5)
     first = worker * batch
+    if SYNC:
+        pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 4)
+        pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 5)
+        pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 3)
+        pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 6)
+        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 3)
+        pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 3)
+        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 3)
+        pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 6)
     if first < active:
         if route_mode != _LOGICAL:
             table_tile = pl.load(
@@ -515,13 +563,22 @@ def _gate_vector(
             shared_bias = pl.load(
                 bias_input, [0, 0], [batch, columns], valid_shape=[1, experts], target_memory=pl.Mem.Vec,
             )
+            if SYNC:
+                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 5)
+                pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 5)
             common_bias = pl.set_validshape(pl.tile.fillpad_inplace(shared_bias), batch, columns)
-        # The standalone selection task depends on the completed projection.
-        # Only EPLB consumes ready events from the paired Cube kernel.
-        if route_mode != _LOGICAL:
+        if route_mode != _LOGICAL and not wave_rows:
             pl.system.wait_intra_block(9, pipe=pl.PipeType.MTE2)
+        if SYNC:
+            pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
+            pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 7)
+            pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 4)
         for row in pl.range(first, active, workers * batch):
+            if wave_rows:
+                pl.system.wait_intra_block(pl.cast(8 + row // wave_rows, pl.INT32), pipe=pl.PipeType.MTE2)
             valid_rows = pl.min(batch, active - row)
+            if SYNC:
+                pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 4)
             raw = pl.load(
                 flat_logits, [row * splits, 0], [batch * splits, columns],
                 valid_shape=[valid_rows * splits, experts], target_memory=pl.Mem.Vec,
@@ -532,7 +589,12 @@ def _gate_vector(
             else:
                 bias = _gate_bias_tile(gate_bias, row, columns, experts, batch)
             # Initialize the fixed-width register loads even on a partial panel.
+            if SYNC:
+                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 6)
+                pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 6)
             active_raw = pl.set_validshape(pl.tile.fillpad_inplace(raw), batch * splits, columns)
+            if SYNC:
+                pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 7)
             biased, score_flat = _gate_scores(
                 columns, active_raw, bias,
                 experts, splits, batch,
@@ -551,6 +613,8 @@ def _gate_vector(
                     slot_multiplier = pl.cast(1048575 // pl.max(balanced_slots, 1) + 1, pl.INT32)
                     base = pl.cast(rank, pl.INDEX) * (active * topk + 1) + row * topk
                     cursor = pl.cast(base % period, pl.INT32)
+            if SYNC:
+                pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
             with pl.reg_scope():
                 full = pl.reg.active_mask(valid_rows * route_width, lanes=64)
                 lane = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
@@ -606,9 +670,22 @@ def _gate_vector(
                 else:
                     route = selected
                 _physical = pl.reg.store(physical, 0, route, full)
-            _gate_write_pairs(physical, values, indices, weights, row, valid_rows, topk, route_width)
-    elif route_mode != _LOGICAL:
+            if SYNC:
+                pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+                pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 4)
+                pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+            _gate_write_pairs(physical, values, indices, weights, row, valid_rows, topk, route_width, SYNC)
+        if SYNC:
+            pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 7)
+            pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
+            pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 4)
+    elif route_mode != _LOGICAL and not wave_rows:
         pl.system.wait_intra_block(9, pipe=pl.PipeType.MTE2)
+    if wave_rows:
+        # Every lane must consume the final ready event, including idle lanes.
+        remainder = active % wave_rows
+        if remainder > 0 and first >= remainder:
+            pl.system.wait_intra_block(pl.cast(8 + active // wave_rows, pl.INT32), pipe=pl.PipeType.MTE2)
     return indices, weights
 
 
