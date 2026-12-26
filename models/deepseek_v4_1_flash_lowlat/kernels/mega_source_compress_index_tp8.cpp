@@ -529,21 +529,26 @@ __aicore__ inline void commit_compressed_slot(Args args, int64_t target, int fac
 
 __aicore__ inline void c2a_publish_token(Args args, int token, int active, int state_blocks, bool precomputed,
                                          bool& valid_out, int& state_row_out) {
-    Vec<int32_t, 1, 8> pos_t, req_t, qstart_t, stable_t;
+    // POS_IDS/REQ_IDS/CMP_SLOTS have at least eight logical entries on TP8.
+    // QUERY_START_LOC is [DECODE_BATCH + 1] = [2] and STATE_TABLE is [1, 1]
+    // for the batch-1 fused path.  Do not issue a vector DMA past either tail.
+    Vec<int32_t, 1, 8> pos_t, req_t;
     Vec<int64_t, 1, 8> slots_t;
     load_vec<int32_t, 1, 8>(pos_t, 0, data<int32_t>(args, POS_IDS));
     load_vec<int32_t, 1, 8>(req_t, 64, data<int32_t>(args, REQ_IDS));
-    load_vec<int32_t, 1, 8>(qstart_t, 128, data<int32_t>(args, QUERY_START_LOC));
-    load_vec<int32_t, 1, 8>(stable_t, 192, data<int32_t>(args, STATE_TABLE));
+    auto* query_start_loc = data<int32_t>(args, QUERY_START_LOC);
+    auto* state_block_table = data<int32_t>(args, STATE_TABLE);
+    dcci(query_start_loc, SINGLE_CACHE_LINE);
+    dcci(state_block_table, SINGLE_CACHE_LINE);
     load_vec<int64_t, 1, 8>(slots_t, 256, data<int64_t>(args, CMP_SLOTS));
     set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
     wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
 
     const int req = req_t.GetValue(token);
     const int pos = pos_t.GetValue(token);
-    const int start = req == 0 ? qstart_t.GetValue(0) : active;
-    const int end = req == 0 ? qstart_t.GetValue(1) : 0;
-    const int block = req == 0 ? stable_t.GetValue(0) : -1;
+    const int start = req == 0 ? ld_dev(query_start_loc, 0) : active;
+    const int end = req == 0 ? ld_dev(query_start_loc + 1, 0) : 0;
+    const int block = req == 0 ? ld_dev(state_block_table, 0) : -1;
     const bool valid = (req == 0 && block >= 0 && block < state_blocks && pos >= 0 && token >= start && token < end);
     valid_out = valid;
     state_row_out = valid ? block * STATE_CAP + (pos % STATE_CAP) : -1;
