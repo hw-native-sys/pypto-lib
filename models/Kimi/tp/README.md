@@ -23,10 +23,18 @@ batched Ascend C writes over the channels discovered on the two devices.
 The reduction runs on Vector cores in a fixed order. AllReduce and
 two-rank ReduceScatter use one FP32 add per element. TP8 and TP16
 ReduceScatter start with the local row, add the peer row and then the
-remaining logical rows in order, and round once to BF16. CP exchange
-uses the mapped Simpler windows, which also handle transfers outside
-the CCU loop limits. Control words protect the reuse of each window.
-The TP communicator is separate from the Simpler communicator.
+remaining logical rows in order, and round once to BF16.
+
+After a separate transfer, reduction workers rotate through four UB
+slots so reads, Vector adds and output writes can overlap. Each slot
+holds every input slice and one output slice. The maximum slice is
+8192 bytes for TP2, 7040 for TP8 and 3584 for TP16. The mapped path
+keeps the same tile assignment on the sender and receiver.
+
+CP exchange uses the mapped Simpler windows, which also handle
+transfers outside the CCU loop limits. Control words protect the reuse
+of each window. The TP communicator is separate from the Simpler
+communicator.
 Each batch writes disjoint ranges. The final write waits for the earlier
 writes on the same channel and produces the completion record. The sender
 waits for this record before signalling the peer.

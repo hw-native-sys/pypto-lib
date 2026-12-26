@@ -36,21 +36,42 @@ __aicore__ inline void sum_rows(__ubuf__ BF *tiles, __ubuf__ BF *output, uint16_
 
 enum Mode { Gather, Scatter, Transpose, Exchange, AllReduce };
 
-template <Mode Op>
+// A mapped sender and receiver must keep the same block-to-tile mapping.
+// Only the separate receive kernel may retile the completed transfer.
+template <Mode Op, bool Pipeline = false>
 __aicore__ inline void receive(Bytes x, Bytes y, Bytes received, int rank, int group, int bytes, int tile) {
+    constexpr int Slots = Pipeline ? 4 : 1;
+    constexpr int SlotBytes = 248 * 1024 / Slots;
+    if constexpr (Pipeline) {
+        static_assert(Op == Scatter || Op == AllReduce);
+        // One input per rank and one output. Round down to a full BF16 vector.
+        constexpr int TP16 = SlotBytes / (17 * Line) * Line;
+        constexpr int TP8 = SlotBytes / (9 * Line) * Line;
+        static_assert(3 * MaxTile <= SlotBytes);
+        int limit = group == 16 ? TP16 : (group == 8 ? TP8 : MaxTile);
+        if (tile > limit)
+            tile = limit;
+    }
     const int id = get_block_idx();
     const int step = get_block_num() * tile;
-    auto tmp = reinterpret_cast<Buffer>(0);
-    auto reduced = reinterpret_cast<Buffer>(16 * MaxTile);
-    for (int base = id * tile; base < bytes; base += step) {
+    int iteration = 0;
+    for (int base = id * tile; base < bytes; base += step, ++iteration) {
+        int slot = iteration % Slots;
+        auto ev = static_cast<event_t>(slot);
+        auto tmp = reinterpret_cast<Buffer>(slot * SlotBytes);
         const int n = bytes - base < tile ? bytes - base : tile;
-        if (base >= step)
+        // The last writer releases a slot only if this worker will reuse it.
+        if constexpr (Pipeline) {
+            if (iteration >= Slots)
+                wait_flag(PIPE_MTE3, PIPE_MTE2, ev);
+        } else if (base >= step)
             order<PIPE_MTE3, PIPE_MTE2>();
         if constexpr (Op == Scatter || Op == AllReduce) {
             read_rows(tmp, x + (Op == AllReduce ? 0 : rank * bytes) + base, 1, n, n);
             read_rows(tmp + n, received + base, group - 1, n, bytes);
             order<PIPE_MTE2, PIPE_V>();
             auto input = reinterpret_cast<__ubuf__ BF *>(tmp);
+            auto reduced = tmp + (Pipeline ? group * tile : 16 * MaxTile);
             auto output = reinterpret_cast<__ubuf__ BF *>(reduced);
             if (group == 2)
                 sum_rows<true>(input, output, n / 2, 2);
@@ -58,6 +79,10 @@ __aicore__ inline void receive(Bytes x, Bytes y, Bytes received, int rank, int g
                 sum_rows<false>(input, output, n / 2, group);
             order<PIPE_V, PIPE_MTE3>();
             write_rows(y + base, reduced, 1, n, n);
+            if constexpr (Pipeline) {
+                if (base + Slots * step < bytes)
+                    set_flag(PIPE_MTE3, PIPE_MTE2, ev);
+            }
         } else {
             read_rows(tmp, received + base, group - 1, n, bytes);
             if constexpr (Op == Transpose || Op == Gather)
@@ -132,9 +157,9 @@ extern "C" __global__ __vector__ void kimi_receive(__gm__ uint8_t *x, __gm__ uin
                                                    __gm__ uint8_t *incoming, int rank, int op, int group,
                                                    int bytes, int tile) {
     if (op == Scatter)
-        receive<Scatter>(x, y, incoming, rank, group, bytes, tile);
+        receive<Scatter, true>(x, y, incoming, rank, group, bytes, tile);
     else if (op == AllReduce)
-        receive<AllReduce>(x, y, incoming, rank, group, bytes, tile);
+        receive<AllReduce, true>(x, y, incoming, rank, group, bytes, tile);
     else if (op == Gather)
         receive<Gather>(x, y, incoming, rank, group, bytes, tile);
     else
