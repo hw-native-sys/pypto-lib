@@ -10,6 +10,7 @@
 """Own a single TP1, EP8 KERNEL worker for the lifetime of a native vLLM model."""
 
 import json
+import logging
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -78,7 +79,10 @@ class DecodeRank:
                 self.request = RequestState(checkpoint, self.kernel, self.rank, self.device, weights)
                 torch.npu.synchronize()
         except BaseException:
-            self.close()
+            try:
+                self.close()
+            except Exception:
+                logging.exception("V4.1 cleanup failed during initialization")
             raise
 
     def start(self, limit):
@@ -174,15 +178,32 @@ class DecodeRank:
         }
 
     def close(self):
+        error = None
+
+        def attempt(action):
+            nonlocal error
+            try:
+                action()
+            except Exception as exc:
+                if error is None:
+                    error = exc
+                else:
+                    logging.exception("Additional V4.1 cleanup failure")
+                return False
+            return True
+
+        # Runtime close independently retires submissions. Keep device owners
+        # alive for a retry if the stream or graph could not be retired.
         if self.runtime is not None:
-            torch.npu.synchronize()
-            if self.graph is not None:
-                self.graph.reset()
+            synchronized = attempt(torch.npu.synchronize)
+            if synchronized and self.graph is not None and attempt(self.graph.reset):
                 self.graph = None
-            self.runtime.close()
-            self.runtime = None
-        self.request = self.kernel = self.language_model = self.runner = None
-        self.bindings.clear()
-        if self.scratch is not None:
-            self.scratch.cleanup()
+            if attempt(self.runtime.close) and error is None:
+                self.runtime = None
+        if self.runtime is None:
+            self.request = self.kernel = self.language_model = self.runner = None
+            self.bindings.clear()
+        if self.scratch is not None and attempt(self.scratch.cleanup):
             self.scratch = None
+        if error is not None:
+            raise error

@@ -87,29 +87,42 @@ def _model(args):
     )
 
 
-def _drive(engine, owner, prompt, params, request_id):
+def _drive(engine, owner, prompt, params, request_id, group):
     """Timestamp cumulative IDs once, where the offline engine exposes them."""
+    from dspark_kernel import rank_local_stage
+
     tokens, arrivals = [], []
-    reason = None
+    reason = error = None
     started = perf_counter()
-    if owner:
-        engine.add_request(request_id, {"prompt_token_ids": prompt}, params)
+    with rank_local_stage(group, "submit V4.1 request"):
+        if owner:
+            engine.add_request(request_id, {"prompt_token_ids": prompt}, params)
     while engine.has_unfinished_requests():
         outputs = engine.step()
         elapsed = perf_counter() - started
-        for output in outputs:
-            if not owner or output.request_id != request_id:
-                raise RuntimeError("Unexpected DP request output")
-            if not output.outputs:
-                continue
-            result, = output.outputs
-            ids = list(result.token_ids)
-            if ids[:len(tokens)] != tokens:
-                raise RuntimeError("Non-cumulative V4.1 output")
-            arrivals.extend([elapsed] * (len(ids) - len(tokens)))
-            tokens = ids
-            reason = result.finish_reason
-    return tokens, arrivals, reason, perf_counter() - started, started
+        # Drain the same DP steps on every rank, without a barrier per token.
+        if error is not None:
+            continue
+        try:
+            for output in outputs:
+                if not owner or output.request_id != request_id:
+                    raise RuntimeError("Unexpected DP request output")
+                if not output.outputs:
+                    continue
+                result, = output.outputs
+                ids = list(result.token_ids)
+                if ids[:len(tokens)] != tokens:
+                    raise RuntimeError("Non-cumulative V4.1 output")
+                arrivals.extend([elapsed] * (len(ids) - len(tokens)))
+                tokens = ids
+                reason = result.finish_reason
+        except Exception as exc:
+            error = exc
+    duration = perf_counter() - started
+    with rank_local_stage(group, "validate V4.1 output"):
+        if error is not None:
+            raise error
+    return tokens, arrivals, reason, duration, started
 
 
 def _generate(model, group, prompt, args, index, init_start):
@@ -124,7 +137,7 @@ def _generate(model, group, prompt, args, index, init_start):
         output_kind=RequestOutputKind.CUMULATIVE,
     )
     dist.barrier(group=group)
-    tokens, arrivals, reason, elapsed, started = _drive(model.llm_engine, owner, prompt, params, str(index))
+    tokens, arrivals, reason, elapsed, started = _drive(model.llm_engine, owner, prompt, params, str(index), group)
     receipts = []
     if not args.native:
         gathered = [None] * RANKS
@@ -140,6 +153,7 @@ def _generate(model, group, prompt, args, index, init_start):
 
 
 def _check(results, args):
+    generation = 0
     for req in results:
         ids = req["token_ids"]
         if len(ids) != args.max_tokens or req["finish_reason"] != "length":
@@ -149,9 +163,13 @@ def _check(results, args):
         ranks = sorted(req["ranks"], key=lambda r: r["rank"])
         if [r["rank"] for r in ranks] != list(range(RANKS)):
             raise ValueError("Missing or duplicate rank receipt")
+        # A prefill-only request never enters RequestState.begin().
+        generation += int(len(ids) > 1)
         counts = ranks[0]["accepted_counts"]
         if any(r["accepted_counts"] != counts or r["generation"] != ranks[0]["generation"] for r in ranks):
             raise ValueError("Inconsistent V4.1 rank results")
+        if any(type(r["generation"]) is not int or r["generation"] != generation for r in ranks):
+            raise ValueError(f"Expected V4.1 generation {generation}")
         if (
             any(type(n) is not int or not 1 <= n <= ROWS for n in counts)
             or 1 + sum(counts) < len(ids) or (counts and 1 + sum(counts[:-1]) >= len(ids))

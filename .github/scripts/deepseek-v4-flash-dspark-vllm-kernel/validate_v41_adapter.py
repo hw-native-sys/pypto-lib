@@ -10,6 +10,7 @@
 """Host checks for the V4.1 vLLM bridge. Run with pytest in a fresh process."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -303,6 +304,53 @@ def test_reused_serving_slot_keeps_addresses_and_rejects_old_generation(tmp_path
         obj.verify()
 
 
+@pytest.mark.parametrize("failure", ["sync", "sync+runtime", "reset", "runtime", "scratch"])
+def test_close_preserves_first_error_and_can_retry(monkeypatch, failure):
+    from v41_rank import DecodeRank
+
+    rank = object.__new__(DecodeRank)
+    rank.bindings = {"owner": object()}
+    rank.graph, rank.runtime, rank.scratch = Mock(), Mock(), Mock()
+    sync, reset, close, cleanup = Mock(), rank.graph.reset, rank.runtime.close, rank.scratch.cleanup
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(synchronize=sync), raising=False)
+    action = dict(sync=sync, reset=reset, runtime=close, scratch=cleanup)[failure.split("+")[0]]
+    action.side_effect = RuntimeError(failure)
+    if failure == "sync+runtime":
+        close.side_effect = RuntimeError("secondary failure")
+    with pytest.raises(RuntimeError) as caught:
+        rank.close()
+    assert str(caught.value) == failure
+    close.assert_called_once()
+    cleanup.assert_called_once()
+    if failure.startswith("sync"):
+        reset.assert_not_called()
+    assert bool(rank.bindings) == (failure != "scratch")
+    action.side_effect = close.side_effect = None
+    rank.close()
+    rank.close()
+    assert rank.runtime is rank.graph is rank.scratch is None
+    assert not rank.bindings
+
+
+def _check_drive_errors(rank, group):
+    from smoke_v41 import _drive
+
+    def reject(*args):
+        raise ValueError("invalid request")
+
+    engine = SimpleNamespace(add_request=reject)
+    with pytest.raises(RuntimeError, match="rank 0.*invalid request"):
+        _drive(engine, rank == 0, [1, 2, 3], None, "9", group)
+
+    steps = [[SimpleNamespace(request_id="wrong")] if rank == 0 else [], []]
+    engine.add_request = lambda *args: None
+    engine.has_unfinished_requests = lambda: bool(steps)
+    engine.step = lambda: steps.pop(0)
+    with pytest.raises(RuntimeError, match="rank 0.*Unexpected DP"):
+        _drive(engine, rank == 0, [1, 2, 3], None, "9", group)
+    assert not steps
+
+
 def _gloo_rank(rank, rendezvous):
     from datetime import timedelta
 
@@ -311,6 +359,7 @@ def _gloo_rank(rank, rendezvous):
 
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
     try:
+        _check_drive_errors(rank, dist.group.WORLD)
         bridge = object.__new__(DecodeRank)
         bridge.rank = rank
         bridge.group = dist.group.WORLD
@@ -364,6 +413,25 @@ def _gloo_rank(rank, rendezvous):
 
 def test_two_rank_publication_and_replay_failure(tmp_path):
     torch.multiprocessing.spawn(_gloo_rank, args=((tmp_path / "gloo").as_uri(),), nprocs=2, join=True)
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_generation_tracks_only_requests_with_decode(limit):
+    from smoke_v41 import _check
+
+    def result(generation):
+        ids = [10, 11][:limit]
+        ranks = [
+            dict(rank=i, generation=generation, accepted_counts=[1] if limit > 1 else [], delivered_ids=ids[1:])
+            for i in range(8)
+        ]
+        return dict(token_ids=ids, finish_reason="length", ranks=ranks)
+
+    args = SimpleNamespace(native=False, max_tokens=limit, reference=None)
+    first = result(limit - 1)
+    _check([first, result(2 * (limit - 1))], args)
+    with pytest.raises(ValueError, match="generation"):
+        _check([first, result(1)], args)
 
 
 def test_smoke_checks_native_ids_and_rank_agreement(tmp_path):
@@ -525,7 +593,12 @@ def test_idle_rank_joins_native_prefill_and_decode_in_order(scheduler_worker):
 
 
 def test_cumulative_delivery_marks_all_tokens_in_a_step(monkeypatch):
+    from contextlib import nullcontext
+
+    import dspark_kernel
     import smoke_v41
+
+    monkeypatch.setattr(dspark_kernel, "rank_local_stage", lambda group, name: nullcontext())
 
     def result(ids, reason=None):
         row = SimpleNamespace(token_ids=ids, finish_reason=reason)
@@ -539,7 +612,7 @@ def test_cumulative_delivery_marks_all_tokens_in_a_step(monkeypatch):
     )
     clock = iter([10, 11, 14, 15, 19, 20])
     monkeypatch.setattr(smoke_v41, "perf_counter", lambda: next(clock))
-    assert smoke_v41._drive(engine, True, [2, 3, 4], None, "9") == (
+    assert smoke_v41._drive(engine, True, [2, 3, 4], None, "9", None) == (
         [1, 2, 3, 4], [4, 5, 5, 9], "length", 10, 10,
     )
     assert requests == [("9", {"prompt_token_ids": [2, 3, 4]}, None)]
