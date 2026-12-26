@@ -57,12 +57,6 @@ def _arguments():
     else:
         if not args.sha256 or not re.fullmatch("[0-9a-f]{64}", args.sha256):
             parser.error("Mixed mode requires an independent --sha256")
-        os.environ.update(
-            DSPARK_V41_DECODE=str(args.decode.resolve(strict=True)),
-            DSPARK_V41_SHA256=args.sha256,
-            DSPARK_V41_MODE="eager" if args.eager else "capture",
-            DSPARK_V41_REQUANTIZE=str(int(args.allow_requantize)),
-        )
     args.worker = "auto" if args.native else args.worker_class
     return args
 
@@ -232,7 +226,10 @@ def _start_report(args):
         raise ValueError("Expected a regular output file")
     if path.exists():
         previous = json.loads(path.read_text())
-        if not isinstance(previous, dict) or "native_match" not in previous:
+        if (
+            not isinstance(previous, dict) or "native_match" not in previous
+            or not isinstance(previous.get("results"), list)
+        ):
             raise ValueError("Refusing to replace an unrelated output file")
     _publish(path, {"results": [], "native_match": False if args.reference else None})
 
@@ -263,6 +260,13 @@ def _save_report(report, args):
 def main():
     args = _arguments()
     _start_report(args)
+    if not args.native:
+        os.environ.update(
+            DSPARK_V41_DECODE=str(args.decode.resolve(strict=True)),
+            DSPARK_V41_SHA256=args.sha256,
+            DSPARK_V41_MODE="eager" if args.eager else "capture",
+            DSPARK_V41_REQUANTIZE=str(int(args.allow_requantize)),
+        )
     prompts = [json.loads(path.read_text()) for path in args.prompt]
     for ids in prompts:
         if not isinstance(ids, list):

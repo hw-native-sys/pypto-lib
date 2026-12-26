@@ -695,7 +695,8 @@ def test_failed_rerun_invalidates_success_and_preserves_first_error(tmp_path, mo
     prompt = tmp_path / "prompt.json"
     prompt.write_text("{}" if error == "prompt" else "[1,2,3]")
     args = SimpleNamespace(
-        output=output, reference=tmp_path / "ref.json", model=tmp_path, prompt=[prompt], max_tokens=2, repeat=1,
+        output=output, reference=tmp_path / "ref.json", model=tmp_path, prompt=[prompt],
+        max_tokens=2, repeat=1, native=True,
     )
     monkeypatch.setenv("RANK", "0")
     monkeypatch.setattr(smoke, "_arguments", lambda: args)
@@ -751,3 +752,22 @@ def test_only_leader_publishes_and_failed_write_keeps_marker(tmp_path, monkeypat
     with pytest.raises(ValueError, match="unrelated"):
         _start_report(args)
     assert output.read_text() == '{"model_type":"deepseek_v41"}'
+
+
+def test_missing_decode_directory_invalidates_previous_report(tmp_path, monkeypatch):
+    import json
+    import sys
+
+    from smoke_v41 import main
+
+    output = tmp_path / "mixed.json"
+    output.write_text('{"native_match":true,"results":[{}]}')
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setattr(sys, "argv", [
+        "smoke_v41.py", "--model", str(tmp_path), "--prompt", str(tmp_path / "prompt.json"),
+        "--decode", str(tmp_path / "missing"), "--sha256", "b" * 64,
+        "--reference", str(tmp_path / "native.json"), "--output", str(output),
+    ])
+    with pytest.raises(FileNotFoundError, match="missing"):
+        main()
+    assert json.loads(output.read_text()) == {"results": [], "native_match": False}
