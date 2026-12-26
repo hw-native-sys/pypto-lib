@@ -24,6 +24,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 
+// Included by the fused MHC projection and the prefill vector transform.
 #define ASCENDC_DUMP 0
 #define ASCENDC_TILING_KEY_VAR_IMPL 0
 #include "tensor.h"
@@ -922,7 +923,10 @@ __aicore__ inline void prefetch_q_weight(__gm__ float8_e4m3_t* weights, uint32_t
 }
 
 // Stage ND Q weights through UB into both halves of each L1 tile
-template <uint32_t SHAPE_N, uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t kNumL1Stages, bool kSingleMBlock, bool kFullWorkers, asc_load_l2_cache_mode kL2CtrlB>
+constexpr uint32_t kHeads = 64;
+constexpr uint32_t kQWidth = kHeads * kKVLatentDim;
+
+template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t kNumL1Stages, bool kSingleMBlock, bool kFullWorkers, asc_load_l2_cache_mode kL2CtrlB>
 __aicore__ inline void stage_q_weight(
     __gm__ float8_e4m3_t* weights, uint32_t shape_m, uint32_t core_idx, uint32_t workers, uint32_t subblock_idx
 ) {
@@ -930,25 +934,19 @@ __aicore__ inline void stage_q_weight(
     constexpr uint32_t BLOCK_K = Layout::BLOCK_K, FRAC_K = Layout::FRAC_K;
     constexpr uint32_t kHalfN = Layout::kHalfN, kNumKBlocks = kQLoraDim / BLOCK_K;
     constexpr uint32_t kNumRawStages = Layout::kNumRawStages, kNumNZStages = Layout::kNumNZStages;
-    constexpr uint32_t kNumNWaves = ceil_div(SHAPE_N, kNumAICores * BLOCK_N);
-    constexpr uint32_t kTailHalfN = kFullWorkers ? SHAPE_N % (kNumAICores * BLOCK_N) / (2 * kNumAICores) : 0;
-    static_assert(kFullWorkers || SHAPE_N % BLOCK_N == 0);
-    constexpr bool kHasTailWave = kTailHalfN != 0;
-    static_assert(not kHasTailWave or kSingleMBlock);
+    static_assert(kQWidth % (kNumAICores * BLOCK_N) == 0);
+    constexpr uint32_t kNumNWaves = kQWidth / (kNumAICores * BLOCK_N);
     constexpr auto ub_raw = Layout::kRaw, ub_nz = Layout::kNZ;
     constexpr l1_ptr<uint8_t> l1(BLOCK_N, BLOCK_K, BLOCK_M * kQLoraDim);
-    const uint32_t waves = kFullWorkers ? kNumNWaves : ceil_div(SHAPE_N / BLOCK_N - core_idx, workers);
+    const uint32_t waves = kFullWorkers ? kNumNWaves : ceil_div(kQWidth / BLOCK_N - core_idx, workers);
     const uint32_t num_blocks = (kSingleMBlock ? 1 : ceil_div(shape_m, BLOCK_M)) * waves * kNumKBlocks;
 
-    const auto get_half_n = [&](uint32_t step_idx) __aicore__ {
-        return kHasTailWave and step_idx >= (waves - 1) * kNumKBlocks ? kTailHalfN : kHalfN;
-    };
     const auto load = [&](uint32_t step_idx) __aicore__ {
-        const uint32_t raw_stage_idx = step_idx % kNumRawStages, half_n = get_half_n(step_idx);
+        const uint32_t raw_stage_idx = step_idx % kNumRawStages;
         const uint32_t wave_idx = kSingleMBlock ? step_idx / kNumKBlocks : step_idx / kNumKBlocks % waves;
-        const uint32_t n_idx = wave_idx * workers * BLOCK_N + (2 * core_idx + subblock_idx) * half_n;
+        const uint32_t n_idx = wave_idx * workers * BLOCK_N + (2 * core_idx + subblock_idx) * kHalfN;
         copy_gm_to_ub(ub_raw[raw_stage_idx], reinterpret_cast<__gm__ uint8_t*>(weights) + n_idx * kQLoraDim + step_idx % kNumKBlocks * BLOCK_K,
-                      half_n, BLOCK_K, kQLoraDim, BLOCK_K, kL2CtrlB);
+                      kHalfN, BLOCK_K, kQLoraDim, BLOCK_K, kL2CtrlB);
         notify<PIPE_MTE2, PIPE_V>(kRawFull, raw_stage_idx);
     };
 
@@ -958,14 +956,11 @@ __aicore__ inline void stage_q_weight(
 
     // Repack weights and refill raw slots independently of L1 credits
     for (uint32_t step_idx = 1; step_idx < num_blocks; ++ step_idx) {
-        const uint32_t raw_stage_idx = step_idx % kNumRawStages, half_n = get_half_n(step_idx);
+        const uint32_t raw_stage_idx = step_idx % kNumRawStages;
         const uint32_t nz_stage_idx = step_idx % kNumNZStages, l1_stage_idx = step_idx % kNumL1Stages;
         wait<PIPE_MTE2, PIPE_V>(kRawFull, raw_stage_idx);
         wait<PIPE_MTE3, PIPE_V>(kNZEmpty, nz_stage_idx);
-        if (not kHasTailWave or half_n == kHalfN)
-            vf_nd_to_nz<kHalfN, BLOCK_K>(ub_raw[raw_stage_idx].ptr(), ub_nz[nz_stage_idx].ptr());
-        else
-            vf_nd_to_nz<kTailHalfN, BLOCK_K>(ub_raw[raw_stage_idx].ptr(), ub_nz[nz_stage_idx].ptr());
+        vf_nd_to_nz<kHalfN, BLOCK_K>(ub_raw[raw_stage_idx].ptr(), ub_nz[nz_stage_idx].ptr());
         notify<PIPE_V, PIPE_MTE2>(kRawEmpty, raw_stage_idx);
         notify<PIPE_V, PIPE_MTE3>(kNZFull, nz_stage_idx);
         if (step_idx + kNumRawStages < num_blocks) {
@@ -974,8 +969,8 @@ __aicore__ inline void stage_q_weight(
         }
         wait<PIPE_V, PIPE_MTE3>(kNZFull, nz_stage_idx);
         wait_intra_block(PIPE_MTE3, subblock_idx, kWeightFreeEventBase + l1_stage_idx);
-        asc_copy_ub2l1(l1[l1_stage_idx].ptr() + subblock_idx * half_n * FRAC_K, ub_nz[nz_stage_idx].ptr(), BLOCK_K / FRAC_K,
-                       half_n, 1, BLOCK_N - half_n);
+        asc_copy_ub2l1(l1[l1_stage_idx].ptr() + subblock_idx * kHalfN * FRAC_K, ub_nz[nz_stage_idx].ptr(), BLOCK_K / FRAC_K,
+                       kHalfN, 1, kHalfN);
         set_intra_block(PIPE_MTE3, subblock_idx, kWeightReadyEventBase + l1_stage_idx);
         notify<PIPE_MTE3, PIPE_V>(kNZEmpty, nz_stage_idx);
     }
@@ -1020,17 +1015,12 @@ __aicore__ __forceinline__ void qkv_projection(
     constexpr bool kSameN = !kSingleMBlock && kFullWorkers;
     static_assert(!kSameN || (BLOCK_N == 112 && SHAPE_N == 16 * BLOCK_N &&
                   kNumAICores % (SHAPE_N / BLOCK_N) == 0));
-#ifdef MHC_QKV
     // One down-projection tile per active cluster. N64 fits the full
     // K5120 weight panel and its scales alongside the activation ring.
     // For N112, stage the first 12 K256 panels and stream the rest.
     constexpr bool kKeepWeight = kOneTask && kTileM <= 128;
     constexpr uint32_t kEarlyBlocks = kKeepWeight ? kNumKBlocks :
         (kSameN ? 9u : (kOneTask && kTileM == 256 ? 12u : 0u));
-#else
-    constexpr bool kKeepWeight = false;
-    constexpr uint32_t kEarlyBlocks = kSameN ? 9u : 0u;
-#endif
     constexpr uint32_t kNumL0Stages = 2, kNumL1SFStages = kWideK || kKeepWeight ? 1 : 2;
     constexpr uint32_t kNumL1Stages = kWideK ? 5 : 4, kSFPairsPerKBlock = BLOCK_K / MX_SF_DIVISOR;
     constexpr uint32_t kScaleBlocks = kWideK || kKeepWeight ? kNumKBlocks : kNumL1Stages;
@@ -1090,11 +1080,9 @@ __aicore__ __forceinline__ void qkv_projection(
                         l1_sfb.addr, gm_sfb.index(first_column, 0), BLOCK_N, kChunkSFK);
             }
         }
-#ifdef MHC_QKV
         // Retire both credits even if this worker has no down projection.
         wait_intra_block(PIPE_MTE2, 0, kProjectionInputReady);
         wait_intra_block(PIPE_MTE2, 1, kProjectionInputReady);
-#endif
 
         for (bool has_task = scheduler.get_next_block(m_block_idx, n_block_idx); has_task;
              has_task = not kOneTask and scheduler.get_next_block(m_block_idx, n_block_idx)) {
@@ -1201,7 +1189,7 @@ __aicore__ __forceinline__ void qkv_projection(
 }
 
 // Project the normalized and quantized Q latent representation
-template <uint32_t SHAPE_N, uint32_t BLOCK_M, bool kSingleMBlock, bool kFullWorkers>
+template <uint32_t BLOCK_M, bool kSingleMBlock, bool kFullWorkers>
 __aicore__ __forceinline__ void q_projection(
     __gm__ float8_e4m3_t* qa, __gm__ float8_e4m3_t* wb,
     __gm__ int16_t* qa_sf, __gm__ int16_t* wb_sf,
@@ -1213,13 +1201,10 @@ __aicore__ __forceinline__ void q_projection(
     static_assert(kSingleMBlock or BLOCK_M == 256);
     const gm_ptr<float8_e4m3_t, Major::K> gm_a(shape_m, reinterpret_cast<uintptr_t>(qa));
     const gm_ptr<float8_e4m3_t, Major::K> gm_b(kQLoraDim, reinterpret_cast<uintptr_t>(wb));
-    const gm_ptr<bfloat16_t, Major::K> gm_d(SHAPE_N, reinterpret_cast<uintptr_t>(q));
-    constexpr uint32_t BLOCK_N = BLOCK_M <= 128 ? 512 : (SHAPE_N == 32768 or kSingleMBlock ? 256 : 192);
-    constexpr uint32_t kTailN = kFullWorkers ? SHAPE_N % (kNumAICores * BLOCK_N) / kNumAICores : 0;
-    constexpr bool kHasTailWave = kTailN != 0;
+    const gm_ptr<bfloat16_t, Major::K> gm_d(kQWidth, reinterpret_cast<uintptr_t>(q));
+    constexpr uint32_t BLOCK_N = BLOCK_M <= 128 ? 512 : 256;
     constexpr uint32_t BLOCK_K = 256, SHAPE_K = kQLoraDim, MAD_K = BLOCK_K / 2, kNumKBlocks = SHAPE_K / BLOCK_K;
-    constexpr uint32_t MAD_M = BLOCK_N == 192 ? BLOCK_M / 2 : BLOCK_M;
-    constexpr uint32_t MAD_N = BLOCK_N == 192 ? BLOCK_N : BLOCK_N / 2;
+    constexpr uint32_t MAD_N = BLOCK_N / 2;
     // Large Q tiles traverse all columns in multiple passes.
     constexpr bool kStreamQ = kFullWorkers && !kSingleMBlock && BLOCK_M == 256;
     constexpr uint32_t kNumL0Stages = 2, kNumL1SFStages = 2;
@@ -1237,18 +1222,18 @@ __aicore__ __forceinline__ void q_projection(
     constexpr uint32_t kBlockSFK = BLOCK_K / MX_SF_DIVISOR, kRemainingSFK = kShapeSFK - kBlockSFK;
     const gm_ptr<int16_t, Major::K> gm_sfa_first(kBlockSFK, reinterpret_cast<uintptr_t>(qa_sf));
     const gm_ptr<int16_t, Major::K> gm_sfa_remaining(kRemainingSFK, reinterpret_cast<uintptr_t>(qa_sf + uint64_t(shape_m) * kBlockSFK));
-    const gm_ptr<int16_t, Major::MN> gm_sfb(SHAPE_N, reinterpret_cast<uintptr_t>(wb_sf));
+    const gm_ptr<int16_t, Major::MN> gm_sfb(kQWidth, reinterpret_cast<uintptr_t>(wb_sf));
 
-    constexpr uint32_t kNumCDStages = ceil_div(BLOCK_M, MAD_M) * (BLOCK_N / MAD_N);
+    constexpr uint32_t kNumCDStages = BLOCK_N / MAD_N;
 
     // Partition L1 and L0 buffers for data, scales and accumulators
     constexpr l1_ptr<float8_e4m3_t> l1a(BLOCK_M, BLOCK_K, 0);
     constexpr l1_ptr<float8_e4m3_t> l1b(BLOCK_N, BLOCK_K, l1a.offset(kNumKBlocks));
     constexpr l1_ptr<int16_t> l1_sfa(BLOCK_M, kShapeSFK, l1b.offset(kNumL1Stages));
     constexpr l1_ptr<int16_t> l1_sfb(BLOCK_N, kShapeSFK, l1_sfa.offset(kNumSFAStages));
-    constexpr l0a_ptr<float8_e4m3_t> l0a(MAD_M, MAD_K);
+    constexpr l0a_ptr<float8_e4m3_t> l0a(BLOCK_M, MAD_K);
     constexpr l0b_ptr<float8_e4m3_t> l0b(MAD_N, MAD_K);
-    constexpr l0c_ptr<float> l0c(MAD_M, MAD_N);
+    constexpr l0c_ptr<float> l0c(BLOCK_M, MAD_N);
     static_assert(l1_sfb.offset(kNumL1SFStages) <= L1SizeBytes, "L1 overflow");
     static_assert(l0a.offset(kNumL0Stages) <= L0ASizeBytes and l0b.offset(kNumL0Stages) <= L0BSizeBytes and l0c.offset(kNumCDStages) <= L0CSizeBytes);
 
@@ -1281,10 +1266,9 @@ __aicore__ __forceinline__ void q_projection(
 
         for (uint32_t m_idx = 0; m_idx < (kSingleMBlock ? BLOCK_M : shape_m); m_idx += BLOCK_M) {
             const uint32_t actual_m = kSingleMBlock ? shape_m : min(shape_m - m_idx, BLOCK_M), m_sf_stage_idx = m_idx / BLOCK_M % kNumSFAStages;
-            const uint32_t n_limit = kFullWorkers ? SHAPE_N : SHAPE_N - core_idx * BLOCK_N;
+            const uint32_t n_limit = kFullWorkers ? kQWidth : kQWidth - core_idx * BLOCK_N;
             for (uint32_t n_base = 0; n_base < n_limit; n_base += workers * BLOCK_N, sf_stage_idx = (sf_stage_idx + 1) % kNumL1SFStages) {
-                const uint32_t tile_n = kHasTailWave and n_base + workers * BLOCK_N > SHAPE_N ? kTailN : BLOCK_N;
-                const uint32_t n_idx = n_base + core_idx * tile_n;
+                const uint32_t n_idx = n_base + core_idx * BLOCK_N;
                 const bool first_n = n_base == 0;
 
                 for (uint32_t k_block_idx = 0; k_block_idx < kNumKBlocks; ++ k_block_idx) {
@@ -1308,7 +1292,7 @@ __aicore__ __forceinline__ void q_projection(
                                 l1_sfa[m_sf_stage_idx].addr, gm_sfa_first.index(m_idx, 0), actual_m, kBlockSFK);
                         if (m_idx > 0 or not first_n)
                             load_mx_scales<kShapeSFK, kL2CtrlB>(
-                                l1_sfb[sf_stage_idx].addr, gm_sfb.index(n_idx, 0), tile_n, kShapeSFK);
+                                l1_sfb[sf_stage_idx].addr, gm_sfb.index(n_idx, 0), BLOCK_N, kShapeSFK);
                         notify<PIPE_MTE2, PIPE_MTE1>(kSFFull, sf_stage_idx);
                     }
                     if (first_n and k_block_idx == 1) {
@@ -1317,18 +1301,13 @@ __aicore__ __forceinline__ void q_projection(
                         notify<PIPE_MTE2, PIPE_MTE1>(kRemainingSFFull);
                     }
 
-                    if (MAD_N == BLOCK_N or tile_n < BLOCK_N) {
-                        wait_intra_block(PIPE_MTE1, 0, kWeightReadyEventBase + l1_stage_idx);
-                        wait_intra_block(PIPE_MTE1, 1, kWeightReadyEventBase + l1_stage_idx);
-                    }
                     wait<PIPE_MTE2, PIPE_MTE1>(kL1Full, l1_stage_idx);
 
-                    for (uint32_t m_mad_idx = 0, cd_stage_idx = 0; m_mad_idx < actual_m; m_mad_idx += MAD_M) {
-                        for (uint32_t n_mad_idx = 0; n_mad_idx < tile_n; n_mad_idx += MAD_N, ++ cd_stage_idx) {
+                    for (uint32_t m_mad_idx = 0, cd_stage_idx = 0; m_mad_idx < actual_m; m_mad_idx += BLOCK_M) {
+                        for (uint32_t n_mad_idx = 0; n_mad_idx < BLOCK_N; n_mad_idx += MAD_N, ++ cd_stage_idx) {
                             // Wait for each subblock's weight half before its MAD
-                            if (MAD_N < BLOCK_N and tile_n == BLOCK_N)
-                                wait_intra_block(PIPE_MTE1, n_mad_idx / MAD_N, kWeightReadyEventBase + l1_stage_idx);
-                            const auto mad_m = min(actual_m - m_mad_idx, MAD_M), mad_n = min(tile_n, MAD_N);
+                            wait_intra_block(PIPE_MTE1, n_mad_idx / MAD_N, kWeightReadyEventBase + l1_stage_idx);
+                            const auto mad_m = min(actual_m - m_mad_idx, BLOCK_M), mad_n = MAD_N;
                             auto l0c_tile = l0c[cd_stage_idx].as_mad_aligned(mad_m, mad_n);
 
                             for (uint32_t k_mad_idx = 0, l0_stage_idx = 0; k_mad_idx < BLOCK_K; k_mad_idx += MAD_K, ++ l0_stage_idx) {
@@ -1484,7 +1463,7 @@ __aicore__ __forceinline__ void q_projection(
                 }
                 set_intra_block(PIPE_MTE3, subblock_idx, kQReadyEvent);
             }
-            stage_q_weight<SHAPE_N, BLOCK_M, BLOCK_N, kNumL1Stages, kSingleMBlock, kFullWorkers, kL2CtrlB>(
+            stage_q_weight<BLOCK_M, BLOCK_N, kNumL1Stages, kSingleMBlock, kFullWorkers, kL2CtrlB>(
                 gm_b.ptr(), shape_m, core_idx, workers, subblock_idx);
         };
         if (subblock_idx == 0)
@@ -1504,26 +1483,17 @@ constexpr uint32_t kNarrowTileRows = 32;
 constexpr uint32_t kCompactTileRows = 64;
 constexpr uint32_t kMediumTileRows = 128;
 constexpr uint32_t kMaxTileRows = 256;
-constexpr uint32_t kHeads = 64;
-constexpr uint32_t kQWidth = kHeads * kKVLatentDim;
-constexpr uint32_t kIndexedQWidth = kQWidth + 32 * 128;
 constexpr float kEps = 1.0e-6f;
 constexpr uint32_t kDownScaleOffset = kQKVDim * kHidden;
 constexpr uint32_t kUpOffset = kDownScaleOffset + kQKVDim * (kHidden / 32);
 
-
 namespace qkv_args {
-#ifdef MHC_QKV
 // The down projection uses the dead BF16 activation buffer. Its
 // all-core FIX barrier precedes the writes to the latent buffers,
 // so those can reuse the FP8 payload and its scale storage.
 constexpr int kWeights = 9, kNorm = 10, kRope = 11, kRows = 12, kSlots = 13, kWindow = 14;
 constexpr int kInput = 19, kDown = 20, kInputScale = 22, kQuery = 23;
 constexpr int kLatent = kInput, kLatentScale = kInputScale;
-#else
-constexpr int kInput = 0, kInputScale = 1, kWeights = 2, kNorm = 3, kRope = 4, kRows = 5, kSlots = 6;
-constexpr int kWindow = 7, kDown = 8, kLatent = 9, kLatentScale = 10, kQuery = 11;
-#endif
 }  // namespace qkv_args
 
 __aicore__ inline __gm__ Tensor* tensor(__gm__ int64_t* args, uint32_t index) {
@@ -1540,15 +1510,15 @@ __aicore__ inline __gm__ T* ptr(__gm__ int64_t* args, uint32_t index) {
     return data<T>(tensor(args, index));
 }
 
-template<uint32_t QueryWidth, uint32_t TileRows, bool SingleTile, bool FullWorkers>
+template<uint32_t TileRows, bool SingleTile, bool FullWorkers>
 __aicore__ inline void qkv(
     __gm__ int64_t* args, __gm__ Tensor* scale_desc, __gm__ Tensor* query_desc, uint32_t core, uint32_t workers, uint32_t lane
 ) {
     const uint32_t shape_m = query_desc->shapes[0];
     // Scale storage is contiguous [hidden / 64, pitch]; pitch can exceed logical M.
     const uint32_t x_sf_stride = scale_desc->shapes[1];
-    constexpr uint32_t up_scale_offset = kUpOffset + QueryWidth * kQLoraDim;
-    constexpr uint32_t gamma_offset = up_scale_offset + QueryWidth * (kQLoraDim / 32);
+    constexpr uint32_t up_scale_offset = kUpOffset + kQWidth * kQLoraDim;
+    constexpr uint32_t gamma_offset = up_scale_offset + kQWidth * (kQLoraDim / 32);
     __gm__ float8_e4m3_t* x = nullptr;
     __gm__ int16_t* x_sf = nullptr;
     __gm__ bfloat16_t* query = nullptr;
@@ -1592,11 +1562,11 @@ __aicore__ inline void qkv(
     }
 #endif
     qkv_projection<TileRows, SingleTile, FullWorkers>(x, wa, x_sf, wa_sf, qkv_scratch, shape_m, x_sf_stride, core, workers, lane);
-    q_projection<QueryWidth, TileRows, SingleTile, FullWorkers>(
+    q_projection<TileRows, SingleTile, FullWorkers>(
         qa, wb, qa_sf, wb_sf, query, shape_m, qkv_scratch, qw, kw, rope_table, rows, slots, cache,
         num_slots, slots_per_page, page_stride, kEps, 0.0f, core, workers, lane);
 }
-template<uint32_t QueryWidth, bool FullWorkers>
+template<bool FullWorkers>
 __aicore__ inline void dispatch_qkv(
     __gm__ int64_t* args, __gm__ Tensor* scale_desc, __gm__ Tensor* query_desc, uint32_t core, uint32_t workers, uint32_t lane
 ) {
@@ -1608,17 +1578,17 @@ __aicore__ inline void dispatch_qkv(
     const uint32_t rows = query_desc->shapes[0];
 #endif
     if (rows <= kNarrowTileRows) {
-        qkv<QueryWidth, kNarrowTileRows, true, FullWorkers>(args, scale_desc, query_desc, core, workers, lane);
+        qkv<kNarrowTileRows, true, FullWorkers>(args, scale_desc, query_desc, core, workers, lane);
     } else if (rows <= kCompactTileRows) {
-        qkv<QueryWidth, kCompactTileRows, true, FullWorkers>(args, scale_desc, query_desc, core, workers, lane);
+        qkv<kCompactTileRows, true, FullWorkers>(args, scale_desc, query_desc, core, workers, lane);
     } else if (rows <= kSmallTileRows) {
-        qkv<QueryWidth, kSmallTileRows, true, FullWorkers>(args, scale_desc, query_desc, core, workers, lane);
+        qkv<kSmallTileRows, true, FullWorkers>(args, scale_desc, query_desc, core, workers, lane);
     } else if (rows <= kMediumTileRows) {
-        qkv<QueryWidth, kMediumTileRows, true, FullWorkers>(args, scale_desc, query_desc, core, workers, lane);
+        qkv<kMediumTileRows, true, FullWorkers>(args, scale_desc, query_desc, core, workers, lane);
     } else if (rows <= kMaxTileRows) {
-        qkv<QueryWidth, kMaxTileRows, true, FullWorkers>(args, scale_desc, query_desc, core, workers, lane);
+        qkv<kMaxTileRows, true, FullWorkers>(args, scale_desc, query_desc, core, workers, lane);
     } else {
-        qkv<QueryWidth, kMaxTileRows, false, FullWorkers>(args, scale_desc, query_desc, core, workers, lane);
+        qkv<kMaxTileRows, false, FullWorkers>(args, scale_desc, query_desc, core, workers, lane);
     }
 }
 
@@ -1627,25 +1597,14 @@ __aicore__ inline void project(__gm__ int64_t* args, uint32_t core, uint32_t wor
     const uint32_t workers = FullWorkers ? kNumAICores : worker_count;
     auto* scale_desc = tensor(args, qkv_args::kInputScale);
     auto* query_desc = tensor(args, qkv_args::kQuery);
-#ifdef MHC_QKV
     if (query_desc->shapes[1] != kQWidth)
         trap();
-#else
-    if (query_desc->shapes[1] == kIndexedQWidth) {
-        dispatch_qkv<kIndexedQWidth, FullWorkers>(args, scale_desc, query_desc, core, workers, lane);
-        return;
-    }
-#endif
-    dispatch_qkv<kQWidth, FullWorkers>(args, scale_desc, query_desc, core, workers, lane);
+    dispatch_qkv<FullWorkers>(args, scale_desc, query_desc, core, workers, lane);
 }
 
 }  // namespace
 
-#ifdef MHC_QKV
 __aicore__ inline void project_query(__gm__ int64_t* args) {
-#else
-extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
-#endif
     const auto core = get_block_idx(args);
 #ifdef MHC_FIXED_ROWS
     constexpr uint32_t workers = kNumAICores;
