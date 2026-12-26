@@ -127,3 +127,12 @@ PYPTO_BENCH=1 PYPTO_BENCH_WARMUP=10 PYPTO_BENCH_ROUNDS=100 SIMPLER_DEVICE_STRACE
 ```
 
 Recurrent state advances continuously across the 10 warmup and 100 timed dispatches. The fixture sizes its page tables and RoPE tables to `STATE_LIMIT`, reserving room for the maximum accepted prefix at every dispatch and one additional verification step.
+
+## Serving contract
+
+[serving_contract.py](../../../models/deepseek_v4_1_flash_lowlat/serving_contract.py) is
+importable without PyPTO and exposes the kernel-owned decode topology, KV and
+index cache geometry, `state_meta` / `state_tokens` ABI offsets, proposal
+format tags, and replay checkpoint pool names. Ordinary prefill caches (`528 B`
+window rows and `288 B` C2A rows) require an explicit serving-side bridge to
+the LowLat cache layout (`544 B` window rows and `320 B` C2A rows).
