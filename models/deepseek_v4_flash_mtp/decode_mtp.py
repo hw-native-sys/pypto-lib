@@ -77,7 +77,6 @@ MTP_LAYER_ID = M.num_hidden_layers
 
 # communication
 MTP_MOE_EPOCH = 1
-LM_HEAD_COMM_EPOCH = 1
 
 
 def _decode_mtp(
@@ -221,7 +220,7 @@ def _decode_mtp(
             lm_head_logits_window, lm_head_logits_done,
             logits, sampled_ids,
             my_rank // LM_HEAD_TP_SIZE * LM_HEAD_TP_SIZE,
-            my_rank % LM_HEAD_TP_SIZE, LM_HEAD_COMM_EPOCH,
+            my_rank % LM_HEAD_TP_SIZE,
         )
 
 

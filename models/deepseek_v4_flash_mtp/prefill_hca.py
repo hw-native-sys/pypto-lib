@@ -69,6 +69,9 @@ from prefill_sparse_attn import (
 from qkv_proj_rope import KV_PREFILL_RMS_T_TILE, build_tensor_specs as build_qkv_tensor_specs, rope_prepare
 from utils import build_rope_tables
 
+from prefill_cp_zigzag import PREFILL_HOST_PLAN
+from prefill_cp_zigzag import cp_segment_tokens, cp_segment_index, cp_predecessor_tokens, cp_tile_tokens
+
 import pypto.language as pl
 
 from config import (
@@ -137,13 +140,8 @@ MAX_COMPRESSED_ROWS_PER_SEGMENT = (MAX_SEGMENT_TILES * TAIL_ROWS // COMPRESS_RAT
 assert CMP_ROWS_PER_SEGMENT == MAX_COMPRESSED_ROWS_PER_SEGMENT
 MAX_COMPRESS_LEAVES = 1 + MAX_SEGMENT_TILES
 LEAF_LOWER_ROW_TILE = 16  # rows per cp_hca_leaf_lowering block
-CACHE_INIT_CMP_ROWS = 1024
-CACHE_INIT_HISTORY_ROWS = TAIL_ROWS // (HCA_MAX_COMPRESSED_ROWS // CACHE_INIT_CMP_ROWS)
-CACHE_INIT_TABLE_ROWS = PREFILL_CMP_MAX_BLOCKS // (HCA_MAX_COMPRESSED_ROWS // CACHE_INIT_CMP_ROWS)
-assert HCA_MAX_COMPRESSED_ROWS % CACHE_INIT_CMP_ROWS == 0
-assert CACHE_INIT_CMP_ROWS % ROW_TILE == 0
-assert CACHE_INIT_HISTORY_ROWS % ROW_TILE == 0
-assert CACHE_INIT_TABLE_ROWS % 16 == 0
+# Standalone continuation can address the complete compressed context.
+HCA_CONTEXT_ROWS = (M.max_position_embeddings + COMPRESS_RATIO - 1) // COMPRESS_RATIO
 # Must stay a multiple of 16. The block scatters scalar pl.write into leaf_positions
 # (INT32) and leaf_cmp_slots / leaf_state_slots (INT64) at runtime-computed indices,
 # and a scalar write lands a whole 64-byte line at a time -- two blocks sharing a line
@@ -154,6 +152,8 @@ assert CACHE_INIT_TABLE_ROWS % 16 == 0
 ROWS_PER_AUGMENTED_PART = MAX_COMPRESS_LEAVES * TAIL_ROWS
 LOCAL_AUGMENTED_ROWS = LOCAL_PARTS * ROWS_PER_AUGMENTED_PART
 LOCAL_ROWS = NUM_LOCAL_TILES * TAIL_ROWS
+Q_WORKSPACE_ROWS = LOCAL_ROWS if PREFILL_HOST_PLAN else 1
+HIDDEN_WORKSPACE_ROWS = EPOCHS * CP_TAIL_WINDOW_ROWS if PREFILL_HOST_PLAN else 1
 # A compressor leaf emits at most one row in the persistent HCA page layout.
 LEAF_CMP_BLOCKS = 1
 LEAF_CMP_ROWS = (LOCAL_PARTS * MAX_COMPRESS_LEAVES * LEAF_CMP_BLOCKS * CMP_STORAGE_BLOCK_SIZE)
@@ -287,12 +287,12 @@ def _build_raw_attention_metadata(cp_size: int, *, num_tokens: int | None = None
                 history_positions[rank, part, TAIL_ROWS - valid:TAIL_ROWS] = torch.arange(
                     prefix - valid, prefix, dtype=torch.int32
                 )
-                history_cmp_rows[rank, 0] = min(prefix // COMPRESS_RATIO, HCA_MAX_COMPRESSED_ROWS)
+                history_cmp_rows[rank, 0] = min(prefix // COMPRESS_RATIO, HCA_CONTEXT_ROWS)
     # Request history is addressed by the cache owner, independently of which
     # rank computes segment0. Part0 carries the request-level source window.
     history_slot_mapping[:, 0] = history_slot_mapping[0, 0].clone()
     history_positions[:, 0] = history_positions[0, 0].clone()
-    history_cmp_rows.fill_(min(prefix // COMPRESS_RATIO, HCA_MAX_COMPRESSED_ROWS))
+    history_cmp_rows.fill_(min(prefix // COMPRESS_RATIO, HCA_CONTEXT_ROWS))
     final_seg_src, final_row_src = cp_final_window_sources(lengths)
     final_slot_mapping = torch.tensor(
         [
@@ -359,6 +359,8 @@ def build_hca_metadata(cp_size: int = CP_SIZE, *, num_tokens: int | None = None,
     if num_tokens is None:
         num_tokens = 2 * cp_size * MAX_SEGMENT_TILES * TAIL_ROWS
     span, starts, lengths = cp_segment_layout(num_tokens, cp_size, prefix=prefix)
+    if prefix + num_tokens > M.max_position_embeddings:
+        raise ValueError("HCA request exceeds the model context length")
     owners = owner_segments(cp_size)
 
     query_positions = torch.full((cp_size, LOCAL_PARTS, MAX_SEGMENT_TILES, TAIL_ROWS), -1, dtype=torch.int32)
@@ -505,11 +507,16 @@ def prefill_attention_hca(
     wo_b: pl.Tensor[[O_GROUPS, D, O_LORA], pl.INT8, pl.NZ],
     wo_b_scale: pl.Tensor[[D], pl.FP32],
     x_out: pl.Out[pl.Tensor[[LOCAL_PARTS, MAX_SEGMENT_TILES, TAIL_ROWS, HC_MULT, D], pl.FP32]],
-    completion_token: pl.Tensor[[NUM_LOCAL_TILES, 1, 8], pl.FP32],
+    completion_token: pl.Out[pl.Tensor[[NUM_LOCAL_TILES, 1, 8], pl.FP32]],
+    q_workspace: pl.Tensor[[Q_WORKSPACE_ROWS, H, HEAD_DIM], pl.BF16],
+    hidden_workspace: pl.Tensor[[HIDDEN_WORKSPACE_ROWS, D], pl.BF16],
     cache_owner_rank: pl.Scalar[pl.INT32],
     my_rank: pl.Scalar[pl.INT32],
     tail_comm_epoch: pl.Scalar[pl.INT32],
     compact_comm_epoch_base: pl.Scalar[pl.INT32],
+    request_length: pl.Scalar[pl.INT32] = 0,
+    request_start: pl.Scalar[pl.INT32] = 0,
+    cmp_capacity: pl.constexpr = HCA_MAX_COMPRESSED_ROWS,
 ):
     """CP-HCA attention math (inline). Shared by the standalone rank child
     and the layer composition child. Inlining avoids child-in-child nesting
@@ -520,9 +527,22 @@ def prefill_attention_hca(
     domains respectively; local payload rows stay at 0 (``EPOCHS == 1``).
     Standalone/single-layer callers pass 0 for both, preserving behavior.
     """
+    if PREFILL_HOST_PLAN:
+        first_tokens = cp_segment_tokens(request_length, my_rank, CP_SIZE, TAIL_ROWS)
+        second_tokens = cp_segment_tokens(request_length, NUM_SEGMENTS - 1 - my_rank, CP_SIZE, TAIL_ROWS)
+        history_count = pl.cast(request_start // COMPRESS_RATIO, pl.INT32)
+    else:
+        request_start = pl.read(segment_starts_t, [0])
+        first_tokens = pl.read(segment_active_lengths, [0])
+        second_tokens = pl.read(segment_active_lengths, [1])
+        history_count = pl.read(history_cmp_rows, [0])
+
     state_blocks = pl.tensor.dim(compress_state, 0)
     state_rows = state_blocks * HCA_STATE_BLOCK_SIZE
-    q = pl.create_tensor([LOCAL_ROWS, H, HEAD_DIM], dtype=pl.BF16)
+    if PREFILL_HOST_PLAN:
+        q = pl.reshape(q_workspace, [LOCAL_ROWS, H, HEAD_DIM])
+    else:
+        q = pl.create_tensor([LOCAL_ROWS, H, HEAD_DIM], dtype=pl.BF16)
     post = pl.create_tensor([LOCAL_ROWS, HC_MULT], dtype=pl.FP32)
     comb = pl.create_tensor([LOCAL_ROWS, HC_MULT * HC_MULT], dtype=pl.FP32)
     rope_cos_flat = pl.create_tensor([LOCAL_ROWS, ROPE_HEAD_DIM], dtype=pl.BF16)
@@ -537,27 +557,31 @@ def prefill_attention_hca(
     x_flat = pl.reshape(x_hc, [LOCAL_ROWS, HC_MULT, D])
     query_positions_flat = pl.reshape(query_positions, [LOCAL_ROWS])
 
-    attn_cmp_flat = pl.create_tensor([HCA_MAX_COMPRESSED_ROWS, HEAD_DIM], dtype=pl.BF16)
+    init_cmp_rows = pl.min(1024, cmp_capacity)
+    init_blocks = cmp_capacity // init_cmp_rows
+    init_history_rows = TAIL_ROWS // init_blocks
+    init_table_rows = PREFILL_CMP_MAX_BLOCKS // init_blocks
+    attn_cmp_flat = pl.create_tensor([cmp_capacity, HEAD_DIM], dtype=pl.BF16)
     attn_cmp_table = pl.create_tensor([PREFILL_CMP_MAX_BLOCKS], dtype=pl.INT32)
     history_raw = pl.create_tensor([TAIL_ROWS, HEAD_DIM], dtype=pl.BF16)
     history_state = pl.create_tensor([TAIL_ROWS, COMPRESS_STATE_DIM], dtype=pl.FP32)
-    for init_block in pl.spmd(HCA_MAX_COMPRESSED_ROWS // CACHE_INIT_CMP_ROWS, name_hint="cp_hca_attn_cache_init", allow_early_resolve=True):
-        for cmp_row0 in pl.range(init_block * CACHE_INIT_CMP_ROWS, (init_block + 1) * CACHE_INIT_CMP_ROWS, ROW_TILE):
+    for init_block in pl.spmd(init_blocks, name_hint="cp_hca_attn_cache_init", allow_early_resolve=True):
+        for cmp_row0 in pl.range(init_block * init_cmp_rows, (init_block + 1) * init_cmp_rows, ROW_TILE):
             attn_cmp_flat[cmp_row0:cmp_row0 + ROW_TILE, :] = pl.full([ROW_TILE, HEAD_DIM], dtype=pl.BF16, value=0.0)
-        for history_row0 in pl.range(init_block * CACHE_INIT_HISTORY_ROWS, (init_block + 1) * CACHE_INIT_HISTORY_ROWS, ROW_TILE):
+        for history_row0 in pl.range(init_block * init_history_rows, (init_block + 1) * init_history_rows, ROW_TILE):
             history_raw[history_row0:history_row0 + ROW_TILE, :] = pl.full([ROW_TILE, HEAD_DIM], dtype=pl.BF16, value=0.0)
             history_state[history_row0:history_row0 + ROW_TILE, :] = pl.full([ROW_TILE, COMPRESS_STATE_DIM], dtype=pl.FP32, value=0.0)
-        for logical in pl.range(init_block * CACHE_INIT_TABLE_ROWS, (init_block + 1) * CACHE_INIT_TABLE_ROWS):
+        for logical in pl.range(init_block * init_table_rows, (init_block + 1) * init_table_rows):
             pl.write(attn_cmp_table, [logical], pl.cast(logical, pl.INT32))
 
-    attn_cmp_kv = pl.reshape(attn_cmp_flat, [HCA_MAX_COMPRESSED_ROWS, 1, 1, HEAD_DIM])
+    attn_cmp_kv = pl.reshape(attn_cmp_flat, [cmp_capacity, 1, 1, HEAD_DIM])
     cmp_cache_rows = pl.tensor.dim(cmp_kv, 0)
     cmp_kv_flat = pl.reshape(cmp_kv, [cmp_cache_rows, HEAD_DIM])
     history_rows = pl.tensor.dim(kv_cache, 0) * BLOCK_SIZE
     history_phases = pl.cast(0, pl.INT32)
-    if pl.read(segment_starts_t, [0]) > 0:
+    if request_start > 0:
         history_phases = pl.cast(
-            1 + (pl.read(history_cmp_rows, [0]) + CMP_WINDOW_ROWS - 1) // CMP_WINDOW_ROWS,
+            1 + (history_count + CMP_WINDOW_ROWS - 1) // CMP_WINDOW_ROWS,
             pl.INT32,
         )
         _history_done = _prefill_cp_hca_history_exchange(
@@ -565,7 +589,7 @@ def prefill_attention_hca(
             cmp_block_table, compress_state_block_table,
             cmp_window, state_window, compact_ready, compact_consumed,
             history_raw, history_state, attn_cmp_flat,
-            pl.read(segment_starts_t, [0]), pl.read(history_cmp_rows, [0]), cache_owner_rank, my_rank,
+            request_start, history_count, cache_owner_rank, my_rank,
             pl.cast(compact_comm_epoch_base * (history_phases + 1), pl.INT32),
         )
     compact_epoch = pl.cast(compact_comm_epoch_base * (history_phases + 1) + history_phases, pl.INT32)
@@ -578,12 +602,11 @@ def prefill_attention_hca(
         position_tile = pl.slice(query_positions_flat, [TAIL_ROWS], [row0])
         cos_tile = pl.slice(rope_cos_flat, [TAIL_ROWS, ROPE_HEAD_DIM], [row0, 0])
         sin_tile = pl.slice(rope_sin_flat, [TAIL_ROWS, ROPE_HEAD_DIM], [row0, 0])
-        active = pl.read(overlay_active_lengths, [tile // MAX_SEGMENT_TILES, tile % MAX_SEGMENT_TILES, 1])
-        materialize_rope_rows(
-            freqs_cos, freqs_sin, position_tile, active,
-            cos_tile, sin_tile,
-            row_tiles_per_worker=1,
-        )
+        if PREFILL_HOST_PLAN:
+            active = cp_tile_tokens(first_tokens, second_tokens, tile // MAX_SEGMENT_TILES, tile % MAX_SEGMENT_TILES, TAIL_ROWS)
+        else:
+            active = pl.read(overlay_active_lengths, [tile // MAX_SEGMENT_TILES, tile % MAX_SEGMENT_TILES, 1])
+        materialize_rope_rows(freqs_cos, freqs_sin, position_tile, active, cos_tile, sin_tile, row_tiles_per_worker=1)
     prefill_attention_prolog(
         x_flat, hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_w,
         wq_a, wq_b, wq_b_scale, gamma_cq, rope_cos_flat, rope_sin_flat,
@@ -611,7 +634,10 @@ def prefill_attention_hca(
                     source = (tail_part * MAX_SEGMENT_TILES * TAIL_ROWS + tail_offset)
                     local_hidden_tail[destination : destination + 1, :] = normed[source : source + 1, :]
 
-    logical_hidden = pl.create_tensor([EPOCHS * CP_TAIL_WINDOW_ROWS, D], dtype=pl.BF16)
+    if PREFILL_HOST_PLAN:
+        logical_hidden = pl.reshape(hidden_workspace, [EPOCHS * CP_TAIL_WINDOW_ROWS, D])
+    else:
+        logical_hidden = pl.create_tensor([EPOCHS * CP_TAIL_WINDOW_ROWS, D], dtype=pl.BF16)
     tail_exchange_tid = _prefill_cp_hidden_tail_exchange_wave(
         local_hidden_tail,
         reverse_index,
@@ -644,7 +670,7 @@ def prefill_attention_hca(
             if predecessor < 0:
                 predecessor_valid = pl.cast(0, pl.INT32)
                 if pl.read(history_slot_mapping, [ll_part, TAIL_ROWS - 1]) >= 0:
-                    predecessor_valid = pl.cast(pl.min(TAIL_ROWS, pl.max(0, pl.read(segment_starts_t, [0]))), pl.INT32)
+                    predecessor_valid = pl.cast(pl.min(TAIL_ROWS, pl.max(0, request_start)), pl.INT32)
             for leaf_row in pl.range(ll_row0, ll_row0 + LEAF_LOWER_ROW_TILE):
                 leaf_index = ll_part * MAX_COMPRESS_LEAVES * TAIL_ROWS + leaf_row
                 effective_x[leaf_index:leaf_index + 1, :] = pl.full([1, D], dtype=pl.BF16, value=0.0)
@@ -744,7 +770,7 @@ def prefill_attention_hca(
         # scope carries no producer read and the projection overwrites it.
         for part in pl.range(LOCAL_PARTS):
             augmented_row0 = part * ROWS_PER_AUGMENTED_PART
-            history_valid = pl.min(TAIL_ROWS, pl.max(0, pl.read(segment_starts_t, [0])))
+            history_valid = pl.min(TAIL_ROWS, pl.max(0, request_start))
             for row in pl.range(TAIL_ROWS):
                 slot = pl.cast(-1, pl.INT32)
                 # Metadata right-aligns the pre-chunk window; the raw attention
@@ -837,9 +863,9 @@ def prefill_attention_hca(
                 scratch_state_flat[
                     destination : destination + 1, :
                 ] = pl.full([1, COMPRESS_STATE_DIM], dtype=pl.FP32, value=0.0)
-            if segment == 0 and pl.read(segment_starts_t, [0]) > 0:
+            if segment == 0 and request_start > 0:
                 for row in pl.range(TAIL_ROWS):
-                    history_position = pl.read(segment_starts_t, [0]) - TAIL_ROWS + row
+                    history_position = request_start - TAIL_ROWS + row
                     if history_position >= 0:
                         history_state_block = pl.read(compress_state_block_table, [history_position // HCA_STATE_BLOCK_SIZE])
                         history_state_row = history_state_block * HCA_STATE_BLOCK_SIZE + history_position % HCA_STATE_BLOCK_SIZE
@@ -879,14 +905,21 @@ def prefill_attention_hca(
             cmp_slots_leaf = pl.slice(leaf_cmp_slots, [TAIL_ROWS], [token0])
             state_slots_leaf = pl.slice(leaf_state_slots, [TAIL_ROWS], [token0])
             cmp_leaf = pl.slice(leaf_cmp, [LEAF_CMP_BLOCKS, CMP_STORAGE_BLOCK_SIZE, 1, HEAD_DIM], [cmp_block0, 0, 0, 0])
-            # Compressor counts come from immutable request metadata.
-            # A cached predecessor window contains no uncompressed hidden rows.
-            active = pl.cast(0, pl.INT32)
-            if leaf == 0:
-                if pl.read(predecessor_segments, [part]) >= 0:
-                    active = pl.read(overlay_active_lengths, [part, 0, 0])
+            if PREFILL_HOST_PLAN:
+                if leaf == 0:
+                    segment = cp_segment_index(my_rank, part, CP_SIZE)
+                    active = cp_predecessor_tokens(request_length, segment, CP_SIZE, TAIL_ROWS)
+                else:
+                    active = cp_tile_tokens(first_tokens, second_tokens, part, leaf - 1, TAIL_ROWS)
             else:
-                active = pl.read(overlay_active_lengths, [part, leaf - 1, 1])
+                # Compressor counts come from immutable request metadata.
+                # A cached predecessor window contains no uncompressed hidden rows.
+                active = pl.cast(0, pl.INT32)
+                if leaf == 0:
+                    if pl.read(predecessor_segments, [part]) >= 0:
+                        active = pl.read(overlay_active_lengths, [part, 0, 0])
+                else:
+                    active = pl.read(overlay_active_lengths, [part, leaf - 1, 1])
             cmp_leaf, state_part, state_read_done = prefill_compressor_ratio128(
                 x_leaf, state_part, compress_state_block_table,
                 cmp_wkv, cmp_wgate, cmp_ape, cmp_norm_w,
@@ -904,8 +937,8 @@ def prefill_attention_hca(
     local_state_meta = pl.create_tensor([EPOCHS, STATE_META_DIM], dtype=pl.INT32)
     leaf_cmp_flat = pl.reshape(leaf_cmp, [LEAF_CMP_ROWS, HEAD_DIM])
     scratch_state_flat = pl.reshape(scratch_state, [LOCAL_PARTS * state_rows, COMPRESS_STATE_DIM])
-    final_segment = pl.read(final_segment_t, [0])
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="cp_hca_pack_compact", allow_early_resolve=True) as pack_compact_tid:
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="cp_hca_pack_compact") as pack_compact_tid:
+        final_segment = pl.read(final_segment_t, [0])
         for record in pl.range(EPOCHS * CMP_ROWS_PER_RANK):
             local_cmp_payload[record : record + 1, :] = pl.full([1, HEAD_DIM], dtype=pl.BF16, value=0.0)
             for field in pl.range(CMP_META_DIM):
@@ -1015,8 +1048,8 @@ def prefill_attention_hca(
         pl.write(native_ready_anchor, [0], pl.read(q, [0, 0, 0]))
         pl.write(native_ready_anchor, [1], pl.read(augmented_kv, [0, 0]))
 
-    part0_active = pl.read(segment_active_lengths, [0])
-    part1_active = pl.read(segment_active_lengths, [1])
+    part0_active = first_tokens
+    part1_active = second_tokens
     part0_rows = pl.max(1, pl.min(SEGMENT_ROWS, part0_active))
     part1_rows = pl.max(1, pl.min(SEGMENT_ROWS, part1_active))
     attn_out = pl.create_tensor([LOCAL_ROWS, D], dtype=pl.BF16)
@@ -1027,14 +1060,21 @@ def prefill_attention_hca(
     cos_part0 = pl.slice(rope_cos_flat, [part0_rows, ROPE_DIM], [0, 0])
     sin_part0 = pl.slice(rope_sin_flat, [part0_rows, ROPE_DIM], [0, 0])
     attn_out_part0 = pl.slice(attn_out, [part0_rows, D], [0, 0])
-    part0_predecessor_valid = pl.read(overlay_active_lengths, [0, 0, 0])
-    if pl.read(predecessor_segments, [0]) < 0:
-        part0_predecessor_valid = pl.cast(0, pl.INT32)
-        if pl.read(history_slot_mapping, [0, TAIL_ROWS - 1]) >= 0:
-            part0_predecessor_valid = pl.cast(pl.min(TAIL_ROWS, pl.max(0, pl.read(segment_starts_t, [0]))), pl.INT32)
-    # This dense identity-mapped cache only needs rows visible to this part.
-    part0_last_position = pl.read(query_positions_flat, [part0_rows - 1])
-    part0_cmp_rows = pl.max(1, pl.min(HCA_MAX_COMPRESSED_ROWS, (part0_last_position + 1) // COMPRESS_RATIO))
+    if PREFILL_HOST_PLAN:
+        part0_predecessor_valid = cp_predecessor_tokens(request_length, my_rank, CP_SIZE, TAIL_ROWS)
+        if my_rank == 0:
+            part0_predecessor_valid = pl.cast(pl.min(TAIL_ROWS, request_start), pl.INT32)
+    else:
+        part0_predecessor_valid = pl.read(overlay_active_lengths, [0, 0, 0])
+        if pl.read(predecessor_segments, [0]) < 0:
+            part0_predecessor_valid = pl.cast(0, pl.INT32)
+            if pl.read(history_slot_mapping, [0, TAIL_ROWS - 1]) >= 0:
+                part0_predecessor_valid = pl.cast(pl.min(TAIL_ROWS, pl.max(0, request_start)), pl.INT32)
+    if PREFILL_HOST_PLAN:
+        part0_last_position = request_start + my_rank * pl.max(TAIL_ROWS, (request_length + NUM_SEGMENTS - 1) // NUM_SEGMENTS) + first_tokens - 1
+    else:
+        part0_last_position = pl.read(query_positions_flat, [part0_rows - 1])
+    part0_cmp_rows = pl.max(1, pl.min(cmp_capacity, (part0_last_position + 1) // COMPRESS_RATIO))
     part0_cmp_kv = pl.slice(attn_cmp_kv, [part0_cmp_rows, 1, 1, HEAD_DIM], [0, 0, 0, 0])
     part0_attn_tid = hca_attn(
         q_part0,
@@ -1061,14 +1101,19 @@ def prefill_attention_hca(
     cos_part1 = pl.slice(rope_cos_flat, [part1_rows, ROPE_DIM], [part1_row0, 0])
     sin_part1 = pl.slice(rope_sin_flat, [part1_rows, ROPE_DIM], [part1_row0, 0])
     attn_out_part1 = pl.slice(attn_out, [part1_rows, D], [part1_row0, 0])
-    part1_predecessor_valid = pl.read(overlay_active_lengths, [1, 0, 0])
-    if pl.read(predecessor_segments, [1]) < 0:
-        part1_predecessor_valid = pl.cast(0, pl.INT32)
-        if pl.read(history_slot_mapping, [1, TAIL_ROWS - 1]) >= 0:
-            part1_predecessor_valid = pl.cast(pl.min(TAIL_ROWS, pl.max(0, pl.read(segment_starts_t, [0]))), pl.INT32)
-    # This dense identity-mapped cache only needs rows visible to this part.
-    part1_last_position = pl.read(query_positions_flat, [part1_row0 + part1_rows - 1])
-    part1_cmp_rows = pl.max(1, pl.min(HCA_MAX_COMPRESSED_ROWS, (part1_last_position + 1) // COMPRESS_RATIO))
+    if PREFILL_HOST_PLAN:
+        part1_predecessor_valid = cp_predecessor_tokens(request_length, NUM_SEGMENTS - 1 - my_rank, CP_SIZE, TAIL_ROWS)
+    else:
+        part1_predecessor_valid = pl.read(overlay_active_lengths, [1, 0, 0])
+        if pl.read(predecessor_segments, [1]) < 0:
+            part1_predecessor_valid = pl.cast(0, pl.INT32)
+            if pl.read(history_slot_mapping, [1, TAIL_ROWS - 1]) >= 0:
+                part1_predecessor_valid = pl.cast(pl.min(TAIL_ROWS, pl.max(0, request_start)), pl.INT32)
+    if PREFILL_HOST_PLAN:
+        part1_last_position = request_start + (NUM_SEGMENTS - 1 - my_rank) * pl.max(TAIL_ROWS, (request_length + NUM_SEGMENTS - 1) // NUM_SEGMENTS) + second_tokens - 1
+    else:
+        part1_last_position = pl.read(query_positions_flat, [part1_row0 + part1_rows - 1])
+    part1_cmp_rows = pl.max(1, pl.min(cmp_capacity, (part1_last_position + 1) // COMPRESS_RATIO))
     part1_cmp_kv = pl.slice(attn_cmp_kv, [part1_cmp_rows, 1, 1, HEAD_DIM], [0, 0, 0, 0])
     attention_done_tid = hca_attn(
         q_part1,
@@ -1092,12 +1137,16 @@ def prefill_attention_hca(
         post_tile = pl.slice(post, [TAIL_ROWS, HC_MULT], [row0, 0])
         comb_tile = pl.slice(comb, [TAIL_ROWS, HC_MULT * HC_MULT], [row0, 0])
         residual_tile = pl.slice(x_flat, [TAIL_ROWS, HC_MULT, D], [row0, 0, 0])
-        active = pl.read(overlay_active_lengths, [tile // MAX_SEGMENT_TILES, tile % MAX_SEGMENT_TILES, 1])
+        if PREFILL_HOST_PLAN:
+            active = cp_tile_tokens(first_tokens, second_tokens, tile // MAX_SEGMENT_TILES, tile % MAX_SEGMENT_TILES, TAIL_ROWS)
+        else:
+            active = pl.read(overlay_active_lengths, [tile // MAX_SEGMENT_TILES, tile % MAX_SEGMENT_TILES, 1])
         attn_out_tile = pl.slice(attn_out, [TAIL_ROWS, D], [row0, 0])
         y_tile = pl.create_tensor([TAIL_ROWS, HC_MULT, D], dtype=pl.FP32)
         hc_post_prefill(attn_out_tile, residual_tile, post_tile, comb_tile, y_tile, active)
         x_out_flat[row0 : row0 + TAIL_ROWS, 0:HC_MULT, 0:D] = y_tile
 
+    # Publish both output readiness and all communication/cache commits.
     with pl.at(
         level=pl.Level.CORE_GROUP,
         name_hint="cp_hca_rank_complete",
@@ -1165,16 +1214,20 @@ def prefill_cp_hca_rank(
     wo_a: pl.Tensor[[O_GROUPS, O_LORA, O_GROUP_IN], pl.BF16, pl.NZ],
     wo_b: pl.Tensor[[O_GROUPS, D, O_LORA], pl.INT8, pl.NZ],
     wo_b_scale: pl.Tensor[[D], pl.FP32],
-    cache_owner_rank_t: pl.Tensor[[1], pl.INT32],
     compress_state: pl.InOut[pl.Tensor[[HCA_STATE_BLOCKS_DYN, HCA_STATE_BLOCK_SIZE, COMPRESS_STATE_DIM], pl.FP32]],
     kv_cache: pl.InOut[pl.Tensor[[RAW_BLOCKS_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     cmp_kv: pl.InOut[pl.Tensor[[CP_CMP_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     x_out: pl.Out[pl.Tensor[[LOCAL_PARTS, MAX_SEGMENT_TILES, TAIL_ROWS, HC_MULT, D], pl.FP32]],
+    cache_owner_rank: pl.Scalar[pl.INT32],
     my_rank: pl.Scalar[pl.INT32],
+    request_length: pl.Scalar[pl.INT32],
+    request_start: pl.Scalar[pl.INT32],
 ) -> None:
     """Standalone CP-HCA rank child. Delegates to the inline core so the
     standalone test preserves the original @pl.jit entry point."""
     completion_token = pl.create_tensor([NUM_LOCAL_TILES, 1, 8], dtype=pl.FP32)
+    q_workspace = pl.create_tensor([Q_WORKSPACE_ROWS, H, HEAD_DIM], dtype=pl.BF16)
+    hidden_workspace = pl.create_tensor([HIDDEN_WORKSPACE_ROWS, D], dtype=pl.BF16)
     prefill_attention_hca(
         x_hc,
         hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_w,
@@ -1197,8 +1250,9 @@ def prefill_cp_hca_rank(
         state_window, state_meta_window,
         compact_ready, compact_consumed,
         attn_sink, wo_a, wo_b, wo_b_scale,
-        x_out, completion_token, pl.read(cache_owner_rank_t, [0]), my_rank,
+        x_out, completion_token, q_workspace, hidden_workspace, cache_owner_rank, my_rank,
         pl.cast(0, pl.INT32), pl.cast(0, pl.INT32),
+        request_length, request_start, HCA_CONTEXT_ROWS,
     )
 
 
@@ -1247,7 +1301,6 @@ def prefill_cp_hca_test(
     final_win_seg_src: pl.Tensor[[TAIL_ROWS], pl.INT32],
     final_win_row_src: pl.Tensor[[TAIL_ROWS], pl.INT32],
     final_slot_mapping: pl.Tensor[[TAIL_ROWS], pl.INT32],
-    cache_owner_rank_t: pl.Tensor[[CP_SIZE, 1], pl.INT32],
     attn_sink: pl.Tensor[[H], pl.FP32],
     wo_a: pl.Tensor[[O_GROUPS, O_LORA, O_GROUP_IN], pl.BF16],
     wo_b: pl.Tensor[[O_GROUPS, D, O_LORA], pl.INT8],
@@ -1256,6 +1309,9 @@ def prefill_cp_hca_test(
     kv_cache: pl.InOut[pl.Tensor[[CP_SIZE, RAW_BLOCKS_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     cmp_kv: pl.InOut[pl.Tensor[[CP_SIZE, CP_CMP_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     x_out: pl.Out[pl.Tensor[[CP_SIZE, LOCAL_PARTS, MAX_SEGMENT_TILES, TAIL_ROWS, HC_MULT, D], pl.FP32]],
+    cache_owner_rank: pl.Scalar[pl.INT32],
+    request_length: pl.Scalar[pl.INT32],
+    request_start: pl.Scalar[pl.INT32],
 ):
     hidden_tail_buf = pld.alloc_window_buffer([CP_TAIL_WINDOW_ROWS, D], dtype=pl.BF16)
     tail_ready_buf = pld.alloc_window_buffer([CP_SIZE, 1], dtype=pl.INT32)
@@ -1313,12 +1369,12 @@ def prefill_cp_hca_test(
             compact_ready, compact_consumed,
             attn_sink,
             wo_a, wo_b, wo_b_scale,
-            cache_owner_rank_t[rank],
             compress_state[rank],
             kv_cache[rank],
             cmp_kv[rank],
             x_out[rank],
-            rank,
+            cache_owner_rank,
+            rank, request_length, request_start,
             device=rank,
         )
 
@@ -1355,7 +1411,7 @@ def order_specs(entry, specs):
 def build_cp_tensor_specs(cp_size: int = CP_SIZE, *, num_tokens: int | None = None, prefix: int = 0):
     """Build the canonical CP-HCA fixture."""
     import torch
-    from golden import TensorSpec
+    from golden import ScalarSpec, TensorSpec
 
     if cp_size != CP_SIZE:
         raise ValueError(f"runtime cp_size={cp_size} does not match static CP_SIZE={CP_SIZE}")
@@ -1523,7 +1579,9 @@ def build_cp_tensor_specs(cp_size: int = CP_SIZE, *, num_tokens: int | None = No
         "owners": metadata["owner_segments"].tolist(),
         "final_segment": int(metadata["final_segment"]),
     }
-    specs.append(TensorSpec("cache_owner_rank_t", [cp_size, 1], torch.int32, init_value=0))
+    specs.append(ScalarSpec("cache_owner_rank", torch.int32, 0))
+    specs.append(ScalarSpec("request_length", torch.int32, int(metadata["segment_lengths"].sum())))
+    specs.append(ScalarSpec("request_start", torch.int32, prefix))
     return order_specs(prefill_cp_hca_test, specs)
 
 
@@ -1531,7 +1589,7 @@ def _visible_cmp_indices(positions):
     """Compressed slots [0, visible) each query attends, -1 padded; HCA has no top-k pruning."""
     import torch
 
-    visible = ((positions.to(torch.int64) + 1) // COMPRESS_RATIO).clamp(min=0, max=HCA_MAX_COMPRESSED_ROWS)
+    visible = ((positions.to(torch.int64) + 1) // COMPRESS_RATIO).clamp(min=0, max=HCA_CONTEXT_ROWS)
     width = max(1, int(visible.max().item()))
     slots = torch.arange(width, dtype=torch.int64).unsqueeze(0)
     return torch.where(slots < visible.unsqueeze(1), slots, torch.full_like(slots, -1)).to(torch.int32)
@@ -1545,7 +1603,7 @@ def golden_prefill_cp_hca(tensors):
     if ctx is None:
         raise RuntimeError("CP-HCA golden context was not installed")
     cp_size = ctx["cp_size"]
-    cache_owner = int(tensors["cache_owner_rank_t"][0, 0])
+    cache_owner = int(tensors["cache_owner_rank"])
     lengths = ctx["lengths"]
     owners = ctx["owners"]
 
@@ -1795,7 +1853,7 @@ def golden_prefill_cp_hca(tensors):
             raw_result[:, destination] = logical_kv[segment, source_row]
 
     for receiver in range(cp_size):
-        if receiver == int(tensors["cache_owner_rank_t"][receiver, 0]):
+        if receiver == cache_owner:
             tensors["compress_state"][receiver] = state_result[receiver]
             tensors["cmp_kv"][receiver] = cmp_result[receiver]
             tensors["kv_cache"][receiver] = raw_result.view_as(tensors["kv_cache"])[receiver]

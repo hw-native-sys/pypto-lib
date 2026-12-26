@@ -228,6 +228,8 @@ def _copy_field(
     tiling: pl.constexpr,
     batch: pl.constexpr,
 ) -> pl.Scalar[pl.TASK_ID]:
+    # W2 and W1 have equal element counts but opposite matrix extents.
+    expert_elements = rows * cols
     # tiling = (tile_elements, blocks, tiles_per_block).
     # W1 and W2 have equal storage sizes but transposed shapes. Specialize on
     # both dimensions before flattening so their input signatures stay distinct.

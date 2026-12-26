@@ -12,6 +12,7 @@
 from math import gcd
 
 import pypto.language as pl
+from pypto import passes
 
 from config import (
     FLASH as M,
@@ -100,6 +101,9 @@ assert SCORE_AIV_LANES * TOPK_HALF_TILE == TOPK_LEAF_TILE, "a single-leaf AIV la
 
 # score cube/vector handshake
 SCORE_TRANSFER_SLOTS = 3   # GM ring depth, in stack pairs
+# HBG records the launch before KERNEL replay updates the device lengths.
+_compile_context = passes.PassContext.current()
+FIXED_SCORE_GRAPH = _compile_context is not None and _compile_context.get_runtime() == passes.RuntimeKind.HOST_BUILD_GRAPH
 SCORE_READY_EVENT = 0
 SCORE_DONE_EVENT = 1
 
@@ -392,138 +396,145 @@ def indexer(
         # Multi-leaf: one task per SCORE_TASK_LEAVES of the batch's longest visible leaf count per query. A
         # task's two AIV lanes split the query's leaves into contiguous runs; the AIC loop scores both lanes'
         # stacks into a GM ring, and a lane reduces its stacks and sorts each finished leaf into its pair row.
-        for bi, (max_kv_len,) in pl.range(B, init_values=(0,)):
-            max_kv_len = pl.yield_(pl.max(max_kv_len, pl.read(kv_seq_lens, [bi])))
-        max_visible = pl.min(max_kv_len // COMPRESS_RATIO, score_rows)
+        # Reserve all bounded leaves; each device task masks rows using its
+        # request's current kv_seq_lens. The graph stays valid across replay.
+        max_visible = score_rows
+        if not FIXED_SCORE_GRAPH:
+            for bi, (max_kv_len,) in pl.range(B, init_values=(0,)):
+                max_kv_len = pl.yield_(pl.max(max_kv_len, pl.read(kv_seq_lens, [bi])))
+            max_visible = pl.min(max_kv_len // COMPRESS_RATIO, score_rows)
         active_leaves = pl.max((max_visible + TOPK_LEAF_TILE - 1) // TOPK_LEAF_TILE, 1)
         query_tasks = (active_leaves + SCORE_TASK_LEAVES - 1) // SCORE_TASK_LEAVES
         query_lanes = query_tasks * SCORE_AIV_LANES
         leaf_tasks = T * query_tasks
+        clusters = pl.min(pl.system.available_cluster_count(), pl.system.available_aiv_count() // SCORE_AIV_LANES)
+        leaf_workers = pl.max(1, pl.min(leaf_tasks, clusters))
         leaf_rows = T * topk_leaves
         leaf_pairs = pl.create_tensor([leaf_rows, TOPK_PAIR_WIDTH], dtype=pl.FP32)
-        leaf_transfer_rows = leaf_tasks * SCORE_TRANSFER_SLOTS * SCORE_AIV_LANES * SCORE_STACK_TILE
+        leaf_transfer_rows = leaf_workers * SCORE_TRANSFER_SLOTS * SCORE_AIV_LANES * SCORE_STACK_TILE
         leaf_acc_transfer = pl.create_tensor([leaf_transfer_rows, IDX_N_HEADS], dtype=pl.INT32)
         leaf_ffts_workspace = pl.create_tensor([256], dtype=pl.INT64)
-        with pl.spmd(leaf_tasks, name_hint="score_topk_leaf", allow_early_resolve=True) as leaf_tid:
-            task_item = pl.tile.get_block_idx()
-            pl.system.set_ffts(leaf_ffts_workspace)
-            leaf_t = task_item // query_tasks
-            task_g = task_item - leaf_t * query_tasks
-            leaf_b = leaf_t // S
-            leaf_s = leaf_t - leaf_b * S
-            leaf_cache_len = pl.read(kv_seq_lens, [leaf_b]) // COMPRESS_RATIO
-            leaf_pos = pl.read(position_ids, [leaf_b, leaf_s])
-            leaf_visible = pl.min(pl.min(leaf_cache_len, (leaf_pos + 1) // COMPRESS_RATIO), score_rows)
-            leaf_cblk = (leaf_visible + REDUCE_TILE - 1) // REDUCE_TILE
-            leaf_sblk = (leaf_cblk + SCORE_STACK_PAGES - 1) // SCORE_STACK_PAGES
-            query_leaves = (leaf_visible + TOPK_LEAF_TILE - 1) // TOPK_LEAF_TILE
-            lane_base = query_leaves // query_lanes
-            lane_extra = query_leaves - lane_base * query_lanes
-            lane0 = task_g * SCORE_AIV_LANES
-            lane0_leaf0 = lane0 * lane_base + pl.min(lane0, lane_extra)
-            lane0_leaves = lane_base + pl.min(pl.max(lane_extra - lane0, 0), 1)
-            lane0_stacks = pl.max(pl.min(leaf_sblk - lane0_leaf0 * LEAF_STACKS, lane0_leaves * LEAF_STACKS), 0)
-            lane1 = lane0 + 1
-            lane1_leaf0 = lane1 * lane_base + pl.min(lane1, lane_extra)
-            lane1_leaves = lane_base + pl.min(pl.max(lane_extra - lane1, 0), 1)
-            lane1_stacks = pl.max(pl.min(leaf_sblk - lane1_leaf0 * LEAF_STACKS, lane1_leaves * LEAF_STACKS), 0)
-            task_iters = pl.max(lane0_stacks, lane1_stacks)
-            leaf_qb = leaf_b * S * IDX_N_HEADS
-            leaf_tb = leaf_b * S
-            task_slot_base = task_item * SCORE_TRANSFER_SLOTS * SCORE_AIV_LANES * SCORE_STACK_TILE
-
-            qr_full = qr_hadamard_i8[leaf_qb + leaf_s * IDX_N_HEADS : leaf_qb + (leaf_s + 1) * IDX_N_HEADS, 0 : IDX_HEAD_DIM]
-            for mm_it in pl.range(task_iters):
-                if mm_it >= SCORE_TRANSFER_SLOTS:
-                    pl.system.sync_wait(SCORE_DONE_EVENT, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIC)
-                for mm_lane in pl.unroll(SCORE_AIV_LANES):
-                    mm_leaf0 = lane0_leaf0 + mm_lane * (lane1_leaf0 - lane0_leaf0)
-                    mm_stacks = lane0_stacks + mm_lane * (lane1_stacks - lane0_stacks)
-                    if mm_it < mm_stacks:
-                        mm_sb = mm_leaf0 * LEAF_STACKS + mm_it
-                        lf_kv_i8_mat = pl.create_l1([SCORE_STACK_TILE, IDX_HEAD_DIM], pl.INT8)
-                        for lf_p in pl.unroll(SCORE_STACK_PAGES):
-                            lf_cb = pl.min(mm_sb * SCORE_STACK_PAGES + lf_p, leaf_cblk - 1)
-                            lf_idx_blk_id = pl.cast(pl.read(idx_block_table_flat, [leaf_b * idx_table_blocks + lf_cb]), pl.INDEX)
-                            lf_kv0 = lf_idx_blk_id * IDX_STORAGE_BLOCK_SIZE
-                            lf_kv_i8_mat = pl.gather_row(
-                                lf_kv_i8_mat, kv_cache_i8_flat,
-                                [lf_p * REDUCE_TILE, 0], [lf_kv0, 0], [REDUCE_TILE, IDX_HEAD_DIM],
-                            )
-                        lf_score_acc_red = pl.matmul(lf_kv_i8_mat, qr_full, out_dtype=pl.INT32, b_trans=True)
-                        mm_slot_row = task_slot_base + ((mm_it % SCORE_TRANSFER_SLOTS) * SCORE_AIV_LANES + mm_lane) * SCORE_STACK_TILE
-                        leaf_acc_transfer[mm_slot_row : mm_slot_row + SCORE_STACK_TILE, :] = lf_score_acc_red
-                pl.system.sync_set(SCORE_READY_EVENT, pipe=pl.PipeType.FIX, ffts_mode=2, core_type=pl.KernelType.AIC)
-            for drain_it in pl.range(pl.min(task_iters, SCORE_TRANSFER_SLOTS)):
-                pl.system.sync_wait(SCORE_DONE_EVENT, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIC)
-
-            for aiv_id in pl.split_aiv(SCORE_AIV_LANES, mode=pl.SplitMode.NONE):
+        with pl.spmd(leaf_workers, name_hint="score_topk_leaf", allow_early_resolve=True) as leaf_tid:
+            worker = pl.tile.get_block_idx()
+            for task_item in pl.range(worker, leaf_tasks, leaf_workers):
                 pl.system.set_ffts(leaf_ffts_workspace)
-                lane_leaf0 = lane0_leaf0 + aiv_id * (lane1_leaf0 - lane0_leaf0)
-                lane_stacks = lane0_stacks + aiv_id * (lane1_stacks - lane0_stacks)
-                lf_row = leaf_tb + leaf_s
-                lf_qh_scale_s = pl.load(
-                    qr_hadamard_scale_dq, [lf_row, 0], [1, IDX_N_HEADS], target_memory=pl.MemorySpace.Vec,
-                )
-                lf_weights_row_s = pl.load(weights, [lf_row, 0], [1, IDX_N_HEADS], target_memory=pl.MemorySpace.Vec)
-                # relu(x * qh_scale) * weights == relu(x) * (qh_scale * weights), qh_scale > 0
-                lf_head_coef_s = pl.mul(lf_qh_scale_s, lf_weights_row_s)
-                lf_score_reduce_tmp = pl.create_tile(
-                    [SCORE_STACK_TILE, IDX_N_HEADS], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec,
-                )
-                for red_it in pl.range(task_iters):
-                    pl.system.sync_wait(SCORE_READY_EVENT, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
-                    red_sb = lane_leaf0 * LEAF_STACKS + red_it
-                    if red_it < lane_stacks:
-                        red_slot_row = task_slot_base + ((red_it % SCORE_TRANSFER_SLOTS) * SCORE_AIV_LANES + aiv_id) * SCORE_STACK_TILE
-                        lf_score_acc_vec = pl.load(
-                            leaf_acc_transfer, [red_slot_row, 0], [SCORE_STACK_TILE, IDX_N_HEADS],
-                            target_memory=pl.MemorySpace.Vec,
-                        )
-                        lf_kv_dq_vec = pl.create_tile(
-                            [SCORE_STACK_TILE, 1], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec,
-                        )
-                        for lf_p in pl.unroll(SCORE_STACK_PAGES):
-                            lf_red_cb = pl.min(red_sb * SCORE_STACK_PAGES + lf_p, leaf_cblk - 1)
-                            lf_red_blk_id = pl.cast(pl.read(idx_block_table_flat, [leaf_b * idx_table_blocks + lf_red_cb]), pl.INDEX)
-                            lf_red_kv0 = lf_red_blk_id * IDX_STORAGE_BLOCK_SIZE
-                            # paged per-position dequant scale
-                            lf_kv_dq_vec = pl.gather_row(
-                                lf_kv_dq_vec, kv_scale_flat,
-                                [lf_p * REDUCE_TILE, 0], [lf_red_kv0, 0], [REDUCE_TILE, 1],
-                            )
-                        lf_score_tile_vec = pl.cast(lf_score_acc_vec, target_type=pl.FP32, mode="none")
-                        lf_relu_score_vec = pl.maximum(lf_score_tile_vec, 0.0)
-                        lf_weighted_score_vec = pl.col_expand_mul(lf_relu_score_vec, lf_head_coef_s)
-                        # per-position dequant lf_kv_dq_vec applied after the head-sum
-                        lf_head_sum = pl.row_sum(lf_weighted_score_vec, lf_score_reduce_tmp)
-                        lf_weighted_score_row = pl.mul(lf_head_sum, lf_kv_dq_vec)
-                        lf_weighted_score_s = pl.reshape(lf_weighted_score_row, [1, SCORE_STACK_TILE])
-                        pl.store(lf_weighted_score_s, [leaf_t, red_sb * SCORE_STACK_TILE], score)
-                    pl.system.sync_set(SCORE_DONE_EVENT, pipe=pl.PipeType.MTE3, ffts_mode=2, core_type=pl.KernelType.AIV)
+                leaf_t = task_item // query_tasks
+                task_g = task_item - leaf_t * query_tasks
+                leaf_b = leaf_t // S
+                leaf_s = leaf_t - leaf_b * S
+                leaf_cache_len = pl.read(kv_seq_lens, [leaf_b]) // COMPRESS_RATIO
+                leaf_pos = pl.read(position_ids, [leaf_b, leaf_s])
+                leaf_visible = pl.min(pl.min(leaf_cache_len, (leaf_pos + 1) // COMPRESS_RATIO), score_rows)
+                leaf_cblk = (leaf_visible + REDUCE_TILE - 1) // REDUCE_TILE
+                leaf_sblk = (leaf_cblk + SCORE_STACK_PAGES - 1) // SCORE_STACK_PAGES
+                query_leaves = (leaf_visible + TOPK_LEAF_TILE - 1) // TOPK_LEAF_TILE
+                lane_base = query_leaves // query_lanes
+                lane_extra = query_leaves - lane_base * query_lanes
+                lane0 = task_g * SCORE_AIV_LANES
+                lane0_leaf0 = lane0 * lane_base + pl.min(lane0, lane_extra)
+                lane0_leaves = lane_base + pl.min(pl.max(lane_extra - lane0, 0), 1)
+                lane0_stacks = pl.max(pl.min(leaf_sblk - lane0_leaf0 * LEAF_STACKS, lane0_leaves * LEAF_STACKS), 0)
+                lane1 = lane0 + 1
+                lane1_leaf0 = lane1 * lane_base + pl.min(lane1, lane_extra)
+                lane1_leaves = lane_base + pl.min(pl.max(lane_extra - lane1, 0), 1)
+                lane1_stacks = pl.max(pl.min(leaf_sblk - lane1_leaf0 * LEAF_STACKS, lane1_leaves * LEAF_STACKS), 0)
+                task_iters = pl.max(lane0_stacks, lane1_stacks)
+                leaf_qb = leaf_b * S * IDX_N_HEADS
+                leaf_tb = leaf_b * S
+                task_slot_base = worker * SCORE_TRANSFER_SLOTS * SCORE_AIV_LANES * SCORE_STACK_TILE
 
-                    if red_it < lane_stacks:
-                        # 0 once red_it closes a leaf or the lane's last stack
-                        leaf_boundary = pl.min((red_it + 1) % LEAF_STACKS, lane_stacks - red_it - 1)
-                        if leaf_boundary == 0:
-                            leaf0 = (red_sb // LEAF_STACKS) * TOPK_LEAF_TILE
-                            leaf_valid = pl.min(TOPK_LEAF_TILE, leaf_visible - leaf0)
-                            leaf_score_raw = score[leaf_t : leaf_t + 1, leaf0 : leaf0 + TOPK_LEAF_TILE]
-                            leaf_score_valid = pl.set_validshape(leaf_score_raw, 1, leaf_valid)
-                            leaf_score = pl.fillpad(leaf_score_valid, pad_value=pl.PadValue.min)
-                            leaf_neg_inf = pl.full([1, TOPK_LEAF_TILE], dtype=pl.FP32, value=FP32_NEG_INF)
-                            leaf_score = pl.maximum(leaf_score, leaf_neg_inf)
-                            leaf_idx_base = pl.arange(0, [1, TOPK_LEAF_TILE], dtype=pl.INT32)
-                            leaf_idx_i32 = pl.add(leaf_idx_base, pl.cast(leaf0, pl.INT32))
-                            leaf_sorted = pl.sort32(leaf_score, pl.reinterpret_view(leaf_idx_i32, pl.UINT32))
-                            leaf_sorted = pl.mrgsort(leaf_sorted, block_len=64)
-                            leaf_sorted = pl.mrgsort(leaf_sorted, block_len=256)
-                            leaf_sorted = pl.mrgsort(leaf_sorted, block_len=1024)
-                            leaf_half0 = leaf_sorted[:, 0:TOPK_PAIR_WIDTH]
-                            leaf_half1 = leaf_sorted[:, TOPK_HALF_PAIR_OFFSET : TOPK_HALF_PAIR_OFFSET + TOPK_PAIR_WIDTH]
-                            leaf_merged = pl.mrgsort(leaf_half0, leaf_half1)
-                            leaf_row = leaf_t * topk_leaves + red_sb // LEAF_STACKS
-                            leaf_pairs[leaf_row : leaf_row + 1, 0:TOPK_PAIR_WIDTH] = leaf_merged[:, 0:TOPK_PAIR_WIDTH]
+                qr_full = qr_hadamard_i8[leaf_qb + leaf_s * IDX_N_HEADS : leaf_qb + (leaf_s + 1) * IDX_N_HEADS, 0 : IDX_HEAD_DIM]
+                for mm_it in pl.range(task_iters):
+                    if mm_it >= SCORE_TRANSFER_SLOTS:
+                        pl.system.sync_wait(SCORE_DONE_EVENT, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIC)
+                    for mm_lane in pl.unroll(SCORE_AIV_LANES):
+                        mm_leaf0 = lane0_leaf0 + mm_lane * (lane1_leaf0 - lane0_leaf0)
+                        mm_stacks = lane0_stacks + mm_lane * (lane1_stacks - lane0_stacks)
+                        if mm_it < mm_stacks:
+                            mm_sb = mm_leaf0 * LEAF_STACKS + mm_it
+                            lf_kv_i8_mat = pl.create_l1([SCORE_STACK_TILE, IDX_HEAD_DIM], pl.INT8)
+                            for lf_p in pl.unroll(SCORE_STACK_PAGES):
+                                lf_cb = pl.min(mm_sb * SCORE_STACK_PAGES + lf_p, leaf_cblk - 1)
+                                lf_idx_blk_id = pl.cast(pl.read(idx_block_table_flat, [leaf_b * idx_table_blocks + lf_cb]), pl.INDEX)
+                                lf_kv0 = lf_idx_blk_id * IDX_STORAGE_BLOCK_SIZE
+                                lf_kv_i8_mat = pl.gather_row(
+                                    lf_kv_i8_mat, kv_cache_i8_flat,
+                                    [lf_p * REDUCE_TILE, 0], [lf_kv0, 0], [REDUCE_TILE, IDX_HEAD_DIM],
+                                )
+                            lf_score_acc_red = pl.matmul(lf_kv_i8_mat, qr_full, out_dtype=pl.INT32, b_trans=True)
+                            mm_slot_row = task_slot_base + ((mm_it % SCORE_TRANSFER_SLOTS) * SCORE_AIV_LANES + mm_lane) * SCORE_STACK_TILE
+                            leaf_acc_transfer[mm_slot_row : mm_slot_row + SCORE_STACK_TILE, :] = lf_score_acc_red
+                    pl.system.sync_set(SCORE_READY_EVENT, pipe=pl.PipeType.FIX, ffts_mode=2, core_type=pl.KernelType.AIC)
+                for drain_it in pl.range(pl.min(task_iters, SCORE_TRANSFER_SLOTS)):
+                    pl.system.sync_wait(SCORE_DONE_EVENT, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIC)
+
+                for aiv_id in pl.split_aiv(SCORE_AIV_LANES, mode=pl.SplitMode.NONE):
+                    pl.system.set_ffts(leaf_ffts_workspace)
+                    lane_leaf0 = lane0_leaf0 + aiv_id * (lane1_leaf0 - lane0_leaf0)
+                    lane_stacks = lane0_stacks + aiv_id * (lane1_stacks - lane0_stacks)
+                    lf_row = leaf_tb + leaf_s
+                    lf_qh_scale_s = pl.load(
+                        qr_hadamard_scale_dq, [lf_row, 0], [1, IDX_N_HEADS], target_memory=pl.MemorySpace.Vec,
+                    )
+                    lf_weights_row_s = pl.load(weights, [lf_row, 0], [1, IDX_N_HEADS], target_memory=pl.MemorySpace.Vec)
+                    # relu(x * qh_scale) * weights == relu(x) * (qh_scale * weights), qh_scale > 0
+                    lf_head_coef_s = pl.mul(lf_qh_scale_s, lf_weights_row_s)
+                    lf_score_reduce_tmp = pl.create_tile(
+                        [SCORE_STACK_TILE, IDX_N_HEADS], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec,
+                    )
+                    for red_it in pl.range(task_iters):
+                        pl.system.sync_wait(SCORE_READY_EVENT, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
+                        red_sb = lane_leaf0 * LEAF_STACKS + red_it
+                        if red_it < lane_stacks:
+                            red_slot_row = task_slot_base + ((red_it % SCORE_TRANSFER_SLOTS) * SCORE_AIV_LANES + aiv_id) * SCORE_STACK_TILE
+                            lf_score_acc_vec = pl.load(
+                                leaf_acc_transfer, [red_slot_row, 0], [SCORE_STACK_TILE, IDX_N_HEADS],
+                                target_memory=pl.MemorySpace.Vec,
+                            )
+                            lf_kv_dq_vec = pl.create_tile(
+                                [SCORE_STACK_TILE, 1], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec,
+                            )
+                            for lf_p in pl.unroll(SCORE_STACK_PAGES):
+                                lf_red_cb = pl.min(red_sb * SCORE_STACK_PAGES + lf_p, leaf_cblk - 1)
+                                lf_red_blk_id = pl.cast(pl.read(idx_block_table_flat, [leaf_b * idx_table_blocks + lf_red_cb]), pl.INDEX)
+                                lf_red_kv0 = lf_red_blk_id * IDX_STORAGE_BLOCK_SIZE
+                                # paged per-position dequant scale
+                                lf_kv_dq_vec = pl.gather_row(
+                                    lf_kv_dq_vec, kv_scale_flat,
+                                    [lf_p * REDUCE_TILE, 0], [lf_red_kv0, 0], [REDUCE_TILE, 1],
+                                )
+                            lf_score_tile_vec = pl.cast(lf_score_acc_vec, target_type=pl.FP32, mode="none")
+                            lf_relu_score_vec = pl.maximum(lf_score_tile_vec, 0.0)
+                            lf_weighted_score_vec = pl.col_expand_mul(lf_relu_score_vec, lf_head_coef_s)
+                            # per-position dequant lf_kv_dq_vec applied after the head-sum
+                            lf_head_sum = pl.row_sum(lf_weighted_score_vec, lf_score_reduce_tmp)
+                            lf_weighted_score_row = pl.mul(lf_head_sum, lf_kv_dq_vec)
+                            lf_weighted_score_s = pl.reshape(lf_weighted_score_row, [1, SCORE_STACK_TILE])
+                            pl.store(lf_weighted_score_s, [leaf_t, red_sb * SCORE_STACK_TILE], score)
+                        pl.system.sync_set(SCORE_DONE_EVENT, pipe=pl.PipeType.MTE3, ffts_mode=2, core_type=pl.KernelType.AIV)
+
+                        if red_it < lane_stacks:
+                            # 0 once red_it closes a leaf or the lane's last stack
+                            leaf_boundary = pl.min((red_it + 1) % LEAF_STACKS, lane_stacks - red_it - 1)
+                            if leaf_boundary == 0:
+                                leaf0 = (red_sb // LEAF_STACKS) * TOPK_LEAF_TILE
+                                leaf_valid = pl.min(TOPK_LEAF_TILE, leaf_visible - leaf0)
+                                leaf_score_raw = score[leaf_t : leaf_t + 1, leaf0 : leaf0 + TOPK_LEAF_TILE]
+                                leaf_score_valid = pl.set_validshape(leaf_score_raw, 1, leaf_valid)
+                                leaf_score = pl.fillpad(leaf_score_valid, pad_value=pl.PadValue.min)
+                                leaf_neg_inf = pl.full([1, TOPK_LEAF_TILE], dtype=pl.FP32, value=FP32_NEG_INF)
+                                leaf_score = pl.maximum(leaf_score, leaf_neg_inf)
+                                leaf_idx_base = pl.arange(0, [1, TOPK_LEAF_TILE], dtype=pl.INT32)
+                                leaf_idx_i32 = pl.add(leaf_idx_base, pl.cast(leaf0, pl.INT32))
+                                leaf_sorted = pl.sort32(leaf_score, pl.reinterpret_view(leaf_idx_i32, pl.UINT32))
+                                leaf_sorted = pl.mrgsort(leaf_sorted, block_len=64)
+                                leaf_sorted = pl.mrgsort(leaf_sorted, block_len=256)
+                                leaf_sorted = pl.mrgsort(leaf_sorted, block_len=1024)
+                                leaf_half0 = leaf_sorted[:, 0:TOPK_PAIR_WIDTH]
+                                leaf_half1 = leaf_sorted[:, TOPK_HALF_PAIR_OFFSET : TOPK_HALF_PAIR_OFFSET + TOPK_PAIR_WIDTH]
+                                leaf_merged = pl.mrgsort(leaf_half0, leaf_half1)
+                                leaf_row = leaf_t * topk_leaves + red_sb // LEAF_STACKS
+                                leaf_pairs[leaf_row : leaf_row + 1, 0:TOPK_PAIR_WIDTH] = leaf_merged[:, 0:TOPK_PAIR_WIDTH]
 
         for merge_t in pl.spmd(T, name_hint="topk_merge", deps=[leaf_tid], allow_early_resolve=True):
             merge_invalid = pl.full([1, IDX_TOPK], dtype=pl.INT32, value=-1)
