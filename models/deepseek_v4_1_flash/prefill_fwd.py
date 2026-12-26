@@ -2737,6 +2737,61 @@ def validate_prefill_caches(
                 raise ValueError("C2A sources must share request slots within their separate state pools")
 
 
+def _encoder_dense_workspace(local, active, window, width, pair_rows):
+    """CP1 layout when Engram lookups overlap the earlier C2A score tiles."""
+    from engram import KV_OUT, PREFILL_PROJ_TILE, PROJ_M_TILE, ROW_SUMS
+    from utils import Q_WIDTH, _mx_bytes, heap_align, prefill_dense_width
+
+    # The last Engram layer can gather all blocks before the preceding attention
+    # completes. Only the last lookup block may need projection padding.
+    tail = min(active, (active + PREFILL_PROJ_TILE // 2 - 1) % PREFILL_PROJ_TILE + 1)
+    tile = min(PROJ_M_TILE, max(32, 1 << (tail - 1).bit_length()))
+    engram = heap_align(active * KV_OUT * 2) + heap_align(active * ROW_SUMS * 4)
+    engram += _mx_bytes(heap_align(active, tile), ENGRAM_K)
+
+    # SWA and Full publish independent window snapshots. Fused Reuse writes directly.
+    stop = M.engram_layer_ids[-1]
+    sources = sum(
+        ratio == 0 or layer in M.kv_source_layer_ids
+        for layer, ratio in enumerate(M.compress_ratios[:stop])
+    )
+    snapshots = sources * heap_align(active * HEAD_DIM * 2)
+
+    # HBG places Q after the independent BF16 score tiles. Q-B waits for scoring,
+    # so Index-K and packed Index-Q can occupy Q's range before Q-B writes it.
+    rows = heap_align(active, PREFILL_QKV_M_TILE)
+    projection = heap_align(heap_align(local, PREFILL_QKV_M_TILE) * (Q_LORA + HEAD_DIM) * 2)
+    query = _mx_bytes(rows, Q_LORA) + heap_align(rows * Q_WIDTH * 2)
+    scores = heap_align(active * prefill_dense_width(width) * 2)
+
+    # Q hidden, both outputs and both HC residuals span layers. The replay KV
+    # hidden and the C1A block pool belong to the later stage.
+    hidden = heap_align(local * (3 + 2 * HC_MULT) * D * 2)
+    indices = heap_align(local * (window + 2 * INDEX_TOPK) * 4)
+    # Two sets of HC coefficients and index ranges, plus the shared C2A metadata.
+    metadata = heap_align(2 * local * (MIX_HC + 3) * 4) + heap_align(C2A_META_PLANES * pair_rows * 4)
+    # A5 HBG reserves separate execution storage per recorded graph. MHC uses
+    # 3,200 bytes (3,456 for replay) and the final head uses 1,536 bytes.
+    mhc_calls = sum(layer not in M.engram_layer_ids for layer in M.index_source_layer_ids)
+    graphs = mhc_calls * heap_align(3456) + heap_align(1536)
+    return hidden + indices + metadata + graphs + snapshots + engram + projection + query + scores
+
+
+def _cp1_stage_maps(local, cache_rows, draft_count):
+    """Window writers and Draft metadata can run independently of encoder scoring."""
+    from utils import heap_align
+
+    # Both stages share their write maps across layers.
+    maps = heap_align(2 * local * 4) + heap_align(2 * cache_rows * 4)
+    if draft_count is not None:
+        # Row selection runs even when no Replay slot is live.
+        maps += 2 * heap_align(local * 4)
+        if draft_count > 0:
+            maps += heap_align(DSPARK_DRAFT_LAYERS * local * 8)
+            maps += 2 * heap_align(local * (ROPE_DIM // 2) * 4)
+    return maps
+
+
 def prefill_forward_ring_heap(specs):
     """Budget one shared KV buffer and the largest layer workspace across the forward."""
     from prefill_c1a_full import c1a_full_workspace
@@ -2750,6 +2805,10 @@ def prefill_forward_ring_heap(specs):
     kv_rows = by_name["history_slots"].shape[-1] + CAPACITY + by_name["main_slots"].shape[-1]
     kv = heap_align(kv_rows * HEAD_DIM * 2)
     keys = by_name["main_slots"].shape[-1]
+    # L20 gathers dense and sparse scales into one allocation alongside the shared Index-K payload.
+    shared_scales = heap_align(keys * 8)
+    extra_scales = shared_scales - heap_align(keys * 4)
+    shared_index = heap_align(keys * (INDEX_DIM // 2)) + shared_scales
     # The forward reshapes two 64-row cache units into each logical C1A page.
     c1a_width = prefill_max_row_keys(by_name, "c1a_index_block_table", page_rows=BLOCK_SIZE)
     c2a_width = prefill_max_row_keys(by_name, "c2a_index_block_table")
@@ -2758,10 +2817,6 @@ def prefill_forward_ring_heap(specs):
     window = by_name["window_indices"].shape[-1]
     hidden = heap_align((local * (3 + 2 * HC_MULT) + CAPACITY) * D * 2)
     indices = heap_align(local * (3 * window + 2 * INDEX_TOPK + INDEX_POOL_BLOCKS) * 4)
-    if CP_SIZE == 1:
-        # Both stages share their write maps across layers.
-        pages, rows = by_name["window_cache"].shape[-4:-2]
-        indices += heap_align(2 * CAPACITY * 4) + heap_align(2 * pages * rows * 4)
     replay = heap_align(local * MIX_HC * 4)
     if CP_SIZE > 1:
         # CP builds local RoPE row IDs for both stages. CP1 uses the supplied position_ids.
@@ -2769,19 +2824,35 @@ def prefill_forward_ring_heap(specs):
         projection_rows = heap_align(local, PREFILL_QKV_M_TILE)
         replay += heap_align(local * HC_MULT * D * 2)
         replay += heap_align(projection_rows * (D + D // 32))
+    draft_counts = None
     if "draft_context_slots" in by_name:
-        hidden += heap_align(local * (DSPARK_MAIN_IN * 2 + DSPARK_DRAFT_LAYERS * WINDOW_CACHE_BYTES))
+        draft = heap_align(local * (DSPARK_MAIN_IN * 2 + DSPARK_DRAFT_LAYERS * WINDOW_CACHE_BYTES))
+        if CP_SIZE == 1:
+            # The first capture of the Draft hidden state is in the Replay stage.
+            replay += draft
+            draft_counts = by_name["draft_num_tokens"].init_value.flatten().tolist()
+        else:
+            hidden += draft
     moe = heap_align(local * D * 2)
     if local != MOE_TOKENS:
         moe += 2 * heap_align(MOE_TOKENS * D * 2)
 
     # Each CP group shares one encoder/replay count pair. All layers share the same workspace.
+    encoder_peak = 0
     attention = 0
-    for encoder, decoder in by_name["counts"].init_value[::CP_SIZE].tolist():
+    for group, (encoder, decoder) in enumerate(by_name["counts"].init_value[::CP_SIZE].tolist()):
         enc = prefill_local_tokens(encoder)
         dec = prefill_local_tokens(decoder)
         c2a = c2a_full_workspace(local, CAPACITY, encoder, enc, keys, c2a_width, requests)
         swa_reuse = prefill_attention_peak(local, local, encoder, full_rows=enc)
+        maps = 0
+        if CP_SIZE == 1:
+            pages, rows = by_name["window_cache"].shape[-4:-2]
+            draft_count = min(dec, draft_counts[group]) if draft_counts is not None else None
+            maps = _cp1_stage_maps(local, pages * rows, draft_count)
+            if enc and c2a_width > INDEX_TOPK:
+                dense = _encoder_dense_workspace(local, enc, window, c2a_width, C2A_META_ROWS)
+                encoder_peak = max(encoder_peak, maps + dense)
 
         # Layer 20 publishes all encoder rows before C1A attends to the replay suffix.
         publish = heap_align(local * D * 2)
@@ -2792,9 +2863,35 @@ def prefill_forward_ring_heap(specs):
             # The forward slices the HC input to the live rows of each stage.
             swa_reuse = max(swa_reuse, reuse_projection_bytes(local, enc, enc))
             reuse = max(reuse, reuse_projection_bytes(local, dec, dec))
-        attention = max(attention, swa_reuse, c2a, replay + max(full, reindex, reuse))
-    peak = kv + hidden + indices + moe + attention
+        if dec:
+            # Full and Reindex each budget one scale layout. Only sparse scoring reads the keys after L20.
+            full += extra_scales
+            if keys > INDEX_TOPK:
+                reindex += extra_scales
+                reuse += shared_index
+        attention = max(attention, maps + max(swa_reuse, c2a, replay + max(full, reindex, reuse)))
+    peak = kv + max(encoder_peak, hidden + indices + moe + attention)
     return prefill_ring_heap(max(peak, SMOKE_RING_HEAP_BYTES))
+
+
+def _check_encoder_heap():
+    """Check adjacent A5 HBG heap boundaries without constructing long-context caches."""
+    from utils import GIB, heap_align, prefill_ring_heap
+
+    # One CP1 request with a full history window and the default 16 request slots.
+    for capacity, active, length, draft_count, gib in (
+        (4096, 4096, 636928, 140, 4), (4096, 4096, 637056, 140, 8),
+        (4096, 3200, 796672, 140, 4), (4096, 3200, 796800, 140, 8),
+        (4096, 3200, 796800, 0, 4), (4096, 3200, 796800, None, 4),
+        (8192, 8192, 708096, 140, 8), (8192, 8192, 708224, 140, 16),
+    ):
+        pairs = heap_align((capacity + 16) // 2, 8)
+        kv = heap_align((127 + capacity + length) * HEAD_DIM * 2)
+        dense = _encoder_dense_workspace(capacity, active, 128, length // 2, pairs)
+        maps = _cp1_stage_maps(capacity, length + BLOCK_SIZE, draft_count)
+        heap = prefill_ring_heap(kv + maps + dense)
+        if heap != (gib * GIB,) * 4:
+            raise AssertionError(f"CP1 capacity {capacity}, {active} active, length {length}: got {heap}")
 
 
 if __name__ == "__main__":
@@ -2887,5 +2984,6 @@ if __name__ == "__main__":
         print("[FWD] Target SWA cache, selected logits and drafter context KV passed.", flush=True)
         if CP_SIZE == 1 and CAPACITY == BLOCK_SIZE and PREFILL_REQUEST_CAPACITY >= 2 and args.query_lens is None and args.start_pos is None:
             _check_chunk_history_layout()
+            _check_encoder_heap()
     if not result.passed:
         raise SystemExit(result.error or 1)

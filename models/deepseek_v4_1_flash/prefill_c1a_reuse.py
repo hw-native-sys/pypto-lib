@@ -606,37 +606,74 @@ def l3_prefill_c1a_reuse_cp(
         )
 
 
-def reuse_projection_bytes(capacity, hc_rows, active):
-    """Peak simultaneous FP8 payload, HC/QKV scratch and BF16 query for CP1."""
+def _reuse_projection_buffers(capacity, hc_rows, active):
+    """FP8 payload, shared HC/QKV scratch and BF16 query of the fused CP1 task."""
     from utils import heap_align
 
-    if not hc_rows:
-        return 0
     payload = heap_align(capacity, PREFILL_QKV_M_TILE) * D
     scratch = heap_align(hc_rows, PREFILL_QKV_M_TILE) * (D // 64 + Q_LORA + HEAD_DIM) * 2
     query = max(heap_align(active, PREFILL_QKV_M_TILE), 1) * Q_WIDTH * 2
-    return heap_align(payload) + heap_align(scratch) + heap_align(query)
+    return heap_align(payload), heap_align(scratch), heap_align(query)
+
+
+def reuse_projection_bytes(capacity, hc_rows, active):
+    """The forward slices the HC input to the live rows of each stage."""
+    return sum(_reuse_projection_buffers(capacity, hc_rows, active)) if hc_rows else 0
+
+
+def _fused_reuse_span(inputs, active):
+    from utils import PrefillAttentionWorkspace
+
+    plan = PrefillAttentionWorkspace(inputs)
+    # Standalone HC processes every physical row, even on an idle rank.
+    payload, scratch, query = _reuse_projection_buffers(inputs.local, inputs.local, active)
+    payload_users = plan.buffer(payload)
+    deps = [plan.positions]
+    if USE_STAGE_WRITERS:
+        slots = plan.buffer(inputs.writers)
+        if active:
+            owners = plan.task()
+            writers = plan.task(owners)
+            # Only the final write map survives until the fused projection.
+            slots.update((owners, writers))
+            plan.buffer(inputs.owners, owners, writers)
+            deps.append(writers)
+    project = plan.task(*deps)
+    payload_users.add(project)
+    plan.position_users.add(project)
+    plan.kv_users.add(project)
+    if USE_STAGE_WRITERS:
+        slots.add(project)
+    q_users = plan.buffer(query, project)
+    plan.buffer(scratch, project)
+    if active:
+        # The independent Main KV load and fused window write both feed MLA.
+        plan.kv_users.add(plan.task())
+        plan.attention(active, project, q_users)
+    return plan.span()
 
 
 def prefill_reuse_bytes(specs, args):
     """C1A and C2A Reuse share this kernel and its standalone workspace."""
-    from utils import PrefillAttentionInputs, prefill_attention_peak
+    from utils import PrefillAttentionInputs, PrefillIndexWorkspace, prefill_attention_peak
 
     inputs = PrefillAttentionInputs(specs, args, "main_slots")
-    writers = 0
+    if CP_SIZE == 1:
+        return max(_fused_reuse_span(inputs, active) for _, active in inputs.workloads)
+
     peak = 0
-    if CP_SIZE == 1 and USE_STAGE_WRITERS:
-        writers = inputs.writers
-        # The owner table retires before projection. Only the final write slots stay live.
-        peak = writers + inputs.owners
     for count, active in inputs.workloads:
-        projected = active if CP_SIZE == 1 else inputs.local
-        work = prefill_attention_peak(inputs.local, projected, count, full_rows=active)
-        if CP_SIZE == 1:
-            # Standalone HC covers all physical rows, including padding.
-            work = max(work, writers + reuse_projection_bytes(inputs.local, inputs.local, active))
-        peak = max(peak, work)
-    return inputs.entry + peak
+        if not active:
+            peak = max(peak, inputs.entry + prefill_attention_peak(inputs.local, inputs.local, count))
+            continue
+        plan = PrefillIndexWorkspace(inputs)
+        plan.kv_users.add(plan.task())
+        plan.cp_window(count)
+        plan.prepare_queries()
+        plan.query(active)
+        plan.attention(active, plan.qb, plan.q_users)
+        peak = max(peak, plan.span())
+    return peak
 
 
 if __name__ == "__main__":
@@ -714,11 +751,15 @@ if __name__ == "__main__":
         return specs, dict(config, ring_heap=prefill_ring_heap(prefill_reuse_bytes(specs, case)))
 
     padded_prefix = 114329 if USE_STAGE_WRITERS else 114333
+    large_prefix = 65539 if USE_STAGE_WRITERS else 65554
     check_prefill_heaps(args, launch, (
-        (2048, [2048], 817151, (1,) * 4), (2049, [2049], 817151, (1,) * 4), (2049, [2049], 821247, (2,) * 4),
+        (2048, [2048], 817151, (1,) * 4), (2049, [2049], 817151, (1,) * 4), (2049, [2049], 821247, (1,) * 4),
+        (2049, [2049], 822082, (1,) * 4), (2049, [2049], 822083, (2,) * 4),
         (8192, [4096, 4096], 61440, (1,) * 4), (8192, [4096, 4096], 126976, (2,) * 4),
         (8192, [64] * 8, padded_prefix, (1,) * 4), (8192, [64] * 8, padded_prefix + 1, (2,) * 4),
         (8192, [64] * 8, 120125, (2,) * 4), (8192, [64] * 8, 120832, (2,) * 4),
+        (8192, [269] * 8, 99253, (1,) * 4), (8192, [269] * 8, 99254, (2,) * 4),
+        (30720, [264] * 8, large_prefix, (1,) * 4), (30720, [264] * 8, large_prefix + 1, (2,) * 4),
     ))
     specs, config = launch(args)
     check_cache = packed_cache_compare(

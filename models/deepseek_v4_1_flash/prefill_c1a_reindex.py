@@ -28,7 +28,7 @@ from flashmla import merge_prefill_indices, prefill_mla
 from input_pack import standalone_window_writers
 from rope_tables import rope_row_ids
 from qkv_proj_rope import (
-    KERNELS, NATIVE_CORES, prefill_projection_source,
+    KERNELS, NATIVE_CORES, PREFILL_QB_SHORT_M_TILE, prefill_projection_source,
     qa_kv_proj, prefill_q_norm, qb_proj, use_short_qb_tile,
     PREFILL_QKV_M_TILE, prefill_cp_window_kv, prefill_window_kv, prepare_prefill_main,
 )
@@ -843,7 +843,7 @@ def _sparse_buffers(chunk):
     # Match prefill_sparse_metadata_bytes for the active query chunk.
     splits = chunk * ((INDEX_POOL_BLOCKS + 63) // 64)
     metadata = heap_align(512 + chunk * 8, 512) + heap_align(chunk * INDEX_POOL_BLOCKS * 4, 512)
-    metadata += heap_align(splits * 48, 512) + (min(32, chunk) + 1) * 8
+    metadata += heap_align(splits * 48, 512) + 512
     logits = heap_align(chunk * INDEX_POOL_BLOCKS * M.candidate_block_size * 2)
     return logits, heap_align(chunk * INDEX_POOL_BLOCKS * 4), heap_align(metadata)
 
@@ -866,28 +866,38 @@ def c1a_reindex_workspace(local, count, active, keys):
     return prefill_attention_peak(local, local, count, indexed=indexed)
 
 
-def _reindex_span(inputs, active):
-    """Standalone CP1 can gather cached keys before either Q projection or sparse scheduling."""
-    plan = PrefillIndexWorkspace(inputs)
-    plan.gather_keys(inputs.keys)
-    plan.buffer(active * HEAD_DIM * 2, plan.window, plan.publish)
+def _reindex_span(inputs, count, active):
+    """Gather cached keys independently of the window, Q projection and sparse schedule."""
+    indexed = inputs.keys > INDEX_TOPK
+    plan = PrefillIndexWorkspace(inputs, entry_keys=inputs.keys if indexed else 0)
+    if CP_SIZE > 1:
+        plan.kv_users.add(plan.task())  # Main KV loads before the CP window restore.
+        plan.cp_window(count)
+    else:
+        plan.buffer(active * HEAD_DIM * 2, plan.window, plan.publish)
+    plan.prepare_queries()
+    if not indexed:
+        plan.query(active)
+        mapped = plan.task()
+        plan.attention(active, plan.qb, plan.q_users, mapped)
+        return plan.span()
+
+    # allocate_reindex_metadata reserves one schedule and one length array across all chunks.
     tile = _reindex_query_tile(active)
-    for start in range(0, active, tile):
-        chunk = min(tile, active - start)
-        plan.query(chunk)
+    chunks = [min(tile, active - start) for start in range(0, active, tile)]
+    buffers = [_sparse_buffers(chunk) for chunk in chunks]
+    metadata_users = plan.buffer(sum(metadata for _, _, metadata in buffers))
+    length_users = plan.buffer(active * 4)
+    for chunk, (logits, blocks, _) in zip(chunks, buffers, strict=True):
+        # Match use_short_qb_tile in project_reindex_q_and_select_topk.
+        passes = (chunk + PREFILL_QB_SHORT_M_TILE - 1) // PREFILL_QB_SHORT_M_TILE
+        plan.query(chunk, joint=passes <= 2 and chunk > passes * 128)
         absolute = plan.task()
         schedule = plan.task(absolute)
-        score = plan.task(plan.gather, plan.pack, plan.weights, schedule)
-        select = plan.task(score)
-        projected, scales, payload, weights = prefill_index_query_buffers(chunk)
-        logits, blocks, metadata = _sparse_buffers(chunk)
-        plan.buffer(scales, plan.pack, score)
-        plan.buffer(payload, plan.pack, score)
-        plan.buffer(weights, plan.weights, score)
+        score, select = plan.score(chunk, schedule)
+        metadata_users.update((schedule, score))
+        length_users.update((absolute, select))
         plan.buffer(blocks, absolute, schedule)
-        plan.buffer(chunk * 4, absolute, select)
-        plan.buffer(projected, plan.index_q, plan.pack)
-        plan.buffer(metadata, schedule, score)
         plan.buffer(logits, score, select)
         plan.output(chunk, score, select)
     return plan.span()
@@ -897,8 +907,8 @@ def prefill_c1a_reindex_ring_heap(specs, args):
     inputs = PrefillAttentionInputs(specs, args, "main_slots")
     peak = 0
     for count, active in inputs.workloads:
-        if CP_SIZE == 1 and active and inputs.keys > INDEX_TOPK:
-            peak = max(peak, _reindex_span(inputs, active))
+        if active:
+            peak = max(peak, _reindex_span(inputs, count, active))
             continue
         work = c1a_reindex_workspace(inputs.local, count, active, inputs.keys)
         peak = max(peak, inputs.entry + inputs.writers + inputs.owners + work)
@@ -1002,10 +1012,23 @@ if __name__ == "__main__":
         return specs, dict(run_kwargs["config"], ring_heap=prefill_c1a_reindex_ring_heap(specs, case))
 
     check_prefill_heaps(args, launch, (
+        # At 859487, placing Index-K before the equal-sized MegaMHC payload fits in 1 GiB.
+        (10752, [658], 859486, (2, 1, 1, 1)), (10752, [658], 859487, (1,) * 4),
         (8192, [16] * 8, 113226, (1,) * 4), (8192, [16] * 8, 113227, (2, 1, 1, 1)),
+        # Joint Q-B and Index-Q share a task. The 1025-row case uses a single score chunk.
+        (2048, [140], 953119, (1,) * 4), (2048, [140], 953120, (2, 1, 1, 1)),
+        (2048, [1025], 852135, (1,) * 4), (2048, [1025], 852136, (2, 1, 1, 1)),
         (8192, [16] * 8, 113238, (2, 1, 1, 1)),
         (8192, [64] * 8, 110080, (1,) * 4), (8192, [4096, 4096], 126976, (2, 1, 1, 1)),
+        (16384, [7168], 113592, (1,) * 4), (16384, [7168], 113593, (2, 1, 1, 1)),
+        (16384, [7168], 123904, (2, 1, 1, 1)),
     ))
+    check_prefill_heaps(args, launch, (
+        (4096, [84], 960524, (1,) * 4), (4096, [84], 960685, (2, 1, 1, 1)),
+        # The 41-row rank needs more heap than the 44-row rank.
+        (4096, [85], 960567, (1,) * 4), (4096, [85], 960679, (2, 1, 1, 1)),
+        (32768, [64], 850000, (1,) * 4),
+    ), cp=2)
     for case in prefill_index_validation_cases(args, ratio=1, reindex=True):
         specs, run_kwargs["config"] = launch(case)
         result = run(specs=specs, compare_fn=compare_outputs(case), **run_kwargs)
