@@ -42,7 +42,7 @@ def _configure_golden_threads() -> int:
 _GOLDEN_NUM_THREADS = _configure_golden_threads()
 
 
-from .runner import RunResult, normalize_config, prewarm_golden_data, run, stage_golden_data
+from .runner import RunResult, bind_host_array, normalize_config, prewarm_golden_data, run, stage_golden_data
 from .spec import ScalarSpec, TensorSpec
 from .validation import (
     error_distribution,
@@ -65,6 +65,7 @@ __all__ = [
     "error_distribution",
     "topk_pair_compare",
     "RunResult",
+    "bind_host_array",
     "run",
     "normalize_config",
     "prewarm_golden_data",

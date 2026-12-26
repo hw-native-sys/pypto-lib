@@ -809,12 +809,12 @@ def dspark_attn(
     qkv_rope_table: pl.Tensor[[DECODE_ROPE_ROWS_DYN, ROPE_DIM], pl.FP32],
     qkv_positions: pl.Tensor[[T_DYN], pl.INT32],
     window_slots: pl.Tensor[[T_DYN], pl.INT32],
-    window_indices: pl.Tensor[[T_DYN, DSPARK_SWA_INDEX_WIDTH], pl.INT32],
+    window_indices: pl.Tensor,
     window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     output: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
     num_tokens: pl.Scalar[pl.INT32],
 ):
-    """Run native QKV, sparse attention and O projection."""
+    """Project padded QKV and run attention and O projection on the planned prefix."""
     tokens = pl.tensor.dim(payload, 0)
     q = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     qkv_proj(
@@ -869,6 +869,7 @@ def l2_dspark_attn(
     qkv_rope_table.bind_dynamic(0, DECODE_ROPE_ROWS_DYN)
     window_cache.bind_dynamic(0, ORI_BLOCKS_DYN)
     mhc_rows = pl.tensor.dim(previous, 0)
+    pl.system.set_outer_calendar_hash(mhc_rows * (MOE_TOKENS + 1) + num_tokens)
     normalized = pl.create_tensor([mhc_rows, D], dtype=pl.BF16)
     payload = pl.create_tensor([mhc_rows, D], dtype=pl.FP8E4M3FN)
     mhc_scale_pitch = (mhc_rows + 3) // 4 * 4
@@ -881,8 +882,8 @@ def l2_dspark_attn(
     )
     dspark_attn(
         payload, scales, wqkv, kv_norm_weight, attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale,
-        qkv_rope_table, qkv_positions, window_slots, window_indices, window_cache, output,
-        num_tokens,
+        qkv_rope_table, qkv_positions, window_slots, window_indices, window_cache,
+        output, num_tokens,
     )
 
 
@@ -1061,6 +1062,7 @@ def validate_context_quant(
     payload: pl.Out[pl.Tensor[[QUANT_M_TILE, MAIN_IN], pl.FP8E4M3FN]],
     scales: pl.Out[pl.Tensor[[QUANT_M_TILE // 16, 16 * (MAIN_IN // MX_GROUP)], pl.FP8E8M0]],
 ):
+    pl.system.set_outer_calendar_hash(0)
     tasks = MAIN_IN // QUANT_K_TILE
     workers = pl.min(pl.min(tasks, 64), pl.system.available_aiv_count())
     with pl.spmd(workers, name_hint="dspark_quant"):
@@ -1222,6 +1224,7 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(allow_abbrev=False, description="V4.1 DSpark non-causal SWA validation")
     parser.add_argument("--decode-batch", type=int, default=DECODE_BATCH)
+    parser.add_argument("--decode-seq", type=int, default=DECODE_SEQ, help="Verification positions per request (K + 1)")
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a5"], default="a5")
     parser.add_argument("--sim", dest="execution_mode", action="store_true")
     parser.add_argument("-d", "--device", type=int, default=0)

@@ -43,6 +43,7 @@ from mega_moe import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, 
 
 
 # model config
+N_LAYERS = M.num_hidden_layers
 LOCAL_H = M.num_attention_heads
 LOCAL_O_GROUPS = M.o_groups
 LOCAL_O_WIDTH = M.o_groups * M.o_lora_rank
@@ -128,7 +129,7 @@ def l2_decode_layer(
     shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN],
     moe_workspace: pld.DistributedTensor,
-    moe_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
+    local_moe_tokens: pl.Scalar[pl.INT32],
     window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     compressed_cache: pl.InOut[pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8]],
     index_cache: pl.InOut[pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // 2], pl.UINT8]],
@@ -164,6 +165,12 @@ def l2_decode_layer(
     wqkv.bind_dynamic(0, WQKV_BYTES)
 
     tokens = pl.tensor.dim(previous, 0)
+    # Dense index scoring sets its launch width from the table's total token capacity.
+    score_width = TABLE_DYN * CACHE_ROWS_DYN
+    layer_bucket = score_width * N_LAYERS + layer_id
+    bucket = layer_bucket * (MOE_TOKENS + 1) + tokens
+    bucket = bucket * (MOE_TOKENS + 1) + attention_num_tokens
+    pl.system.set_outer_calendar_hash(bucket * (MOE_TOKENS + 1) + local_moe_tokens)
     # Table pitches for the native indexer kernels, evaluated outside any Spmd scope.
     index_table_stride = pl.tensor.dim(index_block_table, 1)
     index_table_width = pl.tensor.dim(index_block_table, 1)
@@ -286,7 +293,6 @@ def l2_decode_layer(
             query, attention_output, attention_num_tokens,
         )
 
-    local_moe_tokens = pl.read(moe_num_tokens, [rank])
     force_topk = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
     if BALANCED_ROUTING:
         initialize_balanced_routes(force_topk, local_moe_tokens, rank, N_LOCAL_EXPERTS, TOPK)
@@ -300,7 +306,7 @@ def l2_decode_layer(
     )
     moe_indices, moe_weights = route_decode_megamoe(
         ffn_input, gate_weight, correction_bias, local_moe_tokens, force_topk,
-        N_LOCAL_EXPERTS, TOPK, N_EXPERTS,
+        N_LOCAL_EXPERTS, TOPK, N_EXPERTS, MOE_TOKENS,
     )
     decode_megamoe(
         moe_indices, ffn_input, moe_weights, output,
@@ -312,28 +318,28 @@ def l2_decode_layer(
 
 @pl.jit.host
 def l3_decode_layer(
-    previous: pl.Tensor[[EP_SIZE, T_DYN, D], pl.BF16],
-    residual: pl.Tensor[[EP_SIZE, T_DYN, HC_MULT, D], pl.BF16],
-    prev_post_mix: pl.Tensor[[EP_SIZE, T_DYN, HC_MULT, 1], pl.FP32],
-    prev_residual_mix: pl.Tensor[[EP_SIZE, T_DYN, HC_MULT, HC_MULT], pl.FP32],
-    pre_mix: pl.Tensor[[EP_SIZE, T_DYN, HC_MULT, 1], pl.FP32],
-    hc_attn_fn: pl.Tensor[[EP_SIZE, MIX_HC, HC_DIM], pl.FP32],
-    hc_attn_scale: pl.Tensor[[EP_SIZE, 3], pl.FP32],
-    hc_attn_base: pl.Tensor[[EP_SIZE, MIX_HC], pl.FP32],
-    attn_norm_weight: pl.Tensor[[EP_SIZE, D], pl.BF16],
-    wqkv: pl.Tensor[[EP_SIZE, WQKV_BYTES], pl.UINT8],
-    kv_norm_weight: pl.Tensor[[EP_SIZE, HEAD_DIM], pl.BF16],
-    attn_sink: pl.Tensor[[EP_SIZE, LOCAL_H], pl.FP32],
-    wo_a: pl.Tensor[[EP_SIZE, LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[EP_SIZE, LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
-    wo_b: pl.Tensor[[EP_SIZE, D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[EP_SIZE, LOCAL_O_WIDTH // 64, D], pl.INT16],
-    rope_cos: pl.Tensor[[EP_SIZE, T_DYN, ROPE_DIM // 2], pl.FP32],
-    rope_sin: pl.Tensor[[EP_SIZE, T_DYN, ROPE_DIM // 2], pl.FP32],
-    qkv_rope_table: pl.Tensor[[EP_SIZE, T_DYN, ROPE_DIM], pl.FP32],
-    qkv_positions: pl.Tensor[[EP_SIZE, T_DYN], pl.INT32],
-    window_slots: pl.Tensor[[EP_SIZE, T_DYN], pl.INT32],
-    window_indices: pl.Tensor[[EP_SIZE, T_DYN, 128], pl.INT32],
+    previous: pl.Array[EP_SIZE, pl.Tensor[[T_DYN, D], pl.BF16]],
+    residual: pl.Array[EP_SIZE, pl.Tensor[[T_DYN, HC_MULT, D], pl.BF16]],
+    prev_post_mix: pl.Array[EP_SIZE, pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32]],
+    prev_residual_mix: pl.Array[EP_SIZE, pl.Tensor[[T_DYN, HC_MULT, HC_MULT], pl.FP32]],
+    pre_mix: pl.Array[EP_SIZE, pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32]],
+    hc_attn_fn: pl.Array[EP_SIZE, pl.Tensor[[MIX_HC, HC_DIM], pl.FP32]],
+    hc_attn_scale: pl.Array[EP_SIZE, pl.Tensor[[3], pl.FP32]],
+    hc_attn_base: pl.Array[EP_SIZE, pl.Tensor[[MIX_HC], pl.FP32]],
+    attn_norm_weight: pl.Array[EP_SIZE, pl.Tensor[[D], pl.BF16]],
+    wqkv: pl.Array[EP_SIZE, pl.Tensor[[WQKV_BYTES], pl.UINT8]],
+    kv_norm_weight: pl.Array[EP_SIZE, pl.Tensor[[HEAD_DIM], pl.BF16]],
+    attn_sink: pl.Array[EP_SIZE, pl.Tensor[[LOCAL_H], pl.FP32]],
+    wo_a: pl.Array[EP_SIZE, pl.Tensor[[LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN]],
+    wo_a_scale: pl.Array[EP_SIZE, pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16]],
+    wo_b: pl.Array[EP_SIZE, pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN]],
+    wo_b_scale: pl.Array[EP_SIZE, pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16]],
+    rope_cos: pl.Array[EP_SIZE, pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32]],
+    rope_sin: pl.Array[EP_SIZE, pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32]],
+    qkv_rope_table: pl.Array[EP_SIZE, pl.Tensor[[T_DYN, ROPE_DIM], pl.FP32]],
+    qkv_positions: pl.Array[EP_SIZE, pl.Tensor[[T_DYN], pl.INT32]],
+    window_slots: pl.Array[EP_SIZE, pl.Tensor[[T_DYN], pl.INT32]],
+    window_indices: pl.Array[EP_SIZE, pl.Tensor[[T_DYN, 128], pl.INT32]],
     request_ids: pl.Tensor[[EP_SIZE, T_DYN], pl.INT32],
     token_to_req_indices: pl.Tensor[[EP_SIZE, T_DYN], pl.INT32],
     position_ids: pl.Tensor[[EP_SIZE, T_DYN], pl.INT32],
@@ -352,26 +358,26 @@ def l3_decode_layer(
     index_norm_weight: pl.Tensor[[EP_SIZE, INDEX_DIM], pl.BF16],
     index_weights_proj: pl.Tensor[[EP_SIZE, D, INDEX_H], pl.BF16],
     compressed_indices: pl.Tensor[[EP_SIZE, T_DYN, INDEX_TOPK], pl.INT32],
-    hc_ffn_fn: pl.Tensor[[EP_SIZE, MIX_HC, HC_DIM], pl.FP32],
-    hc_ffn_scale: pl.Tensor[[EP_SIZE, 3], pl.FP32],
-    hc_ffn_base: pl.Tensor[[EP_SIZE, MIX_HC], pl.FP32],
-    ffn_norm_weight: pl.Tensor[[EP_SIZE, D], pl.BF16],
-    gate_weight: pl.Tensor[[EP_SIZE, N_EXPERTS, D], pl.BF16],
-    correction_bias: pl.Tensor[[EP_SIZE, N_EXPERTS], pl.FP32],
-    routed_w1: pl.Tensor[[EP_SIZE, N_LOCAL_EXPERTS, MX_W1_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
-    routed_w1_scale: pl.Tensor[[EP_SIZE, N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
-    routed_w2: pl.Tensor[[EP_SIZE, N_LOCAL_EXPERTS, MX_W2_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
-    routed_w2_scale: pl.Tensor[[EP_SIZE, N_LOCAL_EXPERTS * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0],
-    routed_w3: pl.Tensor[[EP_SIZE, N_LOCAL_EXPERTS, MX_W3_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
-    routed_w3_scale: pl.Tensor[[EP_SIZE, N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
-    shared_w1: pl.Tensor[[EP_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
-    shared_w1_scale: pl.Tensor[[EP_SIZE, D // MX_GROUP, MOE_INTER], pl.FP8E8M0],
-    shared_w2: pl.Tensor[[EP_SIZE, MOE_INTER, D], pl.FP8E4M3FN],
-    shared_w2_scale: pl.Tensor[[EP_SIZE, MOE_INTER // MX_GROUP, D], pl.FP8E8M0],
-    shared_w3: pl.Tensor[[EP_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
-    shared_w3_scale: pl.Tensor[[EP_SIZE, D // MX_GROUP, MOE_INTER], pl.FP8E8M0],
+    hc_ffn_fn: pl.Array[EP_SIZE, pl.Tensor[[MIX_HC, HC_DIM], pl.FP32]],
+    hc_ffn_scale: pl.Array[EP_SIZE, pl.Tensor[[3], pl.FP32]],
+    hc_ffn_base: pl.Array[EP_SIZE, pl.Tensor[[MIX_HC], pl.FP32]],
+    ffn_norm_weight: pl.Array[EP_SIZE, pl.Tensor[[D], pl.BF16]],
+    gate_weight: pl.Array[EP_SIZE, pl.Tensor[[N_EXPERTS, D], pl.BF16]],
+    correction_bias: pl.Array[EP_SIZE, pl.Tensor[[N_EXPERTS], pl.FP32]],
+    routed_w1: pl.Array[EP_SIZE, pl.Tensor[[N_LOCAL_EXPERTS, MX_W1_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8]],
+    routed_w1_scale: pl.Array[EP_SIZE, pl.Tensor[[N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0]],
+    routed_w2: pl.Array[EP_SIZE, pl.Tensor[[N_LOCAL_EXPERTS, MX_W2_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8]],
+    routed_w2_scale: pl.Array[EP_SIZE, pl.Tensor[[N_LOCAL_EXPERTS * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0]],
+    routed_w3: pl.Array[EP_SIZE, pl.Tensor[[N_LOCAL_EXPERTS, MX_W3_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8]],
+    routed_w3_scale: pl.Array[EP_SIZE, pl.Tensor[[N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0]],
+    shared_w1: pl.Array[EP_SIZE, pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN]],
+    shared_w1_scale: pl.Array[EP_SIZE, pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0]],
+    shared_w2: pl.Array[EP_SIZE, pl.Tensor[[MOE_INTER, D], pl.FP8E4M3FN]],
+    shared_w2_scale: pl.Array[EP_SIZE, pl.Tensor[[MOE_INTER // MX_GROUP, D], pl.FP8E8M0]],
+    shared_w3: pl.Array[EP_SIZE, pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN]],
+    shared_w3_scale: pl.Array[EP_SIZE, pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0]],
     moe_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
-    window_cache: pl.InOut[pl.Tensor[[EP_SIZE, ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
+    window_cache: pl.InOut[pl.Array[EP_SIZE, pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]]],
     compressed_cache: pl.InOut[pl.Tensor[[EP_SIZE, CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8]],
     index_cache: pl.InOut[pl.Tensor[[EP_SIZE, INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // 2], pl.UINT8]],
     index_cache_scale: pl.InOut[pl.Tensor[[EP_SIZE, INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // INDEX_CACHE_GROUP], pl.FP8E8M0]],
@@ -393,8 +399,9 @@ def l3_decode_layer(
     moe_epoch: pl.Scalar[pl.INT32],
 ):
     """Launch one complete decode Block on the EP world."""
-    wqkv.bind_dynamic(1, WQKV_BYTES)
-    window_cache.bind_dynamic(1, ORI_BLOCKS_DYN)
+    T_DYN = pl.dynamic("T_DYN")
+    TABLE_DYN = pl.dynamic("TABLE_DYN")
+    CACHE_ROWS_DYN = pl.dynamic("CACHE_ROWS_DYN")
     compressed_cache.bind_dynamic(1, CMP_BLOCKS_DYN)
     compressed_cache.bind_dynamic(2, CACHE_ROWS_DYN)
     index_cache.bind_dynamic(1, INDEX_BLOCKS_DYN)
@@ -412,6 +419,7 @@ def l3_decode_layer(
         shared_w1_scale_rank: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = shared_w1_scale[rank]
         shared_w2_scale_rank: pl.Tensor[[MOE_INTER // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN] = shared_w2_scale[rank]
         shared_w3_scale_rank: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = shared_w3_scale[rank]
+        local_moe_tokens = pl.read(moe_num_tokens, [rank])
         l2_decode_layer(
             previous[rank], residual[rank], prev_post_mix[rank], prev_residual_mix[rank], pre_mix[rank],
             hc_attn_fn[rank], hc_attn_scale[rank], hc_attn_base[rank],
@@ -441,7 +449,7 @@ def l3_decode_layer(
             shared_w3[rank],
             shared_w3_scale_rank,
             moe_workspace,
-            moe_num_tokens,
+            local_moe_tokens,
             window_cache[rank],
             compressed_cache[rank], index_cache[rank], index_cache_scale[rank], state_cache[rank],
             topk_indices[rank], pool_block_ids[rank],
@@ -449,7 +457,7 @@ def l3_decode_layer(
             attention_residual[rank], attention_pre[rank],
             attention_post[rank], attention_mix[rank], output[rank], next_residual[rank], next_pre_mix[rank],
             next_post_mix[rank], next_residual_mix[rank], layer_id, rank, attention_num_tokens,
-            device=rank,
+            worker=rank,
         )
 
 

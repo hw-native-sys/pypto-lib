@@ -99,7 +99,12 @@ def _validate_target_capacity(metadata, profile, max_seq_len):
         "csa_compress_state_block_table": [8, 1, CSA_MAIN_STATE_MAX_BLOCKS],
         "csa_inner_compress_state_block_table": [8, 1, CSA_INNER_STATE_MAX_BLOCKS],
     }
-    actual = {row["name"].split("__ssa", 1)[0]: row.get("shape") for row in metadata["params"]}
+    actual = {
+        row["name"].split("__ssa", 1)[0]: (
+            [row["array_extent"], *row["shape"]] if "array_extent" in row else row.get("shape")
+        )
+        for row in metadata["params"]
+    }
     for name, shape in expected.items():
         if actual.get(prefix + name) != shape:
             raise RuntimeError(f"Generated target capacity differs for {prefix + name}: {actual.get(prefix + name)} != {shape}")

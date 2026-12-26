@@ -1,0 +1,450 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+"""Gated DeltaNet chunk_h: the inter-chunk state recurrence. Per chunk, per head,
+with S the state entering the chunk,
+
+    snapshot = S
+    V_new    = U - W @ S
+    S        = exp(g_last) * S + K^T (V_new * exp(g_last - g))
+
+Chunks carry state, so work is parallel over heads and sequential within one.
+
+`state` holds the snapshot ENTERING each chunk, which is what `chunk_o` reads. The state
+LEAVING the last chunk is what an inference cache carries forward, and the kernel writes
+that as well -- transposed to `[V, K]` and widened to FP32 -- into a row of the pool
+`decode_delta_rule` reads. The decode state is FP32 because fp16 does not survive a long
+rollout, and its value axis leads because that puts the recurrence's `sum_k` on the
+contiguous axis.
+"""
+import pypto.language as pl
+import torch
+
+from models.qwen3_8_27b_w8a8.chunk_cumsum import cumsum_ref
+from models.qwen3_8_27b_w8a8.config import QWEN3_8_27B
+from models.qwen3_8_27b_w8a8.delta_rule_reference import chunk_h_ref
+from models.qwen3_8_27b_w8a8.reference import flat_state, frob_ok, make_inputs, to_hT
+from models.qwen3_8_27b_w8a8.scaled_dot_kkt import kkt_ref
+from models.qwen3_8_27b_w8a8.solve_tril import solve_tril_ref
+from models.qwen3_8_27b_w8a8.wy_fast import CHUNK_TILE, wy_fast_ref
+
+# Dynamic shape variables.
+T_DYN = pl.dynamic("T_DYN")                 # tokens
+STATE_DYN = pl.dynamic("GDN_STATE_DYN")     # (T // CHUNK_TILE) * H * D, the snapshot rows
+FSTATE_DYN = pl.dynamic("GDN_FSTATE_DYN")   # rows of the decode state pool
+ROWS_DYN = pl.dynamic("GDN_PACKED_ROWS")    # packed sequences sharing a prefill call
+
+# model config
+H = QWEN3_8_27B.linear_num_value_heads      # value heads
+HG = QWEN3_8_27B.linear_num_key_heads       # QK heads; H // HG value heads share one
+D = QWEN3_8_27B.linear_value_head_dim       # head dimension
+GRP = H // HG                               # value heads sharing one key head
+KEY_WIDTH = HG * D
+VAL_WIDTH = H * D
+
+# tiling
+AIV_LANES = 2
+ROW_TILE = CHUNK_TILE // AIV_LANES
+STATE_TILE = D // AIV_LANES
+
+# validation
+# One chunk, the cross-chunk recurrence, then four chunks over two sequences. The token
+# count must be a multiple of CHUNK_TILE.
+DEFAULT_CASES = ((128, (0,)), (256, (0,)), (512, (0, 256)))
+BENCH_SEQ = 8192        # prefill tokens, selected explicitly with --seq-len
+
+
+def build_kernel(heads: int = H, key_heads: int = HG, *, inline: bool = False):
+    GRP = heads // key_heads
+    KEY_WIDTH = key_heads * D
+    VAL_WIDTH = heads * D
+
+    @(pl.jit.inline if inline else pl.jit)
+    def _gdn_chunk_h_final(
+        k: pl.Tensor[[T_DYN, key_heads, D], pl.FP16],
+        w: pl.Tensor[[T_DYN, heads, D], pl.FP16],
+        u: pl.Tensor[[T_DYN, heads, D], pl.FP16],
+        g_sum: pl.Tensor[[heads, T_DYN], pl.FP32],
+        row_base: pl.Tensor[[T_DYN], pl.INT32],
+        state_rows: pl.Tensor[[ROWS_DYN], pl.INT32],
+        row_ends: pl.Tensor[[ROWS_DYN], pl.INT32],
+        final_state: pl.InOut[pl.Tensor[[FSTATE_DYN, heads, D, D], pl.FP32]],
+        state: pl.Out[pl.Tensor[[STATE_DYN, D], pl.FP16]],
+        v_new: pl.Out[pl.Tensor[[T_DYN, heads, D], pl.FP16]],
+    ):
+        """Resume and publish the recurrent state for every cache owner this call carries.
+
+        One program serves a single-request call and a packed one: `row_ends` and
+        `state_rows` name the owners, one entry each, and a single-request call is the
+        one-owner case rather than a second kernel.
+
+        `row_base` marks where each sequence begins, which is where the recurrence resets. A
+        row whose span is one sequence never sees it fire -- inside a row `row_base[t0]` is
+        the row's own start, which only equals `t0` at the chunk this loop starts from, and
+        that chunk is excluded. It is read so that one program serves a single packed call
+        and a multi-row one alike.
+        """
+        k.bind_dynamic(0, T_DYN)
+        w.bind_dynamic(0, T_DYN)
+        u.bind_dynamic(0, T_DYN)
+        g_sum.bind_dynamic(1, T_DYN)
+        row_base.bind_dynamic(0, T_DYN)
+        state_rows.bind_dynamic(0, ROWS_DYN)
+        row_ends.bind_dynamic(0, ROWS_DYN)
+        state.bind_dynamic(0, STATE_DYN)
+        v_new.bind_dynamic(0, T_DYN)
+        final_state.bind_dynamic(0, FSTATE_DYN)
+        t_dim = pl.tensor.dim(k, 0)
+        rows = pl.tensor.dim(state_rows, 0)
+        k_flat = pl.reshape(k, [t_dim, KEY_WIDTH])
+        w_flat = pl.reshape(w, [t_dim, VAL_WIDTH])
+        u_flat = pl.reshape(u, [t_dim, VAL_WIDTH])
+        v_flat = pl.reshape(v_new, [t_dim, VAL_WIDTH])
+        pool_rows = pl.tensor.dim(final_state, 0)
+        flat_pool_rows = pool_rows * heads * D
+        fs_2d = pl.reshape(final_state, [flat_pool_rows, D])
+        for work in pl.spmd(rows * heads, name_hint="chunk_h",
+                          optimizations=[pl.cross_core_slot(slot_num=1)]):
+            owner = work // heads
+            hh = work % heads
+            end = pl.cast(pl.read(row_ends, [owner]), pl.INDEX)
+            if owner == 0:
+                start = 0
+            else:
+                start = pl.cast(pl.read(row_ends, [owner - 1]), pl.INDEX)
+            state_row = pl.cast(pl.read(state_rows, [owner]), pl.INDEX)
+            frow = (state_row * heads + hh) * D
+            for lane in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.NONE):
+                k0 = lane * STATE_TILE
+                s0 = pl.transpose(fs_2d[frow : frow + D, k0 : k0 + STATE_TILE], 0, 1)
+            for c, (s_cur,) in pl.range((end - start) // CHUNK_TILE, init_values=(s0,)):
+                t0 = start + c * CHUNK_TILE
+                if c > 0 and pl.read(row_base, [t0]) == t0:
+                    keep = 0.0
+                else:
+                    keep = 1.0
+                row = ((t0 // CHUNK_TILE) * heads + hh) * D
+                d0 = hh * D
+                dg0 = (hh // GRP) * D
+                # Stage the cube-written decay through UB before the scalar read on reused scratch.
+                for _ in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.NONE):
+                    g_tail = g_sum[hh : hh + 1, t0 + CHUNK_TILE - ROW_TILE : t0 + CHUNK_TILE]
+                    g_last = pl.read(g_tail, [0, ROW_TILE - 1])
+
+                for state_aiv in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.UP_DOWN):
+                    sr0 = state_aiv * STATE_TILE
+                    # The reset scales before the cast: a scalar multiply widens its
+                    # tensor to the scalar's FP32, which the cube refuses against FP16 W.
+                    s_keep = pl.mul(s_cur, keep)
+                    s16 = pl.cast(s_keep, target_type=pl.FP16, mode="rint")
+                    state[row + sr0 : row + sr0 + STATE_TILE, 0:D] = s16   # state ENTERING this chunk
+                    s16_full = pl.aic_gather(s16)                          # the cube needs both halves
+                wc = w_flat[t0 : t0 + CHUNK_TILE, d0 : d0 + D]
+                ws = pl.matmul(wc, s16_full, out_dtype=pl.FP32)
+
+                # S = exp(g_last) * S + K^T @ (coeff * V_new). The decay goes on V, not
+                # on K: K^T (V c) == (K c)^T V. A matmul whose transposed operand came
+                # from the vector unit cannot be lowered (pypto#2902).
+                for v_aiv in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.UP_DOWN):
+                    r0 = v_aiv * ROW_TILE
+                    # coeff[i] = exp(g_last - g_i), argument <= 0
+                    g_lane = g_sum[hh : hh + 1, t0 + r0 : t0 + r0 + ROW_TILE]
+                    zero_row = pl.full([1, ROW_TILE], dtype=pl.FP32, value=0.0)
+                    neg_g = pl.sub(zero_row, g_lane)
+                    # exp before the [1,C]->[C,1] reshape, not after (pypto#2947)
+                    coeff = pl.reshape(pl.exp(pl.add(neg_g, g_last)), [ROW_TILE, 1])
+                    uc = u_flat[t0 + r0 : t0 + r0 + ROW_TILE, d0 : d0 + D]
+                    vc = pl.sub(pl.cast(uc, target_type=pl.FP32), pl.aiv_shard(ws))   # V_new = U - W @ S
+                    vc16 = pl.cast(vc, target_type=pl.FP16, mode="rint")
+                    v_flat[t0 + r0 : t0 + r0 + ROW_TILE, d0 : d0 + D] = vc16
+                    vs = pl.row_expand_mul(vc, coeff)
+                    vs16 = pl.cast(vs, target_type=pl.FP16, mode="rint")
+                    vs16_full = pl.aic_gather(vs16)
+                kc = k_flat[t0 : t0 + CHUNK_TILE, dg0 : dg0 + D]
+                kv = pl.matmul(kc, vs16_full, a_trans=True, out_dtype=pl.FP32)
+
+                for _ in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.UP_DOWN):
+                    # decay = exp(g_last) on every row, so the lane builds its own width
+                    zero_d = pl.full([1, STATE_TILE], dtype=pl.FP32, value=0.0)
+                    decay = pl.reshape(pl.exp(pl.add(zero_d, g_last)), [STATE_TILE, 1])
+                    decay = pl.mul(decay, keep)
+                    s_next = pl.add(pl.row_expand_mul(s_cur, decay), pl.aiv_shard(kv))
+                s_end, = pl.yield_(s_next)
+            for lane in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.NONE):
+                k0 = lane * STATE_TILE
+                fs_2d[frow : frow + D, k0 : k0 + STATE_TILE] = pl.transpose(s_end, 0, 1)
+        return final_state, state, v_new
+
+    return _gdn_chunk_h_final
+
+
+gdn_chunk_h_final = build_kernel(inline=True)
+gdn_chunk_h_final_test = build_kernel()
+
+
+_INPUTS: dict = {}
+
+
+def _inputs(t: int) -> dict:
+    """The chain this stage consumes, memoised so the several specs pay for it once."""
+    key = t
+    if key not in _INPUTS:
+        st = make_inputs(t, H, D, HG)
+        st["g_sum"] = cumsum_ref(st["g"], CHUNK_TILE)
+        a16 = kkt_ref(st["k"], st["beta"], st["g_sum"], CHUNK_TILE).to(torch.float16)
+        a_inv16 = solve_tril_ref(a16, CHUNK_TILE).to(torch.float16)
+        w, u = wy_fast_ref(st["k"], st["v"], st["beta"], a_inv16, st["g_sum"], CHUNK_TILE)
+        st["w16"] = w.to(torch.float16)
+        st["u16"] = u.to(torch.float16)
+        _INPUTS[key] = st
+    return _INPUTS[key]
+
+
+def row_base_table(t: int, starts: tuple[int, ...] = (0,)) -> torch.Tensor:
+    """Give each token the packed start of its 256-aligned sequence row."""
+    if not starts or starts[0] != 0 or any(a >= b for a, b in zip(starts, starts[1:])):
+        raise ValueError("row starts must be strictly increasing from zero")
+    if starts[-1] >= t or any(start % 256 for start in starts):
+        raise ValueError("row starts must be 256-aligned and inside the token buffer")
+    table = torch.empty(t, dtype=torch.int32)
+    for start, end in zip(starts, (*starts[1:], t)):
+        table[start:end] = start
+    return table
+
+
+def row_reset_control() -> None:
+    """Check packed row isolation both from zero and a resumed first row."""
+    gen = torch.Generator().manual_seed(47)
+    t, h, hg, d = 512, 2, 1, 4
+    k = torch.randn(t, hg, d, generator=gen) * 0.1
+    w = torch.randn(t, h, d, generator=gen) * 0.1
+    u = torch.randn(t, h, d, generator=gen) * 0.1
+    g_sum = torch.zeros(t, h)
+    base = row_base_table(t, (0, 256))
+    packed = chunk_h_ref(k, w, u, g_sum, CHUNK_TILE, row_base=base)
+    first = chunk_h_ref(k[:256], w[:256], u[:256], g_sum[:256], CHUNK_TILE)
+    second = chunk_h_ref(k[256:], w[256:], u[256:], g_sum[256:], CHUNK_TILE)
+    if not torch.equal(packed[0], torch.cat((first[0], second[0]))):
+        raise RuntimeError("packed state snapshots crossed a row boundary")
+    if not torch.equal(packed[1], torch.cat((first[1], second[1]))):
+        raise RuntimeError("packed corrected values crossed a row boundary")
+    if not torch.equal(packed[2], second[2]):
+        raise RuntimeError("packed final state differs from the final row")
+    unreset = chunk_h_ref(k, w, u, g_sum, CHUNK_TILE)
+    if torch.equal(unreset[0][2], packed[0][2]):
+        raise RuntimeError("row-reset control cannot detect a carried prior row")
+    initial = torch.randn(h, d, d, generator=gen) * 0.03
+    resumed = chunk_h_ref(k, w, u, g_sum, CHUNK_TILE, initial, base)
+    first_resumed = chunk_h_ref(k[:256], w[:256], u[:256], g_sum[:256],
+                                CHUNK_TILE, initial)
+    if not torch.equal(resumed[0], torch.cat((first_resumed[0], second[0]))):
+        raise RuntimeError("resumed packed state snapshots crossed a row boundary")
+    if not torch.equal(resumed[1], torch.cat((first_resumed[1], second[1]))):
+        raise RuntimeError("resumed packed corrected values crossed a row boundary")
+    if not torch.equal(resumed[2], second[2]):
+        raise RuntimeError("resumed packed final state differs from the final row")
+
+
+def build_tensor_specs(t: int = BENCH_SEQ, starts: tuple[int, ...] = (0,)):
+    """The recurrence's own inputs and outputs, which `build_final_tensor_specs` extends."""
+    from golden import TensorSpec
+
+    def draw(key, transform=None):
+        def make():
+            value = _inputs(t)[key]
+            return transform(value) if transform is not None else value
+
+        return make
+
+    nc = t // CHUNK_TILE
+
+    return [
+        TensorSpec("k", [t, HG, D], torch.float16,
+                   init_value=draw("k")),
+        TensorSpec("w", [t, H, D], torch.float16,
+                   init_value=draw("w16")),
+        TensorSpec("u", [t, H, D], torch.float16,
+                   init_value=draw("u16")),
+        TensorSpec("g_sum", [H, t], torch.float32,
+                   init_value=draw("g_sum", to_hT)),
+        TensorSpec("row_base", [t], torch.int32, init_value=lambda: row_base_table(t, starts)),
+        TensorSpec("state", [nc * H * D, D], torch.float16),
+        TensorSpec("v_new", [t, H, D], torch.float16),
+    ]
+
+
+def build_final_tensor_specs(t: int = BENCH_SEQ, starts: tuple[int, ...] = (0,),
+                             owner_starts: tuple[int, ...] = (0,),
+                             state_rows: tuple[int, ...] = (2,),
+                             pool_rows: int = 4, resume: bool = False):
+    """`build_tensor_specs` plus the decode pool and the rows this call owns.
+
+    `starts` are the sequence boundaries `row_base` marks, which is where the recurrence
+    resets. `owner_starts` are the cache spans, one state pool row each. They are
+    independent: a single-request call can pack several sequences into one owned row,
+    and a packed call gives each row its own. Every owner span must begin at a sequence
+    boundary, or a span would resume a state its own first chunk then discards.
+
+    `state_rows` defaults away from 0 so a kernel that ignored them and wrote row 0 would
+    leave the gated rows untouched and pass.
+    """
+    from golden import TensorSpec
+
+    if (len(owner_starts) != len(state_rows) or owner_starts[0] != 0
+            or any(start not in starts for start in owner_starts)
+            or len(set(state_rows)) != len(state_rows)
+            or any(row < 0 or row >= pool_rows for row in state_rows)):
+        raise ValueError("each owner span starts at a sequence boundary and owns a distinct pool row")
+    ends = owner_starts[1:] + (t,)
+
+    def pool():
+        # Non-zero, so a row the kernel fails to write shows up as the fill rather than
+        # as a plausible zero state.
+        value = torch.full((pool_rows, H, D, D), -1.0)
+        for owner, row in enumerate(state_rows):
+            if resume:
+                gen = torch.Generator().manual_seed(91 + owner)
+                value[row] = torch.randn(H, D, D, generator=gen) * 0.02
+            else:
+                value[row] = 0.0
+        return value
+
+    base = build_tensor_specs(t=t, starts=starts)
+    return base[:5] + [
+        TensorSpec("state_rows", [len(state_rows)], torch.int32,
+                   init_value=lambda: torch.tensor(state_rows, dtype=torch.int32)),
+        TensorSpec("row_ends", [len(ends)], torch.int32,
+                   init_value=lambda: torch.tensor(ends, dtype=torch.int32)),
+        TensorSpec("final_state", [pool_rows, H, D, D], torch.float32, init_value=pool),
+    ] + base[5:]
+
+
+def golden_gdn_chunk_h_final(tensors):
+    """The snapshots and V_new, plus each owner's hand-off transposed and widened.
+
+    One owner span at a time, seeded from its pool row. `row_base` is shifted to the
+    span so the reset lands on the same chunks the kernel resets on, where a span
+    carries more than one sequence.
+    """
+    ends = tensors["row_ends"].tolist()
+    starts = [0] + ends[:-1]
+    for owner, (start, end) in enumerate(zip(starts, ends)):
+        row = int(tensors["state_rows"][owner])
+        initial = tensors["final_state"][row].transpose(-2, -1).contiguous()
+        state, v_new, final = chunk_h_ref(
+            tensors["k"][start:end], tensors["w"][start:end], tensors["u"][start:end],
+            tensors["g_sum"][:, start:end].t(), CHUNK_TILE, initial,
+            row_base=tensors["row_base"][start:end] - start)
+        first = start // CHUNK_TILE * H * D
+        last = end // CHUNK_TILE * H * D
+        tensors["state"][first:last].copy_(flat_state(state))
+        tensors["v_new"][start:end].copy_(v_new)
+        # `chunk_h_ref` returns the hand-off as [H, K, V]; the decode pool holds [V, K].
+        tensors["final_state"][row].copy_(final.transpose(-2, -1))
+
+
+def compare_final_state(state_rows: tuple[int, ...]):
+    """Score the rows the kernel owns, and prove it left the others alone.
+
+    A whole-pool norm would be diluted: with four rows and one owned, three quarters of
+    the tensor is trivially equal. The unowned rows are also the control -- they carry
+    -1.0, which no state takes, so a kernel that ignored `state_rows` shows up as a row
+    that should have been left alone and was not.
+    """
+    scored = frob_ok()
+
+    def compare(actual, expected, **kwargs):
+        for row in state_rows:
+            ok, detail = scored(actual[row], expected[row], **kwargs)
+            if not ok:
+                return False, f"row {row}: {detail}"
+        others = [row for row in range(actual.shape[0]) if row not in state_rows]
+        if others and not bool((actual[others] == -1.0).all()):
+            return False, f"unowned state rows {others} were modified"
+        return True, "recurrent states pass; unowned rows untouched"
+
+    compare.__name__ = "compare_final_state"
+    return compare
+
+
+if __name__ == "__main__":
+    import argparse
+    from golden import run
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("-p", "--platform", dest="backend_type", choices=["a2a3", "a5"], default="a2a3")
+    parser.add_argument("--sim", dest="execution_mode", action="store_true")
+    parser.add_argument("-d", "--device", type=int, default=0)
+    parser.add_argument("--seq-len", type=int, default=None, help="one shape instead of DEFAULT_CASES")
+    parser.add_argument("--packed", action="store_true", default=False,
+                        help="gate independent packed-row recurrent state publication")
+    parser.add_argument("--initial-state", choices=["zero", "nonzero"],
+                        help="select one initialization instead of running both")
+    parser.add_argument("--row-starts", type=str, default="0",
+                        help="comma-separated packed row starts, 256-aligned")
+    parser.add_argument("--compile-only", action="store_true", default=False)
+    parser.add_argument("--save-data", action="store_true", default=False)
+    parser.add_argument("--golden-data", type=str, default=None)
+    parser.add_argument("--runtime-dir", type=str, default=None)
+    args = parser.parse_args()
+    row_reset_control()
+    starts = tuple(int(value) for value in args.row_starts.split(","))
+    cases = [(args.seq_len, starts)] if args.seq_len else list(DEFAULT_CASES)
+    if args.seq_len and args.seq_len % CHUNK_TILE:
+        parser.error(f"--seq-len must be a multiple of CHUNK_TILE={CHUNK_TILE}")
+    replay = args.golden_data is not None or args.runtime_dir is not None
+    if replay and not args.seq_len:
+        parser.error("--golden-data and --runtime-dir require --seq-len")
+    initial_states = (False, True) if args.initial_state is None else (args.initial_state == "nonzero",)
+
+    # One owner spanning the whole call: several sequences may still be packed into it,
+    # which is what separates a cache span from a sequence boundary.
+    plan = [] if args.packed else [
+        (f"chunk_h T={t} starts={starts} resume={resume}", t, starts, gdn_chunk_h_final_test,
+         lambda t, starts, resume=resume: build_final_tensor_specs(
+             t=t, starts=starts, owner_starts=(0,), state_rows=(2,), resume=resume),
+         golden_gdn_chunk_h_final,
+         {"state": frob_ok(), "v_new": frob_ok(), "final_state": compare_final_state((2,))})
+        for t, starts in cases
+        for resume in initial_states]
+    if args.packed:
+        if not args.seq_len or len(starts) < 2:
+            parser.error("--packed needs --seq-len and at least two --row-starts")
+        state_rows = tuple(2 * owner + 1 for owner in range(len(starts)))
+        plan += [
+            (f"chunk_h packed T={args.seq_len} starts={starts} resume={resume}",
+             args.seq_len, starts, gdn_chunk_h_final_test,
+             lambda t, starts, resume=resume: build_final_tensor_specs(
+                 t=t, starts=starts, owner_starts=starts, state_rows=state_rows,
+                 pool_rows=2 * len(starts) + 1, resume=resume),
+             golden_gdn_chunk_h_final,
+             {"state": frob_ok(), "v_new": frob_ok(),
+              "final_state": compare_final_state(state_rows)})
+            for resume in initial_states]
+    if (replay or args.save_data) and len(plan) != 1:
+        parser.error("a capture or a replay carries one case; add --initial-state zero or nonzero")
+
+    for label, t, starts, fn, specs_fn, golden_fn, compare_fn in plan:
+        print(f"[case] {label}", flush=True)
+        result = run(
+            fn=fn,
+            specs=specs_fn(t=t, starts=starts),
+            golden_fn=golden_fn,
+            golden_data=args.golden_data,
+            runtime_dir=args.runtime_dir,
+            save_data=args.save_data,
+            compile_only=args.compile_only,
+            config=dict(backend_type=args.backend_type, execution_mode=args.execution_mode, device_id=args.device),
+            compare_fn=compare_fn,
+        )
+        if not result.passed:
+            if result.error:
+                print(result.error)
+            # Stop at the first failure: one device failure poisons the chip run lane, so
+            # every later case in this process reports a failure it did not cause.
+            raise SystemExit(f"FAILED at {label}")

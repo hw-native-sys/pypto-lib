@@ -574,8 +574,12 @@ def decode_accept_greedy(
                     for offset in pl.range(DRAFT_QUERY_ROWS):
                         if offset < draft_count and still_matching == 1:
                             target_tok = pl.read(target_sampled_ids, [req * VERIFY_ROWS + offset, 0])
+                            decision_flag = pl.read(target_sampled_ids, [req * VERIFY_ROWS + offset, 1])
                             draft_tok = pl.cast(pl.tile.read(old_tokens, [0, offset + 1]), pl.INT32)
-                            if target_tok == draft_tok and anchor + offset + 1 < limit:
+                            accepted_step = (decision_flag > 0) or (
+                                decision_flag == 0 and target_tok == draft_tok
+                            )
+                            if accepted_step and anchor + offset + 1 < limit:
                                 matched = pl.cast(offset + 1, pl.INT32)
                             else:
                                 still_matching = pl.cast(0, pl.INT32)

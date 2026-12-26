@@ -39,8 +39,6 @@ HC_DIM = M.hc_dim
 O_A_N_TILE = 128
 O_B_N_TILE = 128
 DECODE_B1_O_B_N_TILE = 256
-DECODE_ORDERED_K_TILE = 64
-DECODE_ORDERED_N_TILE = 128
 DECODE_B1_O_A_K_TILE = 256
 K_TILE = 128
 PREFILL_O_M_TILE = 128
@@ -319,7 +317,36 @@ def project_two_row_reference_reduce(
     return output
 
 
-def make_native_project_output(*, prefill, b1_rotated):
+@pl.jit.inline(auto_scope=False)
+def project_decode_groups(
+    rotated: pl.Tensor,
+    weights: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.BF16, pl.NZ],
+    projected: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+):
+    """Assign each live row tile and group column to one worker in a single O-A launch."""
+    panels = O_LORA // O_A_N_TILE
+    tiles = (num_tokens + 15) // 16 * LOCAL_O_GROUPS * panels
+    workers = pl.max(1, pl.min(tiles, pl.system.available_cluster_count()))
+    with pl.spmd(workers, name_hint="decode_o_a_groups"):
+        worker = pl.tile.get_block_idx()
+        for tile in pl.range(worker, tiles, workers):
+            row = tile // (LOCAL_O_GROUPS * panels) * 16
+            group = tile // panels % LOCAL_O_GROUPS
+            column = tile % panels * O_A_N_TILE
+            rows = pl.min(16, num_tokens - row)
+            seed = pl.tile.create([16, O_A_N_TILE], dtype=pl.FP32, target_memory=pl.MemorySpace.Acc, compact=True)
+            acc = pl.set_validshape(seed, rows, O_A_N_TILE)
+            for k in pl.pipeline(0, O_GROUP_IN, K_TILE, stage=2):
+                left = pl.load(rotated, [row, group * O_GROUP_IN + k], [16, K_TILE], valid_shape=[rows, K_TILE])
+                block = pl.load(weights, [group, k, column], [1, K_TILE, O_A_N_TILE], target_memory=pl.MemorySpace.Mat)
+                right = pl.reshape(block, [K_TILE, O_A_N_TILE])
+                acc = pl.matmul_acc(acc, left, right, init_cond=(k == 0))
+            projected = pl.store(pl.set_validshape(acc, rows, O_A_N_TILE), [row, group * O_LORA + column], projected)
+    return projected
+
+
+def make_native_project_output(*, prefill, already_rotated):
     project_a = make_gemm_bf16_native(k_subtile=0, weight_k=O_GROUP_IN, weight_n=O_LORA)
     project_b = make_gemm_bf16_native(k_subtile=0, weight_k=LOCAL_O_WIDTH, weight_n=D)
     prefill_a = make_gemm_bf16_native(k_subtile=PREFILL_BF16_K_SUBTILE, weight_k=O_GROUP_IN, weight_n=O_LORA)
@@ -366,7 +393,7 @@ def make_native_project_output(*, prefill, b1_rotated):
         tokens = pl.tensor.dim(output, 0)
         if prefill:
             rotated = rotate_output(attended, rope_cos, rope_sin, attended, num_tokens)
-        elif b1_rotated:
+        elif already_rotated:
             rotated = attended
         else:
             rotated = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
@@ -382,6 +409,8 @@ def make_native_project_output(*, prefill, b1_rotated):
             projected = project_one_row_groups(rotated, wo_a, projected)
         elif not prefill and TP_SIZE == 1 and num_tokens == 2:
             projected = project_two_row_groups(rotated, wo_a, projected)
+        elif not prefill and TP_SIZE == 1:
+            projected = project_decode_groups(rotated, wo_a, projected, num_tokens)
         elif not PACKED_ROUTED_WEIGHTS and not prefill and TP_SIZE == 2 and num_tokens == 1:
             projected = project_tp2_row_groups(
                 rotated, wo_a, projected, 1, DECODE_B1_O_A_K_TILE, 2, "proj_o_a_tp2_one_row",
@@ -422,7 +451,7 @@ def make_native_project_output(*, prefill, b1_rotated):
             if not prefill and num_tokens == 2:
                 project_two_row_reference_reduce(projected, wo_b, output)
             else:
-                partials = pl.create_tensor([REFERENCE_TP, tokens, D], dtype=pl.BF16)
+                partials = pl.create_tensor([REFERENCE_TP, tokens, ATTN_PARTIAL_WIDTH], dtype=pl.BF16)
                 reference_part(projected, wo_b, partials[0], num_tokens, 0, 0)
                 reference_part(projected, wo_b, partials[1], num_tokens, 2048, 0)
                 reference_part(projected, wo_b, partials[2], num_tokens, 4096, 0)
@@ -432,30 +461,30 @@ def make_native_project_output(*, prefill, b1_rotated):
                 else:
                     combine_reference_partials(partials, output, num_tokens)
         elif TP_SIZE == 2:
-            reference_part(projected, wo_b, pl.slice(output, [tokens, D], [0, 0]), num_tokens, 0, 0)
-            reference_part(projected, wo_b, pl.slice(output, [tokens, D], [0, D]), num_tokens, 2048, 0)
+            # Both partials share the full 2*D row stride.
+            reference_part(projected, wo_b, output, num_tokens, 0, 0)
+            reference_part(projected, wo_b, output, num_tokens, REFERENCE_O_WIDTH, D)
         else:
-            out_tile = pl.slice(output, [tokens, D], [0, 0])
             if not prefill and num_tokens == 1:
                 project_b(
-                    projected, wo_b, out_tile, num_tokens,
+                    projected, wo_b, output, num_tokens,
                     LOCAL_O_WIDTH, D, DECODE_B1_O_B_N_TILE, K_TILE, 24, "proj_o_b_b1",
                     0, 0, 16, stages=2, weight_offset=0,
                 )
             elif prefill and num_tokens >= PREFILL_O_M_TILE:
                 prefill_b(
-                    projected, wo_b, out_tile, num_tokens,
+                    projected, wo_b, output, num_tokens,
                     LOCAL_O_WIDTH, D, PREFILL_O_N_TILE, K_TILE, 24, "proj_o_b",
                     0, 0, PREFILL_O_M_TILE, stages=2, weight_offset=0,
                 )
             elif num_tokens >= 64:
                 project_b(
-                    projected, wo_b, out_tile, num_tokens,
+                    projected, wo_b, output, num_tokens,
                     LOCAL_O_WIDTH, D, 256, K_TILE, 24, "proj_o_b", 0, 0, 64, stages=1, weight_offset=0,
                 )
             else:
                 project_b(
-                    projected, wo_b, out_tile, num_tokens,
+                    projected, wo_b, output, num_tokens,
                     LOCAL_O_WIDTH, D, O_B_N_TILE, K_TILE, 24, "proj_o_b",
                     0, 0, 16, stages=1, weight_offset=0,
                 )
@@ -464,9 +493,9 @@ def make_native_project_output(*, prefill, b1_rotated):
     return project_output
 
 
-prefill_o_proj_nz = make_native_project_output(prefill=True, b1_rotated=False)
-_decode_o_proj_nz_rotated = make_native_project_output(prefill=False, b1_rotated=True)
-decode_o_proj_nz = make_native_project_output(prefill=False, b1_rotated=False)
+prefill_o_proj_nz = make_native_project_output(prefill=True, already_rotated=False)
+_decode_o_proj_nz_rotated = make_native_project_output(prefill=False, already_rotated=True)
+decode_o_proj_nz = make_native_project_output(prefill=False, already_rotated=False)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -479,171 +508,11 @@ def decode_o_proj_nz_from_attention(
     output: pl.Tensor[[T_DYN, ATTN_PARTIAL_WIDTH], pl.BF16],
     num_tokens: pl.Scalar[pl.INT32],
 ):
-    # Sparse attention has already rotated these rows.
-    tokens = pl.tensor.dim(attended, 0)
-    if num_tokens == 1 or (TP_SIZE == 1 and num_tokens == 2 and tokens == 2):
+    # Match attend_decode_selected. SWA and drafter callers still rotate in O-A.
+    if TP_SIZE == 1 or num_tokens == 1:
         _decode_o_proj_nz_rotated(attended, wo_a, wo_b, rope_cos, rope_sin, output, num_tokens)
     else:
         decode_o_proj_nz(attended, wo_a, wo_b, rope_cos, rope_sin, output, num_tokens)
-    return output
-
-
-@pl.jit.inline(auto_scope=False)
-def _project_ordered_decode_rows(
-    source: pl.Tensor,
-    weight: pl.Tensor,
-    output: pl.Tensor,
-    num_tokens: pl.Scalar[pl.INT32],
-    source_col: pl.Scalar[pl.INT32],
-    output_col: pl.Scalar[pl.INT32],
-    width: pl.constexpr,
-    output_width: pl.constexpr,
-    k_tile: pl.constexpr,
-    n_tile: pl.constexpr,
-    name_hint: pl.constexpr,
-):
-    """Accumulate each output panel in increasing K order in FP32."""
-    panels = output_width // n_tile
-    work = num_tokens * panels
-    workers = pl.min(work, pl.system.available_cluster_count())
-    for worker in pl.spmd(workers, name_hint=name_hint):
-        for block in pl.range(worker, work, pl.tile.get_block_num()):
-            row = block // panels
-            col = (block % panels) * n_tile
-            total = pl.tile.full([1, n_tile], dtype=pl.FP32, value=0.0)
-            for first in pl.pipeline(0, width, k_tile, stage=2):
-                value = pl.cast(pl.load(source, [row, source_col + first], [1, k_tile]), pl.FP32)
-                matrix = pl.cast(pl.load(weight, [first, col], [k_tile, n_tile]), pl.FP32)
-                column = pl.reshape(value, [k_tile, 1])
-                products = pl.row_expand_mul(matrix, column)
-                for inner in pl.range(k_tile):
-                    product = pl.tile.slice(products, [1, n_tile], [inner, 0])
-                    total = pl.add(total, product)
-            pl.store(pl.cast(total, pl.BF16, mode="rint"), [row, output_col + col], output)
-    return output
-
-
-@pl.jit.inline(auto_scope=False)
-def _swa_ordered_groups(
-    source: pl.Tensor,
-    weight: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.BF16, pl.ND],
-    output: pl.Tensor,
-):
-    # Match the ND view already used by the ordered SWA projection.
-    panels = O_LORA // DECODE_ORDERED_N_TILE
-    work = LOCAL_O_GROUPS * panels
-    workers = pl.min(work, pl.system.available_aiv_count())
-    with pl.spmd(workers, name_hint="proj_o_a_ordered_b4"):
-        worker = pl.tile.get_block_idx()
-        for block in pl.range(worker, work, workers):
-            group = block // panels
-            col = (block % panels) * DECODE_ORDERED_N_TILE
-            total = pl.tile.full([1, DECODE_ORDERED_N_TILE], dtype=pl.FP32, value=0.0)
-            for first in pl.pipeline(0, O_GROUP_IN, DECODE_ORDERED_K_TILE, stage=2):
-                active = pl.load(source, [0, group * O_GROUP_IN + first], [1, DECODE_ORDERED_K_TILE])
-                value = pl.cast(active, pl.FP32)
-                weight_nd = pl.load(weight, [group, first, col], [1, DECODE_ORDERED_K_TILE, DECODE_ORDERED_N_TILE])
-                matrix = pl.cast(pl.reshape(weight_nd, [DECODE_ORDERED_K_TILE, DECODE_ORDERED_N_TILE]), pl.FP32)
-                products = pl.row_expand_mul(matrix, pl.reshape(value, [DECODE_ORDERED_K_TILE, 1]))
-                for inner in pl.range(DECODE_ORDERED_K_TILE):
-                    product = pl.tile.slice(products, [1, DECODE_ORDERED_N_TILE], [inner, 0])
-                    total = pl.add(total, product)
-            pl.store(pl.cast(total, pl.BF16, mode="rint"), [0, group * O_LORA + col], output)
-    return output
-
-
-@pl.jit.inline(auto_scope=False)
-def _swa_ordered_groups_two_rows(
-    source: pl.Tensor,
-    weight: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.BF16, pl.ND],
-    output: pl.Tensor,
-):
-    panels = O_LORA // DECODE_ORDERED_N_TILE
-    panels_per_row = LOCAL_O_GROUPS * panels
-    work = 2 * panels_per_row
-    workers = pl.min(work, pl.system.available_aiv_count())
-    with pl.spmd(workers, name_hint="proj_o_a_ordered_two_rows"):
-        worker = pl.tile.get_block_idx()
-        for block in pl.range(worker, work, workers):
-            row = block // panels_per_row
-            group = block // panels % LOCAL_O_GROUPS
-            col = block % panels * DECODE_ORDERED_N_TILE
-            total = pl.tile.full([1, DECODE_ORDERED_N_TILE], dtype=pl.FP32, value=0.0)
-            for first in pl.pipeline(0, O_GROUP_IN, DECODE_ORDERED_K_TILE, stage=2):
-                active = pl.load(source, [row, group * O_GROUP_IN + first], [1, DECODE_ORDERED_K_TILE])
-                value = pl.cast(active, pl.FP32)
-                panel = pl.load(weight, [group, first, col], [1, DECODE_ORDERED_K_TILE, DECODE_ORDERED_N_TILE])
-                matrix = pl.cast(pl.reshape(panel, [DECODE_ORDERED_K_TILE, DECODE_ORDERED_N_TILE]), pl.FP32)
-                products = pl.row_expand_mul(matrix, pl.reshape(value, [DECODE_ORDERED_K_TILE, 1]))
-                for inner in pl.range(DECODE_ORDERED_K_TILE):
-                    product = pl.tile.slice(products, [1, DECODE_ORDERED_N_TILE], [inner, 0])
-                    total = pl.add(total, product)
-            pl.store(pl.cast(total, pl.BF16, mode="rint"), [row, group * O_LORA + col], output)
-    return output
-
-
-@pl.jit.inline(auto_scope=False)
-def _swa_ordered_groups_fallback(
-    rotated: pl.Tensor,
-    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.BF16, pl.ND],
-    projected: pl.Tensor,
-    num_tokens: pl.Scalar[pl.INT32],
-):
-    for group in pl.parallel(LOCAL_O_GROUPS):
-        _project_ordered_decode_rows(
-            rotated, wo_a[group], projected, num_tokens,
-            pl.cast(group * O_GROUP_IN, pl.INT32), pl.cast(group * O_LORA, pl.INT32),
-            O_GROUP_IN, O_LORA, DECODE_ORDERED_K_TILE, DECODE_ORDERED_N_TILE, "proj_o_a_ordered",
-        )
-    return projected
-
-
-@pl.jit.inline(auto_scope=False)
-def decode_swa_o_proj_ordered(
-    attended: pl.Tensor[[T_DYN, LOCAL_H * HEAD_DIM], pl.BF16],
-    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.BF16],
-    wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.BF16],
-    rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    output: pl.Tensor[[T_DYN, ATTN_PARTIAL_WIDTH], pl.BF16],
-    num_tokens: pl.Scalar[pl.INT32],
-    local_b4: pl.Scalar[pl.BOOL] = False,
-):
-    """Apply the ordered SWA projections independently to each active Decode token."""
-    tokens = pl.tensor.dim(attended, 0)
-    rotated = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    rotated = rotate_decode_b1(attended, rope_cos, rope_sin, rotated, num_tokens)
-    projected = pl.create_tensor([tokens, LOCAL_O_WIDTH], dtype=pl.BF16)
-    if TP_SIZE == 1:
-        if local_b4 and num_tokens == 1:
-            _swa_ordered_groups(rotated, wo_a, projected)
-        elif num_tokens == 2:
-            _swa_ordered_groups_two_rows(rotated, wo_a, projected)
-        else:
-            _swa_ordered_groups_fallback(rotated, wo_a, projected, num_tokens)
-    else:
-        _swa_ordered_groups_fallback(rotated, wo_a, projected, num_tokens)
-    if TP_SIZE == 1:
-        partials = pl.create_tensor([REFERENCE_TP, tokens, D], dtype=pl.BF16)
-        for shard in pl.parallel(REFERENCE_TP):
-            first = shard * REFERENCE_O_WIDTH
-            block = pl.slice(wo_b, [REFERENCE_O_WIDTH, D], [first, 0])
-            _project_ordered_decode_rows(projected, block, partials[shard], num_tokens, first, 0,
-                                         REFERENCE_O_WIDTH, D, DECODE_ORDERED_K_TILE,
-                                         DECODE_ORDERED_N_TILE, "ref_o_b_ordered")
-        combine_reference_partials(partials, output, num_tokens)
-    elif TP_SIZE == 2:
-        for shard in pl.parallel(2):
-            first = shard * REFERENCE_O_WIDTH
-            block = pl.slice(wo_b, [REFERENCE_O_WIDTH, D], [first, 0])
-            _project_ordered_decode_rows(projected, block, output, num_tokens, first, shard * D,
-                                        REFERENCE_O_WIDTH, D, DECODE_ORDERED_K_TILE,
-                                        DECODE_ORDERED_N_TILE, "ref_o_b_ordered_pair")
-    else:
-        output = _project_ordered_decode_rows(
-            projected, wo_b, output, num_tokens, 0, 0,
-            LOCAL_O_WIDTH, D, DECODE_ORDERED_K_TILE, DECODE_ORDERED_N_TILE, "proj_o_b_ordered",
-        )
     return output
 
 
@@ -897,7 +766,7 @@ def decode_tp_output_post_token(
                         )
                         acc = pl.add(acc, pl.cast(value, pl.FP32))
             reduced_tile = pl.cast(acc, pl.BF16, mode="rint")
-            reduced_f32 = pl.cast(reduced_tile, pl.FP32)
+            reduced_f32 = pl.tile.cast(reduced_tile, pl.FP32)
             if owner_rows:
                 pl.store(reduced_tile, [0, col], secondary)
                 hc_post_token_tile(
@@ -967,7 +836,7 @@ def decode_tp_owned_rows_post(
             reduced = pl.cast(acc, pl.BF16, mode="rint")
             pl.store(reduced, [row, col], secondary)
             hc_post_token_tile(
-                pl.cast(reduced, pl.FP32), residual_flat, post_mix, residual_mix_flat,
+                pl.tile.cast(reduced, pl.FP32), residual_flat, post_mix, residual_mix_flat,
                 output_flat, row, col, TP_COLUMNS,
             )
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="prefill_tp_release", deps=[reduce_tid]) as release_tid:
@@ -1013,7 +882,7 @@ def decode_local_output_post_token(
             zero = pl.tile.full([1, TP_COLUMNS], dtype=pl.FP32, value=0.0)
             acc = pl.add(zero, pl.cast(value, pl.FP32))
             reduced_tile = pl.cast(acc, pl.BF16, mode="rint")
-            reduced_f32 = pl.cast(reduced_tile, pl.FP32)
+            reduced_f32 = pl.tile.cast(reduced_tile, pl.FP32)
             if owner_rows:
                 pl.store(reduced_tile, [0, col], secondary)
                 hc_post_token_tile(
@@ -1056,7 +925,7 @@ def decode_local_tp_post(
                 value = pl.load(partial, [row, col], [1, TP_COLUMNS])
                 total = pl.add(total, pl.cast(value, pl.FP32))
             reduced = pl.cast(total, pl.BF16, mode="rint")
-            update = pl.cast(reduced, pl.FP32)
+            update = pl.tile.cast(reduced, pl.FP32)
             if owner_rows:
                 pl.store(reduced, [row, col], secondary)
                 hc_post_token_tile(update, residual_flat, post_mix, residual_mix_flat, output_flat,
@@ -1084,9 +953,9 @@ def decode_tp_output_post(
     collapsed: pl.Tensor[[T_DYN, D], pl.BF16],
     local_b4: pl.Scalar[pl.BOOL] = False,
 ):
-    """Fuse one Decode token's local TP reduction and mHC Post."""
+    """Keep multi-row TP1 output local and preserve the specialized single-token path."""
     tokens = pl.tensor.dim(output_partial, 0)
-    if TP_SIZE == 1 and num_tokens == 2:
+    if TP_SIZE == 1 and num_tokens >= 2:
         decode_local_tp_post(output_partial, residual, post_mix, residual_mix, incoming,
                              output, collapsed, num_tokens, False)
     elif num_tokens == 1:
@@ -1121,7 +990,7 @@ def l2_prefill_o_proj(
     rope_cos: pl.Tensor[[VALIDATION_ROWS, ROPE_DIM // 2], pl.FP32],
     rope_sin: pl.Tensor[[VALIDATION_ROWS, ROPE_DIM // 2], pl.FP32],
     counts: pl.Tensor[[1], pl.INT32],
-    output: pl.InOut[pl.Tensor[[VALIDATION_ROWS, D], pl.BF16]],
+    output: pl.InOut[pl.Tensor[[VALIDATION_ROWS, ATTN_PARTIAL_WIDTH], pl.BF16]],
 ):
     num_tokens = pl.read(counts, [0])
     workers = pl.min(VALIDATION_ROWS, pl.system.available_aiv_count())
@@ -1137,15 +1006,16 @@ def l2_prefill_o_proj(
 @pl.jit
 def l2_decode_swa_o_proj(
     attended: pl.Tensor[[VALIDATION_ROWS, LOCAL_H * HEAD_DIM], pl.BF16],
-    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.BF16],
-    wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.BF16],
+    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.BF16, pl.NZ],
+    wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.BF16, pl.NZ],
     rope_cos: pl.Tensor[[VALIDATION_ROWS, ROPE_DIM // 2], pl.FP32],
     rope_sin: pl.Tensor[[VALIDATION_ROWS, ROPE_DIM // 2], pl.FP32],
     counts: pl.Tensor[[1], pl.INT32],
-    output: pl.InOut[pl.Tensor[[VALIDATION_ROWS, D], pl.BF16]],
+    output: pl.InOut[pl.Tensor[[VALIDATION_ROWS, ATTN_PARTIAL_WIDTH], pl.BF16]],
 ):
     num_tokens = pl.read(counts, [0])
-    decode_swa_o_proj_ordered(attended, wo_a, wo_b, rope_cos, rope_sin, output, num_tokens, False)
+    if num_tokens > 0:
+        decode_o_proj_nz(attended, wo_a, wo_b, rope_cos, rope_sin, output, num_tokens)
     return output
 
 
@@ -1155,48 +1025,53 @@ def golden_grouped_output(grouped, wo_a, *, output_dtype=None):
     return value.to(output_dtype or torch.bfloat16)
 
 
-def _golden_ordered_bf16_mm(left, right):
-    """Apply BF16 multiplication and add each K contribution in FP32."""
-    shape = (*left.shape[:-1], right.shape[-1])
-    output = torch.zeros(shape, dtype=torch.float32, device=left.device)
-    left, right = left.float(), right.float()
-    for k in range(left.shape[-1]):
-        output.add_(left[..., k:k + 1] * right[..., k, :])
-    return output
+def _golden_cube_bf16_mm(left, right):
+    """Model A3 BF16 Cube by rounding the accumulator after each 16-term dot."""
+    left, right = left.double(), right.double()
+    acc = left.new_zeros((*left.shape[:-1], right.shape[-1]), dtype=torch.float32)
+    for k in range(0, left.shape[-1], 16):
+        panel = left[..., k:k + 16] @ right[..., k:k + 16, :]
+        acc = (acc.double() + panel).float()
+    return acc.bfloat16()
 
 
-def golden_o_proj(attended, cos, sin, wo_a, wo_b, *, output_dtype=None, sequential_projection=False):
+def golden_o_proj(attended, cos, sin, wo_a, wo_b, *, output_dtype=None, emulate_cube=False):
     """Evaluate inverse RoPE and the checkpoint's two BF16 output projections."""
     rope_dim = cos.shape[-1] * 2
     tail = rope_interleave(attended[..., -rope_dim:], cos, sin, inverse=True)
     rotated = torch.cat((attended[..., :-rope_dim], tail), dim=-1)
     groups = wo_a.shape[0]
     grouped = rotated.flatten(-2).unflatten(-1, (groups, -1))
-    if sequential_projection:
-        latent = _golden_ordered_bf16_mm(grouped, wo_a).bfloat16()
-        result = _golden_ordered_bf16_mm(latent.flatten(-2), wo_b)
+    if emulate_cube:
+        latent = _golden_cube_bf16_mm(grouped.transpose(0, 1), wo_a).transpose(0, 1)
+        result = _golden_cube_bf16_mm(latent.flatten(-2), wo_b)
     else:
         latent = golden_grouped_output(grouped, wo_a)
         result = latent.flatten(-2).float() @ wo_b.float()
     return result.to(output_dtype or torch.bfloat16)
 
 
-def golden_l2_o_proj(tensors, *, packed_weights):
+def golden_l2_o_proj(tensors):
     """Project the live rows and preserve the output tail."""
     from quant import unpack_bf16_nz
 
     count = int(tensors["counts"][0])
     attended = tensors["attended"][:count].reshape(count, LOCAL_H, HEAD_DIM)
     cos, sin = tensors["rope_cos"][:count], tensors["rope_sin"][:count]
-    wo_a, wo_b = tensors["wo_a"], tensors["wo_b"]
-    if packed_weights:
-        wo_a = unpack_bf16_nz(wo_a)
-        wo_b = unpack_bf16_nz(wo_b)
-    result = golden_o_proj(attended, cos, sin, wo_a, wo_b, sequential_projection=not packed_weights)
+    wo_a = unpack_bf16_nz(tensors["wo_a"])
+    wo_b = unpack_bf16_nz(tensors["wo_b"])
+    # Preserve the BF16 rounding boundary of each TP4 partial on wider ranks.
+    parts = REFERENCE_TP // TP_SIZE
+    shards = zip(attended.chunk(parts, dim=1), wo_a.chunk(parts), wo_b.chunk(parts))
+    partials = [golden_o_proj(x, cos, sin, a, b, emulate_cube=True) for x, a, b in shards]
+    if TP_SIZE == 1:
+        result = sum(part.float() for part in partials).bfloat16()
+    else:
+        result = torch.cat(partials, dim=-1)
     tensors["output"][:count].copy_(result)
 
 
-def build_validation_specs(count, *, packed_weights, wo_a, wo_b):
+def build_validation_specs(count, *, wo_a, wo_b):
     from golden import TensorSpec
 
     from utils import prepare_forward_rope_tables
@@ -1205,9 +1080,8 @@ def build_validation_specs(count, *, packed_weights, wo_a, wo_b):
     cos, sin = prepare_forward_rope_tables(2 * VALIDATION_ROWS)
     rng = torch.Generator().manual_seed(41)
     attended = torch.randn(VALIDATION_ROWS, LOCAL_H * HEAD_DIM, generator=rng).bfloat16()
-    if packed_weights:
-        wo_a = pack_bf16_nz(wo_a)
-        wo_b = pack_bf16_nz(wo_b)
+    wo_a = pack_bf16_nz(wo_a)
+    wo_b = pack_bf16_nz(wo_b)
     return [
         TensorSpec("attended", list(attended.shape), attended.dtype, init_value=attended),
         TensorSpec("wo_a", list(wo_a.shape), wo_a.dtype, init_value=wo_a),
@@ -1215,14 +1089,13 @@ def build_validation_specs(count, *, packed_weights, wo_a, wo_b):
         TensorSpec("rope_cos", [VALIDATION_ROWS, ROPE_DIM // 2], torch.float32, init_value=cos[0, -VALIDATION_ROWS:]),
         TensorSpec("rope_sin", [VALIDATION_ROWS, ROPE_DIM // 2], torch.float32, init_value=sin[0, -VALIDATION_ROWS:]),
         TensorSpec("counts", [1], torch.int32, init_value=count),
-        TensorSpec("output", [VALIDATION_ROWS, D], torch.bfloat16, init_value=1),
+        TensorSpec("output", [VALIDATION_ROWS, ATTN_PARTIAL_WIDTH], torch.bfloat16, init_value=1),
     ]
 
 
 if __name__ == "__main__":
     import argparse
     import json
-    from functools import partial
 
     from golden import ratio_allclose, run
 
@@ -1236,7 +1109,7 @@ if __name__ == "__main__":
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
 
-    phase_cases = (("prefill", (17, 129), l2_prefill_o_proj), ("decode-swa", (1, 3), l2_decode_swa_o_proj))
+    phase_cases = (("prefill", (17, 129), l2_prefill_o_proj), ("decode-swa", (1, 3, 12), l2_decode_swa_o_proj))
     generator = torch.Generator().manual_seed(42)
     reports = []
     passed = True
@@ -1246,14 +1119,13 @@ if __name__ == "__main__":
     for phase, counts, kernel in phase_cases:
         if args.phase is not None and phase != args.phase:
             continue
-        packed_weights = phase == "prefill"
         for count in counts if args.num_tokens is None else (args.num_tokens,):
-            specs = build_validation_specs(count, packed_weights=packed_weights, wo_a=wo_a, wo_b=wo_b)
+            specs = build_validation_specs(count, wo_a=wo_a, wo_b=wo_b)
             print(f"A3_OUTPUT_PROJECTION phase={phase} tokens={count}", flush=True)
             result = run(
                 fn=kernel,
                 specs=specs,
-                golden_fn=partial(golden_l2_o_proj, packed_weights=packed_weights),
+                golden_fn=golden_l2_o_proj,
                 compare_fn={"output": ratio_allclose(atol=0.003, rtol=1.0 / 128, max_error_ratio=0.0)},
                 config={"backend_type": args.platform, "execution_mode": args.sim, "device_id": args.device},
                 compile_only=args.compile_only,

@@ -726,31 +726,23 @@ l2_distributed_markov_sample = pl.jit(auto_scope=False)(
 
 @pl.jit.host
 def l3_distributed_markov_sample(
-    head_hidden: pl.Tensor[[WORLD_SIZE, B_DYN, DSPARK_QUERY_WIDTH, D], pl.BF16],
-    final_norm_weight: pl.Tensor[[WORLD_SIZE, D], pl.BF16],
-    lm_head_weight: pl.Tensor[[WORLD_SIZE, VOCAB_PER_TP, D], pl.BF16],
-    logit_row_indices: pl.Tensor[[WORLD_SIZE, MAX_LOGIT_ROWS], pl.INT32],
-    num_sampled: pl.Tensor[[WORLD_SIZE, B_DYN], pl.INT32],
-    last_sampled: pl.Tensor[[WORLD_SIZE, B_DYN], pl.INT64],
-    next_prefill_tokens: pl.Tensor[[WORLD_SIZE, B_DYN], pl.INT64],
-    markov_w1: pl.Tensor[[WORLD_SIZE, VOCAB, DSPARK_MARKOV_RANK], pl.BF16],
-    markov_w2: pl.Tensor[[WORLD_SIZE, VOCAB, DSPARK_MARKOV_RANK], pl.BF16],
-    confidence_head_weight: pl.Tensor[
-        [WORLD_SIZE, 1, D + DSPARK_MARKOV_RANK], pl.FP32
-    ],
+    head_hidden: pl.Array[WORLD_SIZE, pl.Tensor[[B_DYN, DSPARK_QUERY_WIDTH, D], pl.BF16]],
+    final_norm_weight: pl.Array[WORLD_SIZE, pl.Tensor[[D], pl.BF16]],
+    lm_head_weight: pl.Array[WORLD_SIZE, pl.Tensor[[VOCAB_PER_TP, D], pl.BF16]],
+    logit_row_indices: pl.Array[WORLD_SIZE, pl.Tensor[[MAX_LOGIT_ROWS], pl.INT32]],
+    num_sampled: pl.Array[WORLD_SIZE, pl.Tensor[[B_DYN], pl.INT32]],
+    last_sampled: pl.Array[WORLD_SIZE, pl.Tensor[[B_DYN], pl.INT64]],
+    next_prefill_tokens: pl.Array[WORLD_SIZE, pl.Tensor[[B_DYN], pl.INT64]],
+    markov_w1: pl.Array[WORLD_SIZE, pl.Tensor[[VOCAB, DSPARK_MARKOV_RANK], pl.BF16]],
+    markov_w2: pl.Array[WORLD_SIZE, pl.Tensor[[VOCAB, DSPARK_MARKOV_RANK], pl.BF16]],
+    confidence_head_weight: pl.Array[WORLD_SIZE, pl.Tensor[[1, D + DSPARK_MARKOV_RANK], pl.FP32]],
     draft_token_ids: pl.Out[
-        pl.Tensor[[WORLD_SIZE, B_DYN, DSPARK_QUERY_WIDTH], pl.INT32]
+        pl.Array[WORLD_SIZE, pl.Tensor[[B_DYN, DSPARK_QUERY_WIDTH], pl.INT32]]
     ],
     confidence_probs: pl.Out[
-        pl.Tensor[[WORLD_SIZE, B_DYN, DSPARK_QUERY_WIDTH], pl.FP32]
+        pl.Array[WORLD_SIZE, pl.Tensor[[B_DYN, DSPARK_QUERY_WIDTH], pl.FP32]]
     ],
 ):
-    head_hidden.bind_dynamic(1, B_DYN)
-    num_sampled.bind_dynamic(1, B_DYN)
-    last_sampled.bind_dynamic(1, B_DYN)
-    next_prefill_tokens.bind_dynamic(1, B_DYN)
-    draft_token_ids.bind_dynamic(1, B_DYN)
-    confidence_probs.bind_dynamic(1, B_DYN)
     hidden_window_buf = pld.alloc_window_buffer(GROUP_LOGIT_ROWS * D * 2)
     logits_window_buf = pld.alloc_window_buffer(MAX_LOGIT_ROWS * VOCAB * 4)
     hidden_done_buf = pld.alloc_window_buffer(TP_SIZE * 4)
