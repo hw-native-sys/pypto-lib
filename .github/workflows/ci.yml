@@ -60,7 +60,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       sim_matrix: ${{ steps.check.outputs.sim_matrix }}
-      a2a3_files: ${{ steps.check.outputs.a2a3_files }}
       device_matrix: ${{ steps.check.outputs.device_matrix }}
       a2a3sim_files: ${{ steps.check.outputs.a2a3sim_files }}
       a5sim_files: ${{ steps.check.outputs.a5sim_files }}
@@ -69,7 +68,6 @@ jobs:
       run_deepseek_serving_tests: ${{ steps.check.outputs.run_deepseek_serving_tests }}
       run_dspark_serving_tests: ${{ steps.check.outputs.run_dspark_serving_tests }}
       run_v41_a5_serving_tests: ${{ steps.check.outputs.run_v41_a5_serving_tests }}
-      a5_files: ${{ steps.check.outputs.a5_files }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -77,6 +75,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.10"
+      - name: Restore daily model timings
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: device-times.json
+          key: device-times-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: device-times-v1-
       - id: check
         shell: bash
         run: |
@@ -113,7 +118,7 @@ jobs:
           # Device and simulator entries share platform ownership; simulator
           # selection additionally honors file-level exclusions such as no-sim.
           SIM_PLATFORMS=()
-          DEVICE_PLATFORMS=()
+          DEVICE_SELECTIONS=()
           for platform in a2a3 a2a3sim a5 a5sim; do
             # Main pushes run the full examples suite on A2/A3 and both
             # simulators; A5 device coverage stays in PR and daily CI.
@@ -124,17 +129,17 @@ jobs:
             else
               FILES=$(printf '%s\n' "$CHANGED_FILES" | python .github/scripts/detect_changes.py --platform "$platform")
             fi
-            echo "${platform}_files=$FILES" >> "$GITHUB_OUTPUT"
             if [[ "$platform" = *sim ]] && [ -n "$FILES" ]; then
+              echo "${platform}_files=$FILES" >> "$GITHUB_OUTPUT"
               SIM_PLATFORMS+=("$platform")
             elif [ -n "$FILES" ]; then
-              DEVICE_PLATFORMS+=("$platform")
+              DEVICE_SELECTIONS+=("$platform" "$FILES")
             fi
             echo "Selected $platform files: $FILES"
           done
           SIM_MATRIX=$(python -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "${SIM_PLATFORMS[@]}")
           echo "sim_matrix=$SIM_MATRIX" >> "$GITHUB_OUTPUT"
-          DEVICE_MATRIX=$(python -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "${DEVICE_PLATFORMS[@]}")
+          DEVICE_MATRIX=$(python .github/scripts/run_device_tests.py --matrix "${DEVICE_SELECTIONS[@]}")
           echo "device_matrix=$DEVICE_MATRIX" >> "$GITHUB_OUTPUT"
 
           # Serving e2e jobs are model-specific and expensive. CI-infra edits
@@ -220,13 +225,13 @@ jobs:
           files: ${{ needs.detect-changes.outputs[format('{0}_files', matrix.platform)] }}
 
   device:
-    name: device (${{ matrix.platform }})
+    name: device (${{ matrix.platform }})${{ matrix.shard == 2 && ' shard 2' || '' }}
     needs: detect-changes
     if: needs.detect-changes.outputs.device_matrix != '[]'
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(needs.detect-changes.outputs.device_matrix) }}
+        include: ${{ fromJSON(needs.detect-changes.outputs.device_matrix) }}
     runs-on: ${{ fromJSON(matrix.platform == 'a5' && '["self-hosted", "linux", "npu-a5", "pr"]' || '["self-hosted", "linux", "npu", "a3"]') }}
     # Must exceed a single task-submit's worst case (--timeout 3600 queue wait +
     # --max-time 900 run), or the job dies before task-submit's own timeout can
@@ -275,13 +280,13 @@ jobs:
         uses: ./.github/actions/run-device-tests
         with:
           platform: ${{ matrix.platform }}
-          files: ${{ needs.detect-changes.outputs[format('{0}_files', matrix.platform)] }}
+          files: ${{ matrix.files }}
 
       - name: Upload failure diagnostics
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.platform }}-failure-diagnostics
+          name: ${{ matrix.platform }}-failure-diagnostics-${{ matrix.shard }}
           retention-days: 7
           if-no-files-found: ignore
           path: |
