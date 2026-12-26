@@ -4,12 +4,12 @@ Use the same environment, checkpoint, prompts, eight ranks and pinned
 A5 graph as the [synchronous run in #2209](https://github.com/hw-native-sys/pypto-lib/pull/2209). The two optional
 workers reuse its prefill handoff, weights, state and decode code.
 Each mode requires a separate process and the same native reference.
-The checkout must include the graph from #2208 and the synchronous
-recipe from #2209. Before those changes land, use a clean integration
-branch based on current main and merge the three PR heads in order.
+Start from main with the graph from #2208. Until #2209 lands, use a
+clean integration branch and merge the synchronous recipe before
+the asynchronous extension. Once #2209 lands, fetch only #2210.
 
 ```bash
-for pr in 2208 2209 2210; do
+for pr in 2209 2210; do
   git fetch https://github.com/hw-native-sys/pypto-lib.git "refs/pull/$pr/head"
   git merge --no-edit FETCH_HEAD
 done
@@ -43,6 +43,8 @@ python "$recipe/compare_v41.py" "$out/sync.json" "$out/pre.json" "$out/async.jso
 GLOO_SOCKET_IFNAME=lo python -m pytest -q "$recipe/validate_v41_pipeline.py"
 ```
 
+Each mixed report must have `native_match` set to true. Regenerate
+older reports with `--reference` using the current synchronous recipe.
 The comparison rejects different checkpoint fingerprints, graph
 digests, package versions, KV budgets, conversion policies, prompts,
 IDs or rank receipts. Compare

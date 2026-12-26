@@ -242,7 +242,7 @@ def test_timing_requires_identical_work_and_counts_all_intervals():
     )
     before = dict(
         mode="capture", sha256="a" * 64, versions={}, kv_bytes=1024, allow_requantize=False, results=[item],
-        worker="sync", init_seconds=3, checkpoint="c" * 64,
+        worker="sync", native_match=True, init_seconds=3, checkpoint="c" * 64,
     )
     after = deepcopy(before)
     after["worker"] = "async"
@@ -270,3 +270,15 @@ def test_timing_requires_identical_work_and_counts_all_intervals():
     after["sha256"] = "b" * 64
     with pytest.raises(ValueError, match="sha256"):
         compare([before, after])
+
+
+@pytest.mark.parametrize("matched", [False, None, 1, "missing"])
+def test_compare_rejects_unverified_results(matched):
+    from compare_v41 import compare
+
+    run = dict(mode="capture", sha256="a" * 64, versions={}, kv_bytes=1024, allow_requantize=False,
+               results=[dict(token_ids=[1])], worker="sync", init_seconds=0, checkpoint="c" * 64)
+    if matched != "missing":
+        run["native_match"] = matched
+    with pytest.raises(ValueError, match="native reference"):
+        compare([run, run])

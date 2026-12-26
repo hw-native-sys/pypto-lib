@@ -40,6 +40,8 @@ def compare(runs):
     first = runs[0]
     length = len(first["results"][0]["token_ids"])
     for run in runs:
+        if run.get("native_match") is not True:
+            raise ValueError("Expected a successful native reference comparison for every run")
         for field in ("checkpoint", "sha256", "kv_bytes", "versions", "allow_requantize"):
             if run[field] != first[field]:
                 raise ValueError(f"Cannot compare different {field}")
