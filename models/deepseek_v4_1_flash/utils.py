@@ -398,13 +398,13 @@ def prefill_attention_peak(local, projected_rows, live_rows, *, full_rows=0, ind
     return max(packed + mhc, packed + projected, window + projected + indexed, full)
 
 
-def _mla_buffers(active):
+def _mla_buffers(active, *, output_rows=None):
     from o_proj import ROW_TILE as O_ROW_TILE
 
     payload = heap_align(active * Q_WIDTH)
     scales = heap_align(heap_align(active, 16) * (Q_WIDTH // MX_GROUP))
     scratch = heap_align(active * (Q_WIDTH // MX_GROUP))
-    rows = heap_align(active, O_ROW_TILE)
+    rows = heap_align(active if output_rows is None else output_rows, O_ROW_TILE)
     return payload, scales, scratch, heap_align(rows * (O_WIDTH // MX_GROUP)), heap_align(rows * O_WIDTH)
 
 
@@ -441,10 +441,11 @@ def prefill_dense_width(keys):
     return heap_align(min(keys, M.max_position_embeddings), 256)
 
 
-def prefill_dense_tile(keys):
-    # dense_prefill_tile caps each chunk's BF16 logits at 512 MiB.
+def prefill_dense_tile(keys, *, max_query_rows=1024, score_budget_mib=512):
+    # Match dense_prefill_tile's BF16 score budget and M256 alignment.
     width = max(256, prefill_dense_width(keys))
-    return 256 * min(4, max(1, (512 * 1024**2 // (256 * 2)) // width))
+    tiles = (score_budget_mib * 1024**2 // (256 * 2)) // width
+    return 256 * min(max_query_rows // 256, max(1, tiles))
 
 
 def prefill_indexed_bytes(active, gather_rows, tile, index_bytes, *, max_row_keys=None, compressor=0):
@@ -474,7 +475,14 @@ def _attention_inputs(specs, args, extra_inputs):
     if not getattr(args, "golden_data", None) or getattr(args, "compile_only", False):
         lengths, _ = prefill_batch_layout(args)
         counts = {sum(group) for group in lengths}
-        return by_name, {(count, prefill_local_tokens(count)) for count in counts}
+        if C.CP_SIZE == 1:
+            return by_name, {(count, count) for count in counts}
+        # A shorter shard can leave a larger hole in HBG's size-ordered placement.
+        return by_name, {
+            (count, rows.numel())
+            for count in counts
+            for rows in prefill_head_tail_rows([count], C.CP_SIZE)
+        }
 
     # Only the counts need values. Inspect other shapes without reading their storage.
     from torch._subclasses.fake_tensor import FakeTensorMode
@@ -482,10 +490,12 @@ def _attention_inputs(specs, args, extra_inputs):
     inputs = Path(args.golden_data) / "in"
     counts = torch.load(inputs / "kv_token_count.pt", map_location="cpu", weights_only=True)
     active = counts
-    names = ["history_slots", "q_window_indices", "window_cache"]
+    names = ["history_slots", "q_window_indices"]
     if C.CP_SIZE > 1:
         active = torch.load(inputs / "q_token_count.pt", map_location="cpu", weights_only=True)
         names.append("kv_write_slots")
+    else:
+        names.append("window_cache")
     with FakeTensorMode():
         for name in (*names, *extra_inputs):
             by_name[name] = torch.load(inputs / f"{name}.pt", map_location="cpu", weights_only=True)
@@ -522,11 +532,12 @@ class PrefillAttentionInputs:
             self.owners = heap_align(pages * rows * 4)
 
     def indexed_heap(self, peak):
-        entry = self.entry + self.writers + self.owners + _mx_bytes(_qkv_rows(max(self.local, self.current)), D)
+        # MegaMHC projects the local shard, even when the global KV capacity is larger.
+        entry = self.entry + self.writers + self.owners + _mx_bytes(_qkv_rows(self.local), D)
         return prefill_ring_heap(max(peak, entry), entry=entry)
 
 
-class PrefillIndexWorkspace:
+class PrefillAttentionWorkspace:
     """Track the buffer users and dependencies that determine the standalone HBG span.
 
     A buffer can reuse a range only if every user of its previous contents has
@@ -536,65 +547,40 @@ class PrefillIndexWorkspace:
     def __init__(self, inputs):
         self.before = []
         self.buffers = []
-        self.mhc = self.task()
-        self.qa = self.task(self.mhc)
+        self.local = inputs.local
         self.positions = self.task()
         self.kv_users = self.buffer(inputs.kv)
-        if C.CP_SIZE == 1:
-            history = self.task()
-            self.window = self.task(history, self.qa, self.positions)
-            clear = self.task()
-            claim = self.task(clear)
-            resolve = self.task(claim)
-            self.publish = self.task(self.window, resolve)
-            self.buffer(inputs.writers, claim, resolve, self.publish)
-            self.buffer(inputs.owners, clear, claim, resolve)
-            self.kv_users.update((history, self.window))
+        self.kv_ready = None
+        self.merged_users = self.buffer(inputs.merged) if inputs.merged else None
+        self.position_users = self.buffer(inputs.positions, self.positions)
+
+    def reserve_mla_scratch(self, chunk):
+        """Reserve scratch at its allocation site and attach the MLA reader later."""
+        _, _, scratch, _, _ = _mla_buffers(chunk)
+        return self.buffer(scratch)
+
+    def attention(self, chunk, qb, q_users, *selections, output_rows=None, scratch_users=None):
+        # All MLA chunks depend on the producers, not on earlier MLA readers.
+        if self.kv_ready is None:
+            self.kv_ready = tuple(self.kv_users)
+        if self.merged_users is None:
+            # SWA reads the supplied window indices directly.
+            mla = self.task(qb, *self.kv_ready)
         else:
-            # CP first writes a local shard. Only the restore task writes the shared KV.
-            self.window = self.task(self.qa, self.positions)
-        self.merged_users = self.buffer(inputs.merged)
-        self.padded = _qkv_rows(inputs.local)
-        self.buffer(self.padded * D, self.mhc, self.qa)
-        self.buffer(self.padded * (D // MX_GROUP), self.mhc, self.qa)
-        self.buffer(_mhc_scratch(inputs.local), self.mhc)
-        self.position_users = self.buffer(inputs.positions, self.positions, self.window)
-
-    def gather_keys(self, keys, *deps):
-        self.gather = self.task(*deps)
-        self.key_users = self.buffer(keys * (M.index_head_dim // 2), self.gather)
-        self.scale_users = self.buffer(keys * 4, self.gather)
-        self.projection = self.buffer(self.padded * (Q_LORA + HEAD_DIM) * 2, self.qa, self.window)
-        # Each MLA chunk depends on the KV producers, not on earlier MLA readers.
-        self.kv_ready = tuple(self.kv_users)
-
-    def query(self, chunk):
-        rows = _qkv_rows(chunk)
-        norm = self.task(self.qa)
-        self.projection.add(norm)
-        self.qb = self.task(norm)
-        self.index_q = self.task(norm)
-        self.pack = self.task(self.index_q, self.positions)
-        self.position_users.add(self.pack)
-        self.weights = self.task(self.mhc)
-        self.q_users = self.buffer(rows * Q_WIDTH * 2, self.qb)
-        self.buffer(rows * Q_LORA, norm, self.qb, self.index_q)
-        self.buffer(rows * (Q_LORA // MX_GROUP), norm, self.qb, self.index_q)
-
-    def output(self, chunk, score, select):
-        self.key_users.add(score)
-        self.scale_users.add(score)
-        merge = self.task(select)
-        mla = self.task(self.qb, merge, *self.kv_ready)
-        self.merged_users.update((merge, mla))
-        self.q_users.add(mla)
+            merge = self.task(*selections)
+            mla = self.task(qb, merge, *self.kv_ready)
+            self.merged_users.update((merge, mla))
+        q_users.add(mla)
         self.kv_users.add(mla)
         self.position_users.add(mla)
         output = self.task(mla)
-        payload, scales, scratch, out_scales, out = _mla_buffers(chunk)
+        payload, scales, scratch, out_scales, out = _mla_buffers(chunk, output_rows=output_rows)
         self.buffer(payload, mla, output)
         self.buffer(scales, mla, output)
-        self.buffer(scratch, mla)
+        if scratch_users is None:
+            self.buffer(scratch, mla)
+        else:
+            scratch_users.add(mla)
         self.buffer(out_scales, output)
         self.buffer(out, output)
 
@@ -625,6 +611,104 @@ class PrefillIndexWorkspace:
         return max(end for _, end, _, _ in placed)
 
 
+class PrefillIndexWorkspace(PrefillAttentionWorkspace):
+    """Model separate MegaMHC and Q-A/window tasks, with optional Index-K gathering."""
+
+    def __init__(self, inputs, *, has_queries=True, entry_keys=0):
+        super().__init__(inputs)
+        # C1A reserves Index-K in the first L2 allocation group. HBG uses
+        # allocation order to break ties with an equally sized MHC payload.
+        self.key_users = self.scale_users = None
+        if entry_keys:
+            self._reserve_keys(entry_keys)
+        self.mhc = self.task()
+        self.qa = self.task(self.mhc) if has_queries else None
+        users = (self.mhc, self.qa) if has_queries else (self.mhc,)
+        padded = _qkv_rows(self.local)
+        self.buffer(padded * D, *users)
+        self.buffer(padded * (D // MX_GROUP), *users)
+        self.buffer(_mhc_scratch(inputs.local), self.mhc)
+        if C.CP_SIZE == 1:
+            if not has_queries:
+                return
+            history = self.task()
+            self.window = self.task(history, self.qa, self.positions)
+            clear = self.task()
+            claim = self.task(clear)
+            resolve = self.task(claim)
+            self.publish = self.task(self.window, resolve)
+            self.buffer(inputs.writers, claim, resolve, self.publish)
+            self.buffer(inputs.owners, clear, claim, resolve)
+            self.kv_users.update((history, self.window))
+        else:
+            # An empty shard still joins the gather, independently of MegaMHC.
+            self.window = self.task(self.qa, self.positions) if has_queries else self.task(self.positions)
+        self.position_users.add(self.window)
+
+    def cp_window(self, count, *deps):
+        """Restore the gathered KV rows and retain a separate source for cache publication."""
+        shard = self.local * HEAD_DIM * 2
+        send = self.task(self.window, *deps)
+        gather = self.task(send)
+        restore = self.task(gather)
+        history = self.task(restore)
+        self.kv_users.update((restore, history))
+        self.buffer(shard, self.window, send)
+        self.buffer(shard * C.CP_SIZE, gather, restore)
+        self.buffer(max(1, count) * HEAD_DIM * 2, restore, self.task(history))
+        return history
+
+    def _reserve_keys(self, rows):
+        self.key_users = self.buffer(rows * (M.index_head_dim // 2))
+        self.scale_users = self.buffer(rows * 4)
+
+    def prepare_queries(self, *deps, gather_rows=0):
+        """Account for the optional Index-K gather and the shared Q-A/window projection."""
+        # C2A allocates Index-K at the gather. Both layouts attach the same users.
+        if gather_rows:
+            self._reserve_keys(gather_rows)
+        self.gather = None
+        if self.key_users is not None:
+            self.gather = self.task(*deps)
+            self.key_users.add(self.gather)
+            self.scale_users.add(self.gather)
+        rows = _qkv_rows(self.local)
+        self.projection = self.buffer(rows * (Q_LORA + HEAD_DIM) * 2, self.window)
+        if self.qa is not None:
+            self.projection.add(self.qa)
+
+    def query(self, chunk, *, joint=False):
+        rows = _qkv_rows(chunk)
+        norm = self.task(self.qa)
+        self.projection.add(norm)
+        self.qb = self.task(norm)
+        users = [norm, self.qb]
+        if self.gather is not None:
+            self.index_q = self.qb if joint else self.task(norm)
+            self.pack = self.task(self.index_q, self.positions)
+            self.position_users.add(self.pack)
+            self.weights = self.task(self.mhc)
+            users.append(self.index_q)
+        self.q_users = self.buffer(rows * Q_WIDTH * 2, self.qb)
+        self.buffer(rows * Q_LORA, *users)
+        self.buffer(rows * (Q_LORA // MX_GROUP), *users)
+
+    def score(self, chunk, *deps):
+        """Track the per-chunk Index-Q projection and packing through the score task."""
+        score = self.task(self.gather, self.pack, self.weights, *deps)
+        projected, scales, payload, weights = prefill_index_query_buffers(chunk)
+        self.buffer(scales, self.pack, score)
+        self.buffer(projected, self.index_q, self.pack)
+        self.buffer(payload, self.pack, score)
+        self.buffer(weights, self.weights, score)
+        return score, self.task(score)
+
+    def output(self, chunk, score, select):
+        self.key_users.add(score)
+        self.scale_users.add(score)
+        self.attention(chunk, self.qb, self.q_users, select)
+
+
 def check_prefill_heaps(args, launch, boundaries, *, cp=1):
     """Check launch configs against known HBG boundaries without materializing fixtures."""
     from copy import copy
@@ -635,7 +719,8 @@ def check_prefill_heaps(args, launch, boundaries, *, cp=1):
         case = copy(args)
         case.golden_data = None
         case.tokens, case.dp_tokens = capacity, None
-        case.query_lens, case.start_pos = [lengths], [[prefix] * len(lengths)]
+        prefixes = [prefix] * len(lengths) if isinstance(prefix, int) else prefix
+        case.query_lens, case.start_pos = [lengths], [prefixes]
         _, config = launch(case)
         expected = tuple(gib * GIB for gib in rings)
         if config["ring_heap"] != expected:
