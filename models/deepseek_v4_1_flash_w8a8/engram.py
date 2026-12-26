@@ -37,10 +37,9 @@ DOT_SCALE = D**-0.5
 T_TILE = 16
 K_TILE = 128
 N_TILE = 64
-WIDEN_N_TILE = 256
-WIDEN_STRIPS = 16
 DECODE_ENGRAM_K_TILE = 256
 DECODE_ENGRAM_N_TILE = 128
+ROW_TILE = 64
 PREFILL_M_TILE = 128
 PREFILL_MIN_ROWS = 1024
 D_TILE = 512
@@ -76,29 +75,6 @@ def restore_wave(
                     zeros = pl.tile.full([N_HASH_COLS, HEAD_DIM], dtype=pl.BF16, value=0.0)
                     pl.store(zeros, [block * N_HASH_COLS, 0], flat)
     return lookup
-
-
-@pl.jit.inline
-def engram_cast_to_fp32(source: pl.Tensor, output: pl.Tensor):
-    """Widen contiguous strips of dense KV, allowing a tile to span tokens."""
-    rows = pl.tensor.dim(source, 0)
-    strips = rows * (KV_OUT // WIDEN_N_TILE)
-    source_flat = pl.reshape(source, [strips, WIDEN_N_TILE])
-    output_flat = pl.reshape(output, [strips, WIDEN_N_TILE])
-    blocks = (strips + WIDEN_STRIPS - 1) // WIDEN_STRIPS
-    workers = pl.max(1, pl.min(pl.min(blocks, 32), pl.system.available_aiv_count()))
-    for worker in pl.spmd(workers, name_hint="engram_widen"):
-        for block in pl.range(worker, blocks, workers):
-            start = block * WIDEN_STRIPS
-            valid_strips = pl.min(WIDEN_STRIPS, strips - start)
-            value = pl.slice(
-                source_flat, [WIDEN_STRIPS, WIDEN_N_TILE], [start, 0], valid_shape=[valid_strips, WIDEN_N_TILE]
-            )
-            widened = pl.cast(value, pl.FP32)
-            output_flat[start:start + WIDEN_STRIPS, 0:WIDEN_N_TILE] = pl.set_validshape(
-                widened, valid_strips, WIDEN_N_TILE
-            )
-    return output
 
 
 @pl.jit.inline(auto_scope=False)
@@ -166,8 +142,6 @@ def engram_gate(
     original_query: pl.Tensor,
     x: pl.Tensor,
     out: pl.Tensor,
-    output_fp32: pl.constexpr,
-    kv_bf16: pl.constexpr,
 ):
     """Gate projected keys and values into each residual stream copy."""
     t_dim = pl.tensor.dim(kv, 0)
@@ -190,8 +164,7 @@ def engram_gate(
             for d0 in pl.range(0, D, D_TILE):
                 x_raw = pl.load(query_flat, [t0, c * D + d0], [T_TILE, D_TILE], valid_shape=[valid_rows, D_TILE])
                 key_raw = pl.load(kv, [t0, c * D + d0], [T_TILE, D_TILE], valid_shape=[valid_rows, D_TILE])
-                if kv_bf16:
-                    key_raw = pl.cast(key_raw, pl.FP32)
+                key_raw = pl.cast(key_raw, pl.FP32)
                 key_d = pl.set_validshape(pl.fillpad(key_raw, pad_value=pl.PadValue.zero), T_TILE, D_TILE)
                 x_d = pl.set_validshape(pl.fillpad(x_raw, pad_value=pl.PadValue.zero), T_TILE, D_TILE)
                 sq_x = pl.add(sq_x, pl.reshape(pl.row_sum(pl.mul(x_d, x_d), reduction_tmp), [1, T_TILE]))
@@ -212,16 +185,12 @@ def engram_gate(
             for d0 in pl.range(0, D, D_TILE):
                 output_source = pl.load(x_flat, [t0, c * D + d0], [T_TILE, D_TILE], valid_shape=[valid_rows, D_TILE])
                 output_value = pl.load(kv, [t0, HC_MULT * D + d0], [T_TILE, D_TILE], valid_shape=[valid_rows, D_TILE])
-                if kv_bf16:
-                    output_value = pl.cast(output_value, pl.FP32)
+                output_value = pl.cast(output_value, pl.FP32)
                 gated = pl.row_expand_mul(output_value, gate)
                 y = pl.add(output_source, gated)
                 y_bf16 = pl.cast(y, target_type=pl.BF16, mode="rint")
-                if output_fp32:
-                    y_rounded = pl.cast(y_bf16, pl.FP32)
-                    pl.store(pl.set_validshape(y_rounded, valid_rows, D_TILE), [t0, c * D + d0], out_flat)
-                else:
-                    pl.store(pl.set_validshape(y_bf16, valid_rows, D_TILE), [t0, c * D + d0], out_flat)
+                y_rounded = pl.cast(y_bf16, pl.FP32)
+                pl.store(pl.set_validshape(y_rounded, valid_rows, D_TILE), [t0, c * D + d0], out_flat)
     return out
 
 
@@ -236,6 +205,7 @@ def engram_project_nz(
     k_tile: pl.constexpr,
     columns_first: pl.constexpr,
     k_subtile: pl.constexpr,
+    single_row_block: pl.constexpr = False,
 ):
     """Project token tiles from a resident BF16 NZ matrix."""
     row_blocks = (tokens + row_tile - 1) // row_tile
@@ -244,9 +214,7 @@ def engram_project_nz(
         projection_tasks = projection_tasks * row_blocks
     workers = pl.max(1, pl.min(projection_tasks, pl.system.available_cluster_count()))
     for worker in pl.spmd(workers, name_hint="engram_projection"):
-        if not columns_first:
-            # Decode and short-prefill stream the 314.6 MB NZ weight exactly once;
-            # bypass the cache so it does not thrash the resident working set.
+        if single_row_block:
             pl.set_cache_policy(weight, pl.CachePolicy.BYPASS)
         if columns_first:
             panel_start = 0
@@ -302,30 +270,19 @@ def make_engram_from_rows(*, prefill):
         if prefill and tokens >= PREFILL_MIN_ROWS:
             engram_project_nz(lookup, wkv_weight, kv, tokens, PREFILL_M_TILE, N_TILE, K_TILE, True, PREFILL_BF16_K_SUBTILE)
         elif not prefill and tokens == 1:
-            engram_project_nz(lookup, wkv_weight, kv, tokens, T_TILE, DECODE_ENGRAM_N_TILE, DECODE_ENGRAM_K_TILE, False, 0)
+            engram_project_nz(lookup, wkv_weight, kv, tokens, T_TILE, DECODE_ENGRAM_N_TILE, DECODE_ENGRAM_K_TILE, False, 0, True)
+        elif tokens <= ROW_TILE:
+            engram_project_nz(lookup, wkv_weight, kv, tokens, ROW_TILE, N_TILE, K_TILE, False, 0, True)
         else:
-            engram_project_nz(lookup, wkv_weight, kv, tokens, 64, N_TILE, K_TILE, False, 0)
+            engram_project_nz(lookup, wkv_weight, kv, tokens, ROW_TILE, N_TILE, K_TILE, False, 0)
         pl.dump_tag(kv)
-        if prefill:
-            original_query = pl.create_tensor([tokens, HC_MULT, D], dtype=pl.FP32)
-            if tokens >= PREFILL_MIN_ROWS:
-                prefill_engram_unrotate(x, rotation, original_query)
-            else:
-                engram_unrotate(x, rotation, original_query)
-            pl.dump_tag(original_query)
-            engram_gate(kv, weight, original_query, x, out, output_fp32=True, kv_bf16=True)
+        original_query = pl.create_tensor([tokens, HC_MULT, D], dtype=pl.FP32)
+        if prefill and tokens >= PREFILL_MIN_ROWS:
+            prefill_engram_unrotate(x, rotation, original_query)
         else:
-            original_query = pl.create_tensor([tokens, HC_MULT, D], dtype=pl.FP32)
-            if tokens == 1:
-                engram_unrotate(x, rotation, original_query)
-                pl.dump_tag(original_query)
-                engram_gate(kv, weight, original_query, x, out, output_fp32=True, kv_bf16=True)
-            else:
-                kv_fp32 = pl.create_tensor([tokens, KV_OUT], dtype=pl.FP32)
-                engram_cast_to_fp32(kv, kv_fp32)
-                engram_unrotate(x, rotation, original_query)
-                pl.dump_tag(original_query)
-                engram_gate(kv_fp32, weight, original_query, x, out, output_fp32=True, kv_bf16=False)
+            engram_unrotate(x, rotation, original_query)
+        pl.dump_tag(original_query)
+        engram_gate(kv, weight, original_query, x, out)
         return out
 
     return engram_from_rows
