@@ -26,6 +26,7 @@ D = M.hidden_size
 MAX_REQUEST_KEYS = M.max_position_embeddings
 METADATA_ALIGNMENT = 512
 
+C2A_QUERY = indexer_source("C2A_QUERY")
 MQA_LOGITS = indexer_source("SCORE")
 C1A_LOGITS = indexer_source("C1A_SCORE")
 MQA_METADATA = indexer_source("METADATA")
@@ -260,6 +261,33 @@ def prefill_sparse_metadata_bytes(
     schedule_offset = (outputs_offset + split_count * 48 + 511) // 512 * 512
     # At most 32 workers need 33 eight-byte boundaries. Align the next chunk's header.
     return schedule_offset + METADATA_ALIGNMENT
+
+
+@pl.jit.extern(
+    core_type="mixed", aic_source=C2A_QUERY, aiv_source=C2A_QUERY,
+    dual_aiv_dispatch=True, include_dirs=LI_INCLUDES,
+)
+def _c2a_index_q(
+    qb_payload: pl.Tensor, qb_scales: pl.Tensor, w_index_q: pl.Tensor, w_index_q_scale: pl.Tensor,
+    cosine: pl.Tensor, sine: pl.Tensor, positions: pl.Tensor, query: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor],
+    start: pl.Scalar[pl.INDEX], count: pl.Scalar[pl.INDEX],
+) -> None:
+    ...
+
+
+@pl.jit.inline(auto_scope=False)
+def publish_c2a_index_q(
+    qb_payload: pl.Tensor, qb_scales: pl.Tensor, w_index_q: pl.Tensor, w_index_q_scale: pl.Tensor,
+    cosine: pl.Tensor, sine: pl.Tensor, positions: pl.Tensor, query: pl.Tensor, scales: pl.Tensor,
+    start: pl.Scalar[pl.INDEX], count: pl.Scalar[pl.INDEX],
+):
+    """Project and publish one complete dense C2A query chunk, including both scale planes."""
+    available = pl.min(pl.system.available_cluster_count(), pl.system.available_aiv_count() // 2)
+    workers = pl.min(available, ((count + 127) // 128) * 2)
+    with pl.spmd(workers, name_hint="c2a_index_q"):
+        _c2a_index_q(
+            qb_payload, qb_scales, w_index_q, w_index_q_scale, cosine, sine, positions, query, scales, start, count,
+        )
 
 
 @pl.jit.inline(auto_scope=False)

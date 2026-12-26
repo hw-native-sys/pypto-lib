@@ -33,10 +33,9 @@ from hc import (
 )
 from o_proj import o_proj, retire_prefill_signals
 from prefill_indexer import (
-    allocate_prefill_index_q,
     compare_compressed_topk, compare_prefill_output, dense_prefill_keys, dense_prefill_tile,
     golden_prefill_indexer, load_prefill_kv_native,
-    pack_prefill_index_q, project_prefill_index_q, publish_c2a_index_key, score_prefill_dense_native,
+    index_projection, publish_c2a_index_key, publish_c2a_index_q, score_prefill_dense_native,
 )
 from prefill_cp_allgather import prefill_cp_gather_rows, prefill_cp_input_allgather
 from qkv_proj_rope import (
@@ -137,8 +136,6 @@ def prefill_c2a_index_chunk(
                 pl.store(selected, [row, 0], chunk_topk_indices)
         score_ready = mapped
     else:
-        projected = allocate_prefill_index_q(active)
-        project_prefill_index_q(qb_payload, qb_scales, w_index_q, w_index_q_scale, projected, active)
         score_tile = dense_prefill_tile(max_row_keys, max_query_rows=8192, score_budget_mib=1024)
         prev_done = pl.system.task_invalid()
         prev2_done = logits_ready
@@ -147,10 +144,14 @@ def prefill_c2a_index_chunk(
             end = start + count
             # The two scale planes use the score chunk's row count as their pitch.
             scales = pl.create_tensor([2 * count * INDEX_H, 2], dtype=pl.FP8E8M0)
-            query, weights = pack_prefill_index_q(
-                projected[start:end, :], chunk_hidden[start:end, :], chunk_rope_cos, chunk_rope_sin,
-                w_index_score, scales, count, positions[start:end],
+            query = pl.create_tensor([count, INDEX_H * INDEX_DIM // 2], dtype=pl.UINT8)
+            publish_c2a_index_q(
+                qb_payload, qb_scales, w_index_q, w_index_q_scale, chunk_rope_cos, chunk_rope_sin,
+                positions, query, scales, start, count,
             )
+            weights = pl.create_tensor([count, INDEX_H], dtype=pl.BF16)
+            active_hidden = chunk_hidden[start:end, :]
+            index_projection(active_hidden, w_index_score, weights, count)
             scored, select_done = score_prefill_dense_native(
                 query, scales, weights, index_kv, index_kv_sf, index_ks[start:end], index_ke[start:end],
                 index_klen[start:end], chunk_topk_indices[start:end, :], count, max_row_keys, prev2_done,
