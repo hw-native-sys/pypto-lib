@@ -86,10 +86,17 @@ def hc_sinkhorn(
     pre_mix: pl.Tensor,
     post_mix: pl.Tensor,
     residual_mix: pl.Tensor,
+    active_rows: pl.Scalar[pl.INT32],
     one_token: pl.constexpr = False,
 ):
     """Normalize independent HC matrices in two-row tiles."""
     tokens = pl.tensor.dim(pre_mix, 0)
+    row_limit = tokens
+    if active_rows > 0:
+        row_limit = pl.min(
+            tokens,
+            ((pl.cast(active_rows, pl.INDEX) + LINEAR_T_TILE - 1) // LINEAR_T_TILE) * LINEAR_T_TILE,
+        )
     linear_tokens = pl.tensor.dim(inv_rms, 0)
     base_row = pl.reshape(base, [1, MIX_HC])
     residual_flat = pl.reshape(residual_mix, [tokens, HC_MULT * HC_MULT])
@@ -98,10 +105,10 @@ def hc_sinkhorn(
     scale0 = pl.read(scale, [0])
     scale1 = pl.read(scale, [1])
     scale2 = pl.read(scale, [2])
-    blocks = (tokens + SINKHORN_T_TILE - 1) // SINKHORN_T_TILE
+    blocks = (row_limit + SINKHORN_T_TILE - 1) // SINKHORN_T_TILE
     if one_token:
         blocks = 1
-    workers = pl.min(pl.min(blocks, SINKHORN_WORKER_TILE), pl.system.available_aiv_count())
+    workers = pl.max(1, pl.min(pl.min(blocks, SINKHORN_WORKER_TILE), pl.system.available_aiv_count()))
     with pl.spmd(workers, name_hint="mhc_sinkhorn") as ready:
         worker = pl.tile.get_block_idx()
         # An 8x8 tile contains the two independent 4x4 matrices on its diagonal.
@@ -222,10 +229,17 @@ def hc_sinkhorn_decode(
     pre_mix: pl.Tensor,
     post_mix: pl.Tensor,
     residual_mix: pl.Tensor,
+    active_rows: pl.Scalar[pl.INT32],
     one_token: pl.constexpr = False,
 ):
     """Normalize independent HC matrices in two-row tiles."""
     tokens = pl.tensor.dim(pre_mix, 0)
+    row_limit = tokens
+    if active_rows > 0:
+        row_limit = pl.min(
+            tokens,
+            ((pl.cast(active_rows, pl.INDEX) + LINEAR_T_TILE - 1) // LINEAR_T_TILE) * LINEAR_T_TILE,
+        )
     linear_tokens = pl.tensor.dim(inv_rms, 0)
     base_row = pl.reshape(base, [1, MIX_HC])
     residual_flat = pl.reshape(residual_mix, [tokens, HC_MULT * HC_MULT])
@@ -234,10 +248,10 @@ def hc_sinkhorn_decode(
     scale0 = pl.read(scale, [0])
     scale1 = pl.read(scale, [1])
     scale2 = pl.read(scale, [2])
-    blocks = (tokens + SINKHORN_T_TILE - 1) // SINKHORN_T_TILE
+    blocks = (row_limit + SINKHORN_T_TILE - 1) // SINKHORN_T_TILE
     if one_token:
         blocks = 1
-    workers = pl.min(pl.min(blocks, SINKHORN_WORKER_TILE), pl.system.available_aiv_count())
+    workers = pl.max(1, pl.min(pl.min(blocks, SINKHORN_WORKER_TILE), pl.system.available_aiv_count()))
     with pl.spmd(workers, name_hint="mhc_sinkhorn") as ready:
         worker = pl.tile.get_block_idx()
         # An 8x8 tile contains the two independent 4x4 matrices on its diagonal.
@@ -555,24 +569,41 @@ def hc_decode_mixes(
     """Select the short-slab Decode kernel or the shared multi-token path."""
     if num_tokens == 1:
         # Keep the split-K and reduction order of the physical-slab path.
-        inv_rms, partials = hc_project(x_hc, function, one_token=True)
-        hc_sinkhorn(inv_rms, partials, scale, base, pre_mix, post_mix, residual_mix, one_token=True)
-    else:
-        inv_rms_common, partials_common = hc_project(x_hc, function, one_token=False)
+        inv_rms, partials = hc_project(x_hc, function, num_tokens, one_token=True)
         hc_sinkhorn(
-            inv_rms_common, partials_common, scale, base, pre_mix, post_mix, residual_mix, one_token=False,
+            inv_rms, partials, scale, base, pre_mix, post_mix, residual_mix,
+            num_tokens, one_token=True,
+        )
+    else:
+        inv_rms_common, partials_common = hc_project(
+            x_hc, function, num_tokens, one_token=False,
+        )
+        hc_sinkhorn(
+            inv_rms_common, partials_common, scale, base, pre_mix, post_mix, residual_mix,
+            num_tokens, one_token=False,
         )
 
 
 @pl.jit.inline
-def hc_project(x_hc: pl.Tensor, function: pl.Tensor, one_token: pl.constexpr = False):
+def hc_project(
+    x_hc: pl.Tensor,
+    function: pl.Tensor,
+    active_rows: pl.Scalar[pl.INT32],
+    one_token: pl.constexpr = False,
+):
     """Compute the inverse RMS and split-K coefficient projection."""
     t_dim = pl.tensor.dim(x_hc, 0)
+    row_limit = t_dim
+    if active_rows > 0:
+        row_limit = pl.min(
+            t_dim,
+            ((pl.cast(active_rows, pl.INDEX) + LINEAR_T_TILE - 1) // LINEAR_T_TILE) * LINEAR_T_TILE,
+        )
     t_linear = ((t_dim + LINEAR_T_TILE - 1) // LINEAR_T_TILE) * LINEAR_T_TILE
     x_flat = pl.reshape(x_hc, [t_dim, HC_DIM])
 
     inv_rms = pl.create_tensor([t_linear, 1], dtype=pl.FP32)
-    rms_blocks = (t_dim + T_TILE - 1) // T_TILE
+    rms_blocks = (row_limit + T_TILE - 1) // T_TILE
     if one_token:
         rms_blocks = 1
     rms_tiles = rms_blocks
@@ -599,7 +630,7 @@ def hc_project(x_hc: pl.Tensor, function: pl.Tensor, one_token: pl.constexpr = F
             )
 
     mixes_partials = pl.create_tensor([LINEAR_OK * t_linear, MIX_PAD], dtype=pl.FP32)
-    linear_blocks = t_linear // LINEAR_T_TILE
+    linear_blocks = (row_limit + LINEAR_T_TILE - 1) // LINEAR_T_TILE
     if one_token:
         linear_blocks = 1
     linear_tiles = linear_blocks * LINEAR_OK
@@ -640,18 +671,25 @@ def hc_project_decode(
     function: pl.Tensor,
     inv_rms: pl.Tensor,
     mixes_partials: pl.Tensor,
+    active_rows: pl.Scalar[pl.INT32],
     short_attention: pl.constexpr,
     one_token: pl.constexpr = False,
 ):
     """Compute the inverse RMS and split-K coefficient projection."""
     t_dim = pl.tensor.dim(x_hc, 0)
+    row_limit = t_dim
+    if active_rows > 0:
+        row_limit = pl.min(
+            t_dim,
+            ((pl.cast(active_rows, pl.INDEX) + LINEAR_T_TILE - 1) // LINEAR_T_TILE) * LINEAR_T_TILE,
+        )
     t_linear = ((t_dim + LINEAR_T_TILE - 1) // LINEAR_T_TILE) * LINEAR_T_TILE
     x_flat = pl.reshape(x_hc, [t_dim, HC_DIM])
 
     if short_attention:
-        hc_decode_token_rms(x_hc, t_dim, inv_rms)
+        hc_decode_token_rms(x_hc, row_limit, inv_rms)
     else:
-        rms_blocks = (t_dim + T_TILE - 1) // T_TILE
+        rms_blocks = (row_limit + T_TILE - 1) // T_TILE
         if one_token:
             rms_blocks = 1
         rms_tiles = rms_blocks
@@ -677,7 +715,7 @@ def hc_project_decode(
                     pl.rsqrt(rms_arg, high_precision=True), [T_TILE, 1]
                 )
 
-    linear_blocks = t_linear // LINEAR_T_TILE
+    linear_blocks = (row_limit + LINEAR_T_TILE - 1) // LINEAR_T_TILE
     if one_token:
         linear_blocks = 1
     linear_tiles = linear_blocks * DECODE_LINEAR_OK
@@ -1250,6 +1288,7 @@ def hc_ffn_decode_mixes(
     pre_mix: pl.Tensor,
     post_mix: pl.Tensor,
     residual_mix: pl.Tensor,
+    active_rows: pl.Scalar[pl.INT32],
     one_token: pl.constexpr = False,
 ):
     """Compute FFN coefficients after Decode attention has collapsed the streams."""
@@ -1257,8 +1296,14 @@ def hc_ffn_decode_mixes(
     t_linear = ((t_dim + LINEAR_T_TILE - 1) // LINEAR_T_TILE) * LINEAR_T_TILE
     inv_rms = pl.create_tensor([t_linear, 1], dtype=pl.FP32)
     partials = pl.create_tensor([DECODE_LINEAR_OK * t_linear, MIX_PAD], dtype=pl.FP32)
-    hc_project_decode(x_hc, function, inv_rms, partials, short_attention=False, one_token=one_token)
-    return hc_sinkhorn_decode(inv_rms, partials, scale, base, pre_mix, post_mix, residual_mix, one_token=one_token)
+    hc_project_decode(
+        x_hc, function, inv_rms, partials, active_rows,
+        short_attention=False, one_token=one_token,
+    )
+    return hc_sinkhorn_decode(
+        inv_rms, partials, scale, base, pre_mix, post_mix, residual_mix, active_rows,
+        one_token=one_token,
+    )
 
 
 @pl.jit.inline
@@ -1314,7 +1359,8 @@ def hc_pre(
         )
     else:
         mixes_ready = hc_ffn_decode_mixes(
-            x_hc, function, scale, base, next_pre_mix, post_mix, residual_mix, one_token=False,
+            x_hc, function, scale, base, next_pre_mix, post_mix, residual_mix,
+            pl.const(0, pl.INT32), one_token=False,
         )
         hc_head(x_hc, incoming_pre_mix, output)
     return mixes_ready
@@ -2004,8 +2050,11 @@ def l2_hc_decode_pre_common(
     pre_mix.bind_dynamic(0, T_DYN)
     post_mix.bind_dynamic(0, T_DYN)
     residual_mix.bind_dynamic(0, T_DYN)
-    inv_rms, partials = hc_project(x_hc, function, one_token=False)
-    hc_sinkhorn(inv_rms, partials, scale, base, pre_mix, post_mix, residual_mix, one_token=False)
+    inv_rms, partials = hc_project(x_hc, function, pl.const(0, pl.INT32), one_token=False)
+    hc_sinkhorn(
+        inv_rms, partials, scale, base, pre_mix, post_mix, residual_mix,
+        pl.const(0, pl.INT32), one_token=False,
+    )
     hc_head_norm(x_hc, incoming_pre_mix, attn_norm_weight, output, one_token=False)
     return output, pre_mix, post_mix, residual_mix
 

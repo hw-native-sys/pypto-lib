@@ -293,11 +293,13 @@ def _fused_moe_sublayer(
     if not hc_precomputed:
         if num_tokens == 1:
             hc_ffn_decode_mixes(
-                x_hc, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix, one_token=True,
+                x_hc, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix,
+                num_tokens, one_token=True,
             )
-        elif not (TP_SIZE == 1 and num_tokens == 0):
+        elif not ((TP_SIZE == 1 or TP_SIZE == 2) and num_tokens == 0):
             hc_ffn_decode_mixes(
-                x_hc, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix, one_token=False,
+                x_hc, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix,
+                num_tokens, one_token=False,
             )
 
     # 2. Normalize owner rows and write compact top-k routes for the fused kernel.
@@ -322,6 +324,11 @@ def _fused_moe_sublayer(
                     for k in pl.range(TOPK):
                         pl.write(route_ids, [row, k], pl.read(indices, [row, k]))
                         pl.write(route_weights, [row, k], pl.read(weights, [row, k]))
+    elif TP_SIZE != 1 and num_tokens > 0:
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="fdm_peer_attn_fence"):
+            _attn_done = pl.read(ffn_input, [0, 0])
+            pl.write(ffn_input, [0, 0], _attn_done)
+            pl.write(route_ids, [0, 0], pl.const(0, pl.INT32))
 
     # 3. Concatenate gate/up dequant scales into [gate, up] halves; weights stay in native NZ layout.
     s13 = pl.create_tensor([N_LOCAL_EXPERTS, 2 * MOE_INTER], dtype=pl.FP32)

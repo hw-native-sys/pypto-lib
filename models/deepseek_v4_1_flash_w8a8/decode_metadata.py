@@ -23,8 +23,8 @@ C2A_TABLE_DYN = pl.dynamic("A3_DSPARK_C2A_TABLE_DYN")
 C1A_TABLE_DYN = pl.dynamic("A3_DSPARK_C1A_TABLE_DYN")
 DRAFT_CACHE_ROWS_DYN = pl.dynamic("A3_DSPARK_DRAFT_CACHE_ROWS_DYN")
 
-# Per-DP request capacity aligned to C.DECODE_CAPACITY (16 -> 2 reqs, 32 -> 4 reqs).
-DSPARK_MAX_REQS = 2 if C.DECODE_CAPACITY <= 16 else 4
+# Per-DP request capacity aligned to C.DECODE_CAPACITY (16 -> 2 reqs, 32 -> 4 reqs, 80 -> 12 reqs).
+DSPARK_MAX_REQS = 2 if C.DECODE_CAPACITY <= 16 else (4 if C.DECODE_CAPACITY <= 32 else 12)
 DRAFT_QUERY_ROWS = S.query_rows  # 5
 VERIFY_ROWS = S.verify_rows  # 6
 DRAFT_ACTIVE_MAX = DSPARK_MAX_REQS * DRAFT_QUERY_ROWS  # 10 or 20
