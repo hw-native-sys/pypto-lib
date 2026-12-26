@@ -869,6 +869,7 @@ def l2_dspark_attn(
     qkv_rope_table.bind_dynamic(0, DECODE_ROPE_ROWS_DYN)
     window_cache.bind_dynamic(0, ORI_BLOCKS_DYN)
     mhc_rows = pl.tensor.dim(previous, 0)
+    pl.system.set_outer_calendar_hash(mhc_rows * (MOE_TOKENS + 1) + num_tokens)
     normalized = pl.create_tensor([mhc_rows, D], dtype=pl.BF16)
     payload = pl.create_tensor([mhc_rows, D], dtype=pl.FP8E4M3FN)
     mhc_scale_pitch = (mhc_rows + 3) // 4 * 4
@@ -1061,6 +1062,7 @@ def validate_context_quant(
     payload: pl.Out[pl.Tensor[[QUANT_M_TILE, MAIN_IN], pl.FP8E4M3FN]],
     scales: pl.Out[pl.Tensor[[QUANT_M_TILE // 16, 16 * (MAIN_IN // MX_GROUP)], pl.FP8E8M0]],
 ):
+    pl.system.set_outer_calendar_hash(0)
     tasks = MAIN_IN // QUANT_K_TILE
     workers = pl.min(pl.min(tasks, 64), pl.system.available_aiv_count())
     with pl.spmd(workers, name_hint="dspark_quant"):

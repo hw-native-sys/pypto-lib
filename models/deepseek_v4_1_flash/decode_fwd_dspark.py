@@ -316,6 +316,9 @@ def l2_decode_fwd_dspark(
     committed: pl.Out[pl.Tensor[[DECODE_BATCH], pl.INT32]],
     rank: pl.Scalar[pl.INT32],
 ) -> None:
+    attn_empty = pl.cast(local_attn_tokens <= 0, pl.INT64)
+    moe_empty = pl.cast(local_moe_tokens <= 0, pl.INT64)
+    pl.system.set_outer_calendar_hash(attn_empty * 2 + moe_empty)
     attn_tokens = pl.max(0, pl.min(local_attn_tokens, MAX_TOKEN))
     local_batch = (attn_tokens + DECODE_SEQ - 1) // DECODE_SEQ
 
@@ -732,16 +735,11 @@ def l3_decode_fwd_dspark(
                 draft_ids[rank],
                 confidences[rank], committed[rank],
                 rank,
-                outer_calendar_hash=0,
             )
     else:
         for rank in pl.range(pld.world_size()):
             local_moe_tokens = pl.read(moe_num_tokens, [rank])
             local_attn_tokens = pl.read(attention_num_tokens, [rank])
-            # Match the empty prefixes after L2 clamps the live counts.
-            attn_empty = pl.cast(local_attn_tokens <= 0, pl.INT64)
-            moe_empty = pl.cast(local_moe_tokens <= 0, pl.INT64)
-            outer_hash = attn_empty * 2 + moe_empty
             l2_decode_fwd_dspark(
                 slot_ids[rank], generations[rank],
                 wqkv[rank], wqkv_indexed[rank], draft_wqkv[rank],
@@ -802,7 +800,7 @@ def l3_decode_fwd_dspark(
                 draft_ids[rank],
                 confidences[rank], committed[rank],
                 rank,
-                worker=rank, outer_calendar_hash=outer_hash,
+                worker=rank,
             )
 
 
