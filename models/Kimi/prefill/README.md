@@ -35,20 +35,23 @@ the number of rounds of tiles and the compute and transfer cost of each
 tile. This allows short sequences and long CP shards to share a binary.
 The Q and K Vector workers form a stacked K then Q tile. Cube returns
 KK to the Q worker for triangular solve and QK to the K worker for masking.
-The next tile can start while Cube writes U and W for the current tile.
+The solve processes four rows first, then twelve groups of five. Each
+accumulator consumes earlier rows in increasing order. The next tile
+can start while Cube writes U and W for the current tile.
 Only reuse of the first shared L1 panel waits for that write.
 
-The convolution uses four overlapping windows from seven consecutive
+The convolution rotates through five 92-row DMA slots. Within each
+slot it uses four overlapping windows from seven consecutive
 samples. Each group carries the final three inputs into the next group.
 The remaining one to three rows use the same four taps in order.
 
 Normalization reduces each row to one FP32 square sum in UB. A vector
 of 64 independent sums shares one FP32 square root and division
 instruction pair. Q and K use the sum plus epsilon. The output gate
-divides the sum by the head dimension before adding epsilon. It uses
-two vectors for a full 128-row tile. Unused lanes start at zero, and
-each live row reads its own inverse scale. The row reduction order
-and the BF16 rounding points stay fixed.
+divides the sum by the head dimension before adding epsilon. It rotates
+through five 64-row slots with one vector of inverse scales per tile.
+Unused lanes start at zero. Each live row reads its own inverse scale.
+The row reduction order and the BF16 rounding points stay fixed.
 
 The scan partitions each of six heads into four 32-row chains. The
 summary has two independent components per head, each with two 64-row

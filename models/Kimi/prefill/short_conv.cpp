@@ -9,7 +9,6 @@
 #include "block.hpp"
 
 namespace cp {
-constexpr int Tile = 128;
 constexpr int Channels = 3 * Width;
 constexpr int Tail = 3;
 // Keep the next DMA read independent of the current VF and the preceding write.
@@ -17,10 +16,13 @@ constexpr int ConvTile = 92;
 constexpr int ConvSlots = 5;
 constexpr int ConvSlotBytes = (2 * ConvTile + Tail + 4) * Dim * sizeof(BF);
 static_assert(ConvSlots * ConvSlotBytes <= 248 * 1024);
-constexpr int GateSlotBytes = 3 * Tile * Dim * sizeof(BF);
-constexpr int GateScales = 2 * GateSlotBytes;
-constexpr int GateWeights = 204800;
-static_assert(Tile == 128 && GateScales + Tile * sizeof(float) <= GateWeights);
+// A gate tile needs one vector of FP32 inverse scales, even on the last tile.
+constexpr int GateTile = 64;
+constexpr int GateSlots = 5;
+constexpr int GateSlotBytes = 3 * GateTile * Dim * sizeof(BF);
+constexpr int GateScales = GateSlots * GateSlotBytes;
+constexpr int GateWeights = GateScales + GateTile * sizeof(float);
+static_assert(GateTile == 64 && GateWeights + Dim * sizeof(float) <= 248 * 1024);
 __aicore__ inline void mix(__ubuf__ BF *x, __ubuf__ BF *taps, __ubuf__ BF *mixed, uint16_t rows) {
     __VEC_SCOPE__ {
         auto all = pset_b32(PAT_ALL);
@@ -102,8 +104,7 @@ __aicore__ inline void mix(__ubuf__ BF *x, __ubuf__ BF *taps, __ubuf__ BF *mixed
 
 __aicore__ inline void gate_output(__ubuf__ BF *x, __ubuf__ BF *g, __ubuf__ float *norm, __ubuf__ BF *out,
                                    uint16_t n, float eps) {
-    // Scratch occupies the gap after the two DMA slots and before the norm weights.
-    // The per-row sums are packed into two FP32 vectors for sqrt and division.
+    // Pack the 64 independent row sums into a single FP32 vector for sqrt and division.
     auto scales = ub<float>(GateScales);
     __VEC_SCOPE__ {
         auto all = pset_b32(PAT_ALL);
@@ -121,7 +122,6 @@ __aicore__ inline void gate_output(__ubuf__ BF *x, __ubuf__ BF *g, __ubuf__ floa
         vector_f32 zeros;
         vbr(zeros, 0.f);
         vsts(zeros, scales, 0, NORM_B32, all);
-        vsts(zeros, scales, 64, NORM_B32, all);
         mem_bar(VST_VST);
         for (uint16_t t = 0; t < n; ++t) {
             vector_bf16 a, b;
@@ -136,16 +136,13 @@ __aicore__ inline void gate_output(__ubuf__ BF *x, __ubuf__ BF *g, __ubuf__ floa
             vsts(sum, scales, t, ONEPT_B32, first);
         }
         mem_bar(VST_VLD);
-#pragma unroll
-        for (uint16_t j = 0; j < 2; ++j) {
-            vector_f32 inv;
-            vlds(inv, scales, j * 64, NORM);
-            vmuls(inv, inv, 1.f / Dim, all, MODE_ZEROING);
-            vadds(inv, inv, eps, all, MODE_ZEROING);
-            vsqrt(inv, inv, all, MODE_ZEROING);
-            vdiv(inv, one, inv, all, MODE_ZEROING);
-            vsts(inv, scales, j * 64, NORM_B32, all);
-        }
+        vector_f32 scale;
+        vlds(scale, scales, 0, NORM);
+        vmuls(scale, scale, 1.f / Dim, all, MODE_ZEROING);
+        vadds(scale, scale, eps, all, MODE_ZEROING);
+        vsqrt(scale, scale, all, MODE_ZEROING);
+        vdiv(scale, one, scale, all, MODE_ZEROING);
+        vsts(scale, scales, 0, NORM_B32, all);
         mem_bar(VST_VLD);
         for (uint16_t t = 0; t < n; ++t) {
             vector_bf16 a, b;
@@ -162,8 +159,8 @@ __aicore__ inline void gate_output(__ubuf__ BF *x, __ubuf__ BF *g, __ubuf__ floa
                 vector_f32 z, p;
                 vlds(gate, g, t * Dim + j * 64, UNPK_B16);
                 vcvt(z, gate, all, PART_EVEN);
-                vmuls(z, z, -1.f, all, MODE_ZEROING);
-                vexp(z, z, all, MODE_ZEROING);
+                // Compute exp(0 - z) before the original FP32 division.
+                vexpdif(z, zeros, z, all, PART_EVEN);
                 vadd(z, z, one, all, MODE_ZEROING);
                 vdiv(z, one, z, all, MODE_ZEROING);
                 vmul(p, part[j], inv, all, MODE_ZEROING);
@@ -228,16 +225,16 @@ extern "C" __global__ __vector__ void kimi_gate(__gm__ BF *x, __gm__ BF *gate, _
     using namespace cp;
     auto gamma = ub<float>(GateWeights);
     load(gamma, norm, 1, Dim, Dim);
-    int count = (tokens * Heads + Tile - 1) / Tile;
+    int count = (tokens * Heads + GateTile - 1) / GateTile;
     for (int i = get_block_idx(); i < count; i += get_block_num()) {
-        int start = i * Tile;
-        int n = tokens * Heads - start < Tile ? tokens * Heads - start : Tile;
-        int slot = (i / get_block_num()) & 1;
+        int start = i * GateTile;
+        int n = tokens * Heads - start < GateTile ? tokens * Heads - start : GateTile;
+        int slot = (i / get_block_num()) % GateSlots;
         auto ev = static_cast<event_t>(slot);
         auto input = ub<BF>(slot * GateSlotBytes);
-        auto g = input + Tile * Dim;
-        auto y = g + Tile * Dim;
-        if (i >= 2 * get_block_num())
+        auto g = input + GateTile * Dim;
+        auto y = g + GateTile * Dim;
+        if (i >= GateSlots * get_block_num())
             wait_flag(PIPE_MTE3, PIPE_MTE2, ev);
         load(input, x + start * Dim, 1, n * Dim, n * Dim);
         load(g, gate + start * Dim, 1, n * Dim, n * Dim);
@@ -247,7 +244,7 @@ extern "C" __global__ __vector__ void kimi_gate(__gm__ BF *x, __gm__ BF *gate, _
         set_flag(PIPE_V, PIPE_MTE3, ev);
         wait_flag(PIPE_V, PIPE_MTE3, ev);
         store(out + start * Dim, y, 1, n * Dim, n * Dim);
-        if (i + 2 * get_block_num() < count)
+        if (i + GateSlots * get_block_num() < count)
             set_flag(PIPE_MTE3, PIPE_MTE2, ev);
     }
     pipe_barrier(PIPE_ALL);
@@ -260,7 +257,7 @@ extern "C" void run_conv(void *stream, BF *x, BF *taps, BF *previous, BF *q, BF 
     kimi_short_conv<<<blocks, nullptr, stream>>>(x, taps, previous, q, k, v, next, tokens);
 }
 extern "C" void run_gate(void *stream, BF *x, BF *gate, float *norm, BF *out, int tokens, float eps, int workers) {
-    int tasks = (tokens * cp::Heads + cp::Tile - 1) / cp::Tile;
+    int tasks = (tokens * cp::Heads + cp::GateTile - 1) / cp::GateTile;
     int blocks = tasks < workers * 2 ? tasks : workers * 2;
     kimi_gate<<<blocks, nullptr, stream>>>(x, gate, norm, out, tokens, eps);
 }
