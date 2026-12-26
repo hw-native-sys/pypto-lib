@@ -49,11 +49,11 @@ with a stepped scalar skips it, with a `[RUN] benchmark skipped` note.
 
 ### Multi-card (L3) output
 
-Check the [rank start gate](../run-and-validate/compile-runtime-workflow.md#synchronized-starts)
-line before comparing runs. On A5 host_build_graph, waiting for all ranks
-precedes the first business kernel and falls outside AICore wall time.
-With `HCCL stream release`, both compute streams wait until every rank has
-submitted its work. Compare runs using the same synchronization mode.
+Compare runs with matching [multi-card start behavior](../run-and-validate/compile-runtime-workflow.md#multi-card-starts).
+A5 host_build_graph follows the program's dependencies. Its per-round maximum
+measures the longest rank duration and excludes any offset between rank
+start times. The HCCL stream adapter on other runtimes holds both compute
+streams until every rank has submitted its work.
 
 For complete multi-rank measurements, `rank_duration_spread_us` reports
 the median, nearest-rank p95 and maximum of the difference between the

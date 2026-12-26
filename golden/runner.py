@@ -1145,7 +1145,7 @@ def _is_collective_schedule(path: Path, world_size: int) -> bool:
 _rank_start_lock = threading.RLock()
 
 
-def _build_rank_start_adapter(host: Path, work_dir: Path, *, device_gate: bool) -> Path:
+def _build_rank_start_adapter(host: Path, work_dir: Path) -> Path:
     """Link against the exact host library selected by Simpler, leaving it unchanged."""
     from simpler_setup.environment import PROJECT_ROOT
 
@@ -1154,14 +1154,13 @@ def _build_rank_start_adapter(host: Path, work_dir: Path, *, device_gate: bool) 
     source = Path(__file__).with_name("rank_start.cpp")
     stamp = host.stat()
     key = hashlib.sha256(source.read_bytes())
-    key.update(source.with_name("rank_start_state.h").read_bytes())
-    key.update(f"{host}:{stamp.st_mtime_ns}:{stamp.st_size}:{sdk}:{device_gate}".encode())
+    key.update(f"{host}:{stamp.st_mtime_ns}:{stamp.st_size}:{sdk}".encode())
     target = work_dir / f"libgolden_rank_start_{key.hexdigest()[:16]}.so"
     if target.is_file():
         return target
     with tempfile.TemporaryDirectory(dir=work_dir) as tmp:
         output = Path(tmp) / target.name
-        flags = ["-std=c++17", "-shared", "-fPIC", "-O2", f"-DDEVICE_GATE={int(device_gate)}"]
+        flags = ["-std=c++17", "-shared", "-fPIC", "-O2"]
         headers = [f"-I{common}", f"-I{common / 'platform/include'}", f"-I{sdk / 'include'}"]
         libs = [f"-L{host.parent}", "-lhost_runtime", f"-L{sdk / 'lib64'}", "-lascendcl", "-ldl"]
         link = ["-Wl,-z,defs", f"-Wl,-rpath,{host.parent}"]
@@ -1170,10 +1169,20 @@ def _build_rank_start_adapter(host: Path, work_dir: Path, *, device_gate: bool) 
     return target
 
 
+def _a5_host_graph(compiled: Any, cfg: Any) -> bool:
+    if getattr(cfg, "platform", None) != "a5":
+        return False
+    # PyPTO requires a single runtime across all CHIP callables.
+    config = next(Path(compiled.output_dir).glob("next_levels/*/kernel_config.py"), None)
+    return config is not None and _artifact_runtime(config) == "host_build_graph"
+
+
 def _rank_start_supported(compiled: Any, cfg: Any) -> bool | None:
-    """Return None for single-card or simulated runs, otherwise check all-rank coverage."""
+    """Check collective coverage only for runs using the HCCL stream barrier."""
     target = getattr(compiled, "_distributed_config", None)
     if target is None or getattr(cfg, "platform", None) not in ("a5", "a2a3") or len(target.device_ids) < 2:
+        return None
+    if _a5_host_graph(compiled, cfg):
         return None
     path = Path(compiled.output_dir) / "orchestration/host_orch.py"
     return _is_collective_schedule(path, len(target.device_ids))
@@ -1203,27 +1212,31 @@ def _rank_start(compiled: Any, cfg: Any) -> Iterator[None]:
         started = False
 
         def construct(dc, platform, runtime_name, *args, **kwargs):
+            nonlocal started
             if dc is not target or threading.get_ident() != owner:
+                return original(dc, platform, runtime_name, *args, **kwargs)
+            # Prebuilt programs can provide their runtime only at worker construction.
+            if platform == "a5" and runtime_name == "host_build_graph":
+                started = True
                 return original(dc, platform, runtime_name, *args, **kwargs)
             # Direct MPI starts its own processes outside the local worker.
             kwargs["use_direct_mpi"] = False
             worker = original(dc, platform, runtime_name, *args, **kwargs)
-            device_gate = platform == "a5" and runtime_name == "host_build_graph"
 
             def start(*start_args, **start_kwargs):
                 nonlocal started
                 del worker._start_hierarchical
                 binaries = worker._l3_bins
-                adapter = _build_rank_start_adapter(binaries.host_path, directory, device_gate=device_gate)
+                adapter = _build_rank_start_adapter(binaries.host_path, directory)
                 worker._l3_bins = replace(binaries, host_path=adapter)
                 worker._start_hierarchical(*start_args, **start_kwargs)
                 # Simpler normally defers this until the first CommDomain.
                 # Independent per-rank workloads need the same barrier.
                 worker._ensure_comm_base()
                 started = True
-                mode = "device pre-START" if device_gate else "HCCL stream release"
                 print(
-                    f"[RUN] rank start gate: {mode}, {len(dc.device_ids)} ranks, {runtime_name}", flush=True
+                    f"[RUN] rank start gate: HCCL stream release, {len(dc.device_ids)} ranks, {runtime_name}",
+                    flush=True,
                 )
 
             worker._start_hierarchical = start
@@ -1397,6 +1410,45 @@ def _persistent_window_options(target: Callable, reset: bool | None) -> dict[str
     return options
 
 
+def _checked_l3_samples(stats: Any, warmup: int) -> Any:
+    """Check PyPTO's equal chunks against native run IDs before dropping warmup."""
+    # A varying number of CHIP calls can still divide evenly, e.g. 1/2/3.
+    # Every invocation in a proposed round must belong to one distinct run.
+    rows = stats.rounds_dispatches
+    seen = set()
+    for row in rows:
+        ids = set()
+        for calls in row.values():
+            for call in calls:
+                # chip.group_read can appear first at depth zero and carry
+                # the previous run's ID. Only chip.run identifies this dispatch.
+                root = call.by_name().get("chip.run")
+                match = root and re.search(r"(?:^|\s)run_id=([1-9]\d*)(?:\s|$)", root.attrs)
+                if not match:
+                    print("[RUN] benchmark skipped: missing chip.run run_id", flush=True)
+                    return None
+                ids.add(match[1])
+        if len(ids) != 1 or seen.intersection(ids):
+            break
+        seen.update(ids)
+    if stats.fallback_flattened or len(seen) != stats.rounds or len(rows) <= warmup:
+        print("[RUN] benchmark skipped: dispatches do not align with L3 runs", flush=True)
+        return None
+
+    # Keep the public samples and the flat PID-major view on the same rounds.
+    stats.warmup = warmup
+    stats.rounds -= warmup
+    del stats.host_wall_us[:warmup]
+    del stats.device_wall_us[:warmup]
+    del rows[:warmup]
+    stats.invocations = [call for pid in rows[0] for row in rows for call in row[pid]]
+    if stats.unstable_dispatch_slots:
+        from pypto.runtime.bench import _has_unstable_slots
+
+        stats.unstable_dispatch_slots = _has_unstable_slots(rows)
+    return stats
+
+
 def _benchmark_and_report(
     compiled: Any,
     specs: list[TensorSpec | ScalarSpec],
@@ -1433,6 +1485,8 @@ def _benchmark_and_report(
     # Benchmarks model serving's steady-state dispatch: retain CommDomains
     # across rounds and let kernels clear their own signal windows.
     persistent = _persistent_window_options(benchmark, reset=False) if l3 else {}
+    # Include warmup in the parsed samples until we can verify the split.
+    check_runs = l3 and _a5_host_graph(compiled, cfg)
     stats = None
     with _Stage("benchmark"), _rank_start(compiled, cfg):
         try:
@@ -1442,7 +1496,8 @@ def _benchmark_and_report(
             # then deadlocks.
             stats = benchmark(
                 compiled, ordered,
-                rounds=rounds, warmup=warmup,
+                rounds=rounds + warmup if check_runs else rounds,
+                warmup=0 if check_runs else warmup,
                 config=cfg,
                 **persistent,
             )
@@ -1452,6 +1507,8 @@ def _benchmark_and_report(
             print(f"[RUN]   benchmark unavailable: {e}", flush=True)
             stats = None
     _sync_caller_outputs(caller_output_views, tensors)
+    if stats is not None and check_runs:
+        stats = _checked_l3_samples(stats, warmup)
     if stats is None:
         return None
     _report_bench(stats, compiled, l3=l3, resident=False)
@@ -2451,7 +2508,6 @@ def _run_l3_resident(
     if dispatch_slots == 2:
         if not bench:
             raise ValueError("dispatch_slots=2 requires a benchmark (PYPTO_BENCH=1)")
-        # PyPTO orders shared communication windows, not arbitrary resident handles.
         # Cloning recurrent state would lose updates from the preceding dispatch.
         writable = [s.name for s in resident_specs if s.direction != "in"]
         if writable:
@@ -2688,10 +2744,7 @@ def _run_l3_resident(
 
     def _bench_dispatch(rt: Any, ordered_args: Callable, resident_handles: list) -> None:
         # warmup[0] doubles as the validation dispatch: run once, validate its
-        # output (a correctness gate — propagates), then complete warmup + rounds.
-        # The parser drops the leading `warmup` dispatches, so this launch is
-        # excluded from the samples; the total stays warmup + rounds, which keeps
-        # each rank's marker stream evenly segmentable into rounds.
+        # output, then complete the remaining warmup and measured launches.
         dispatch_index = 0
 
         def _run_one() -> None:
@@ -2772,8 +2825,20 @@ def _run_l3_resident(
     finally:
         configure_log(prior_level)
 
+    check_runs = _a5_host_graph(compiled, cfg)
+    # A lost chip.run can leave evenly sized rounds with valid run IDs.
+    # Check the whole capture before PyPTO filters out rootless dispatches.
+    if check_runs and "[HOSTLOG_DROPS]" in log_text:
+        from simpler_setup.tools.strace_timing import parse_drop_summaries
+
+        for pid, counts in parse_drop_summaries(log_text.splitlines()).items():
+            if counts["total"]:
+                print(f"[RUN] benchmark skipped: pid {pid} dropped host log records", flush=True)
+                return None
+
     stats = _parse_stats_from_strace(
-        log_text, rounds=rounds, warmup=warmup, distributed=True
+        log_text, rounds=rounds + warmup if check_runs else rounds,
+        warmup=0 if check_runs else warmup, distributed=True,
     )
     if not stats.host_wall_us:
         print(
@@ -2782,6 +2847,10 @@ def _run_l3_resident(
             flush=True,
         )
         return None
+    if check_runs:
+        stats = _checked_l3_samples(stats, warmup)
+        if stats is None:
+            return None
     _report_bench(stats, compiled, l3=True, resident=True)
     return stats
 
@@ -3065,8 +3134,8 @@ def _run_pipeline(
     if benchmark_enabled and _rank_start_supported(compiled, cfg) is False:
         if dispatch_slots == 2:
             return _fail("dispatch_slots=2 requires a uniform all-rank dispatch for the start gate")
-        # Keep correctness coverage for partial or dependent rank schedules,
-        # but never publish a multi-card timing without a common start.
+        # The HCCL barrier would deadlock on partial rank schedules.
+        # Keep correctness coverage without entering that timing path.
         print("[RUN] benchmark skipped: no uniform all-rank dispatch for the start gate", flush=True)
         benchmark_enabled = False
     stepped = sorted(n for n, s in scalar_specs_eff.items() if s.has_benchmark_step)
@@ -3357,6 +3426,11 @@ def run(
         persistent: Retain the prepared worker's CommDomains across dispatches
             (``prepare(persistent=True)``). Current PyPTO retains window contents.
             Kernels must manage signal counters and data validity across calls.
+        dispatch_slots: One (default) waits for each call to finish. Selecting
+            two allows overlapping resident benchmark calls and declares that
+            the caller isolates or orders conflicting local and remote accesses
+            across calls, including communication windows. Sharing a domain
+            adds no ordering. Use one slot if that guarantee cannot be made.
         reset_persistent_windows: ``None`` uses the runtime default. ``False``
             requests retained contents on older runtimes. ``True`` requires a
             runtime that supports clearing windows between dispatches.
