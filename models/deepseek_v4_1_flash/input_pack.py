@@ -124,7 +124,7 @@ def prepare_window_writers(
     slots: pl.Tensor, encoder_count: pl.Scalar[pl.INT32], replay_count: pl.Scalar[pl.INT32],
     cache_rows: pl.Scalar[pl.INDEX], writers: pl.Tensor,
 ):
-    """Resolve flat, stage-major slots into one write map per stage for all Reuse layers."""
+    """Resolve flat, stage-major slots into one write map per stage shared across layers."""
     stages = pl.tensor.dim(writers, 0)
     rows = pl.tensor.dim(writers, 1)
     owners = pl.create_tensor([stages, cache_rows], dtype=pl.INT32)
@@ -143,6 +143,16 @@ def prepare_window_writers(
     with pl.spmd(lanes, name_hint="window_writers"):
         resolved = _window_writers(last, targets)
     return resolved
+
+
+@pl.jit.inline(auto_scope=False)
+def standalone_window_writers(slots: pl.Tensor[[T_DYN], pl.INT64], active: pl.Scalar[pl.INT32], cache: pl.Tensor):
+    """Resolve the single CP1 stage against its physical window cache."""
+    cache_rows = pl.tensor.dim(cache, 0) * pl.tensor.dim(cache, 1)
+    writers = pl.create_tensor([1, pl.tensor.dim(slots, 0)], dtype=pl.INT32)
+    if active > 0:
+        _writers = prepare_window_writers(slots, active, active, cache_rows, writers)
+    return writers[0]
 
 
 @pl.jit.incore(level=pl.Level.AIV)

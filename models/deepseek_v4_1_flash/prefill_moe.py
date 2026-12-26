@@ -57,7 +57,7 @@ from gate import (
     GATE_LARGE_BIG_CAPACITY, GATE_SPLITK_CLUSTERS, GATE_SPLITK_EXPERTS,
     GATE_SPLITK_LARGE_M_TILE, GATE_SPLITK_WIDE_M_TILE, mega_gate, prepare_routing_bias,
 )
-from utils import materialize_kernel_source
+from kernel_source import materialize_kernel_source
 from hc import (
     MHC_INCLUDES, MHC_SOURCE, build_stacked_hc_specs, golden_hc_norm, golden_mega_mhc, mega_mhc_moe,
 )

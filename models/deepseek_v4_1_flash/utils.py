@@ -8,13 +8,9 @@
 # -----------------------------------------------------------------------------------------------------------
 """Shared Host utilities, metadata lowering, and validation helpers."""
 
-import errno
-import hashlib
 import os
 from bisect import insort
-from contextlib import suppress
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 import numpy as np
 import pypto.language as pl
@@ -32,41 +28,6 @@ Q_LORA = M.q_lora_rank
 Q_WIDTH = M.num_attention_heads * HEAD_DIM
 O_WIDTH = M.o_groups * M.o_lora_rank
 GIB = 1 << 30
-
-
-def materialize_kernel_source(text: str, *dependencies: Path) -> Path:
-    """Cache an extern entry by its compile-time defines and included kernel sources."""
-    digest = hashlib.sha256(text.encode())
-    for path in dependencies:
-        digest.update(path.name.encode())
-        digest.update(hashlib.sha256(path.read_bytes()).digest())
-    key = digest.hexdigest()
-
-    def publish(directory: Path) -> Path:
-        source = directory / "entry.cpp"
-        if source.is_file():
-            return source
-        directory.mkdir(parents=True, exist_ok=True)
-        temporary_path = None
-        try:
-            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as temporary:
-                temporary_path = Path(temporary.name)
-                temporary.write(text)
-            temporary_path.replace(source)
-        finally:
-            if temporary_path is not None:
-                with suppress(OSError):
-                    temporary_path.unlink(missing_ok=True)
-        return source
-
-    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache").resolve()
-    try:
-        return publish(cache / "pypto-lib" / "native_sources" / key)
-    except OSError as error:
-        if error.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
-            raise
-        build_root = Path(os.environ.get("PYPTO_PROG_BUILD_DIR") or "build_output").resolve()
-        return publish(build_root / "native_sources" / key)
 
 
 def forward_tensor_annotation(annotation):
@@ -122,7 +83,18 @@ def prefill_index_validation_cases(args, ratio, *, reindex=False):
         tied.query_lens = [[1]]
         tied.start_pos = [[8193]]
         tied.tied_scores = True
-        return [args, scored, tied]
+        # The default 1025 rows fit in one launch. Also exercise a second schedule
+        # with a 140-row tail using the joint main and index Q-B projection.
+        tail = copy.copy(args)
+        tail.tokens = 1024 + 140
+        tail.query_lens = [[tail.tokens]]
+        tail.start_pos = [[4 * M.index_topk - tail.tokens]]
+        # Both requests score. The second M144 tile writes the last 136 rows of both projections.
+        two_tile = copy.copy(args)
+        two_tile.tokens = 280
+        two_tile.query_lens = [[140, 140]]
+        two_tile.start_pos = [[2 * M.index_topk - 140] * 2]
+        return [args, scored, tied, tail, two_tile]
     scored.query_lens = [[8]]
     if ratio == 2:
         scored.start_pos = [[ratio * (M.index_topk + 32)]]
@@ -510,7 +482,7 @@ def _attention_inputs(specs, args, extra_inputs):
     inputs = Path(args.golden_data) / "in"
     counts = torch.load(inputs / "kv_token_count.pt", map_location="cpu", weights_only=True)
     active = counts
-    names = ["history_slots", "q_window_indices"]
+    names = ["history_slots", "q_window_indices", "window_cache"]
     if C.CP_SIZE > 1:
         active = torch.load(inputs / "q_token_count.pt", map_location="cpu", weights_only=True)
         names.append("kv_write_slots")
@@ -543,8 +515,14 @@ class PrefillAttentionInputs:
             self.global_positions = heap_align(self.current * 4)
         self.entry = self.kv + self.merged + self.positions + self.global_positions
 
+        self.writers = self.owners = 0
+        if C.CP_SIZE == 1:
+            pages, rows = self.by_name["window_cache"].shape[-4:-2]
+            self.writers = heap_align(self.current * 4)
+            self.owners = heap_align(pages * rows * 4)
+
     def indexed_heap(self, peak):
-        entry = self.entry + _mx_bytes(_qkv_rows(max(self.local, self.current)), D)
+        entry = self.entry + self.writers + self.owners + _mx_bytes(_qkv_rows(max(self.local, self.current)), D)
         return prefill_ring_heap(max(peak, entry), entry=entry)
 
 
@@ -565,7 +543,12 @@ class PrefillIndexWorkspace:
         if C.CP_SIZE == 1:
             history = self.task()
             self.window = self.task(history, self.qa, self.positions)
-            self.publish = self.task(self.window)
+            clear = self.task()
+            claim = self.task(clear)
+            resolve = self.task(claim)
+            self.publish = self.task(self.window, resolve)
+            self.buffer(inputs.writers, claim, resolve, self.publish)
+            self.buffer(inputs.owners, clear, claim, resolve)
             self.kv_users.update((history, self.window))
         else:
             # CP first writes a local shard. Only the restore task writes the shared KV.
