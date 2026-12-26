@@ -116,8 +116,12 @@ static constexpr uint32_t NUM_OUTPUT_FRAG_BUFS = (IS_DECODE || SWA) ? 1 : 2;
 static constexpr uint32_t NUM_OUTPUT_FRAGS = D_VO / OUTPUT_FRAG_D_VO;
 static_assert(D_VO % OUTPUT_FRAG_D_VO == 0);
 
-static constexpr uint32_t L12L0_TILE_SIZE = SWA ? 64 : 128;
+// Use the same 128-dim Cube tile for sparse and SWA prefill.
+// The number of attended keys per block (B_TOPK) is unchanged.
+static constexpr uint32_t L12L0_TILE_SIZE = 128;
 static constexpr uint32_t NUM_L0A_BUFS = 4;
+static_assert(MMA_M * L12L0_TILE_SIZE * NUM_L0A_BUFS * sizeof(bf16) <= 64 * 1024);
+static_assert(D_QK % L12L0_TILE_SIZE == 0 && D_QK * B_TOPK * sizeof(bf16) <= 64 * 1024);
 
 static constexpr uint32_t NUM_L1_Q_BUFS = 2;
 static constexpr uint32_t NUM_L1_KV_BUFS = 4;
