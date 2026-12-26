@@ -792,13 +792,25 @@ def golden_swa(tensors):
 
 
 def prefill_swa_ring_heap(specs, args):
-    from utils import PrefillAttentionInputs, prefill_attention_peak, prefill_ring_heap
+    from utils import PrefillAttentionInputs, PrefillIndexWorkspace, prefill_ring_heap
 
     inputs = PrefillAttentionInputs(specs, args)
     peak = 0
     for count, active in inputs.workloads:
-        work = prefill_attention_peak(inputs.local, inputs.local, count, full_rows=active)
-        peak = max(peak, inputs.entry + inputs.writers + inputs.owners + work)
+        plan = PrefillIndexWorkspace(inputs, has_queries=active > 0)
+        if active or CP_SIZE > 1:
+            plan.prepare_queries()
+            if CP_SIZE > 1:
+                # Empty shards still participate in the window gather and restore.
+                plan.cp_window(count)
+            else:
+                plan.buffer(active * HEAD_DIM * 2, plan.window, plan.publish)
+        if active:
+            plan.query(active)
+            # The SWA graph allocates MLA scratch before the scales.
+            scratch_users = plan.reserve_mla_scratch(active)
+            plan.attention(active, plan.qb, plan.q_users, scratch_users=scratch_users)
+        peak = max(peak, plan.span())
     return prefill_ring_heap(peak)
 
 
@@ -856,7 +868,13 @@ if __name__ == "__main__":
 
     check_prefill_heaps(args, launch, (
         (10496, [10463], 0, (1,) * 4), (10496, [10464], 0, (2,) * 4),
+        (32768, [10240], 127, (1,) * 4),
+        (32768, [10241], 127, (2,) * 4),
     ))
+    check_prefill_heaps(args, launch, (
+        (32768, [20012], 20000, (1,) * 4),
+        (32768, [20013], 20000, (2,) * 4),
+    ), cp=2)
     specs, config = launch(args)
     result = run(
         a5_default_runtime="host_build_graph",
