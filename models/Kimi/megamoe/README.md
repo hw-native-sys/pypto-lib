@@ -1,0 +1,184 @@
+# Kimi K3.1 LatentMoE for two, four or eight devices
+
+The input to `mega_moe` is the post-attention normalized local BF16
+matrix with shape [S, 7168]. The output is the FFN delta in the same
+layout. The caller applies attention residuals and owns the next layer.
+Use `ExpertGroup` for one single-host HCCL group of two, four or eight
+physical ranks. The existing Kimi TP `Pair` also works for two ranks.
+Both use the Simpler peer windows from the TP dependency in PR #2371.
+
+## Execution
+
+`mega_moe` runs on the caller's NPU stream. Its graph contains the
+router matrix multiplication, Top-16 selection and one `kimi_megamoe`
+mixed kernel. The router produces 896 FP32 logits from BF16 input.
+The correction bias affects selection only. The selected probabilities
+are normalized without the bias. A caller that already has the logical
+IDs and probabilities can call `mega_moe_from_routes` directly.
+
+After Top-16, the following operations are all inside that one launch.
+
+1. Vector workers quantize the local input once. Cube workers project
+   it to 3584 latent channels while Vector workers gather the E4M3
+   activation and its E8M0 scales for the TP8 shared expert.
+2. The shared gate/up projection runs alongside EP dispatch and stable
+   expert ordering. Shared SiTU rounds each branch to BF16, multiplies
+   and quantizes the 768-channel shard for the shared down projection.
+3. The shared ReduceScatter returns eight BF16 contributions. Vector
+   workers add them in fixed slot order in FP32 and round to BF16.
+   They can transfer the shared partials while Cube workers perform
+   the first grouped GEMM. On short inputs both Vector workers of a
+   pair can expand FP4 weights. On larger inputs one worker can expand
+   weights while its partner transfers data or processes ready rows.
+4. Routed experts have 3072 intermediate channels. The first grouped
+   GEMM produces gate and up values. Vector workers apply SiTU and
+   requantize. The second grouped GEMM feeds the return exchange.
+   Vector workers combine in fixed Top-16 order in FP32. Matrix
+   storage uses 16-row alignment. Reads, GEMM sizes, Vector work,
+   FIX writes and return messages use live row counts.
+5. Apply RMSNorm with the checkpoint epsilon (default 1e-5), quantize,
+   project back to 7168 channels and add the shared branch.
+
+A single launch handles 1 to 3200 local rows. It reuses scratch across
+device-side blocks of at most 400 rows. A 3200-row prompt therefore
+executes eight blocks inside the same kernel. The caller must keep
+weights, the process group and the captured graph alive through replay.
+
+`prefill=True` selects fused routed SiTU arithmetic. Decode rounds
+both branches to BF16 before multiplication. The shared expert always
+uses separate rounding.
+
+### Scheduling within a launch
+
+The two Vector workers paired with a Cube can run different work.
+For blocks of at least 128 rows with more than one Cube, the first
+worker expands MXFP4 weights. The other worker either reads and sums
+shared TP contributions or quantizes completed groups of expert rows.
+On an eight-rank, 32-Cube grid, 12 of these workers start with the TP
+reads and join the activation work after the first eight experts.
+The second grouped GEMM can consume the first 16 experts while Vector
+workers finish the remaining activations. The first EP return waits
+for all peers to release the shared TP window.
+
+For eight ranks, the last four experts in the pipelined path are
+published as two pairs. Each sender takes a contiguous range of
+the sorted rows and writes each result to its original Top-16 slot.
+The order of the FP32 weighted sum stays fixed. With multiple input
+blocks, Cube can start the next latent down projection during EP
+return and the previous latent up projection during TP gather.
+All worker counts are derived from the actual launch grid.
+
+## Input and weight contracts
+
+* `pack_projection(matrix, scales, device)` takes contiguous output-major
+  E4M3 [N, K] data and byte-encoded E8M0 [N, K/32] scales. Use it once
+  for each of `latent_down` [3584, 7168], `latent_up` [7168, 3584],
+  `shared.gate_up` [1536, 7168] and `shared.down` [7168, 768].
+  It returns 128-output panels with adjacent K fragments and paired scales.
+* `Weights` also holds BF16 router weights [896, 7168], an FP32 correction
+  bias [896], the BF16 post-combine RMSNorm weight [3584] and the four
+  packed expert tensors.
+* `pack_experts` accepts 28 contiguous experts in output-major order,
+  with [28, N, K/2] packed FP4 bytes and [28, N, K/32] E8M0 bytes.
+  Adjacent K elements share one byte, low nibble first. Gate precedes
+  up. Set (N, K) to (6144, 3584) and (3584, 3072), respectively.
+* Each rank provides the same S and invokes the same operations in order.
+  For Verify with one to 32 requests per rank, S is 8 times the request
+  count. A 102400-token TP16/CP2 prompt has S = 3200. Provide logical
+  `int32` IDs in [0, 896) and FP32 weights of shape [S, 16].
+* The deployment has 896 experts on 32 ranks. With W physical ranks,
+  keep 28 distinct experts on each, or 56, 112 and 224 experts in total.
+  For ID e, the logical owner is g = e // 28 and the local slot is e % 28.
+  Keep g when g < W. Otherwise assign the input from rank r to
+  (r + 1 + (g - W) % (W - 1)) % W. Aliases keep separate return slots.
+  Each source row has at most one packet per peer with 3584 E4M3 bytes
+  and 112 scale bytes. The original 16 positions each have an independent
+  BF16 return row. The input packet storage has a 3712-byte pitch.
+  At eight ranks the large-input path omits unused destinations.
+  The stable sort first compacts the local descriptors in Vector registers.
+  Dispatch packets and return slots occupy separate window regions. Allow
+  64 MiB per rank for all supported sizes, including when using a TP pair.
+* At eight ranks each TP8 slot has a distinct physical owner. At two
+  and four ranks the seven remote contributions are distributed
+  cyclically over the other physical ranks. The reverse exchange uses
+  the inverse permutation. HCCL initializes the group and the peer
+  windows. All timed TP and EP exchanges use Vector workers and direct
+  peer reads/writes through the windows. The fused kernel launches no
+  separate HCCL collective. The gather slab is reused first for shared
+  return and then for routed return after every prior reader finishes.
+  These layouts preserve local matrix dimensions and exercise
+  communication. They cannot establish latency on a full EP32 topology.
+* The launch grid uses up to 32 Cube and 64 Vector workers and respects
+  the smallest device allocation in the group. Use `group.check()` after
+  graph replay to check for peer and expert-ID errors.
+
+## Integrate
+
+Create the group after setting the device, selecting the main NPU stream and
+initializing the HCCL process group. All ranks use the same fresh rendezvous
+path. Open before graph capture and keep the group and weights alive until the
+last replay finishes. Close it before destroying the process group.
+
+```python
+from models.Kimi.megamoe.group import ExpertGroup
+from models.Kimi.megamoe.layer import Experts, mega_moe
+
+group = ExpertGroup(rendezvous_path, group=hccl_group)
+try:
+    op = Experts(group)
+    delta = mega_moe(op, local_input, weights, prefill=is_prefill)
+    group.check()
+finally:
+    group.close()
+```
+
+`ExpertGroup` defaults to `overlap=False`. The fused entry needs no
+auxiliary streams or events. For comparison, `multistream_moe` accepts
+the prior `pack_linear` layout and can overlap host-launched TP collectives
+with separate kernels using `overlap=True`. Its `Experts.routed` kernel
+contains only EP and the routed experts. First-layer Dense uses
+`feed_forward` and a 4224-channel shard with the earlier linear layout.
+
+## Run
+
+Build with the Kimi TP source present. Separate worktrees can share a
+build directory by setting `PYPTO_PROG_BUILD_DIR`, adding both roots
+to `PYTHONPATH`, and setting `KIMI_TP_DIR` to the TP source directory.
+Use the Simpler A5 onboard host runtime and a CANN-compatible torch_npu.
+The build generates `megamoe.so`, `megamoe_ep4.so` and `megamoe_ep8.so`.
+Prepare the fixtures on the host before requesting devices. Use a
+separate directory for each group size. Use the same number of ranks
+in the preparation step and the subsequent scheduled device command.
+
+```bash
+bash models/Kimi/tp/build.sh
+bash models/Kimi/megamoe/build.sh
+export TASK_QUEUE_ENABLE=0
+python -m models.Kimi.megamoe.validate --prepare "$FIXTURE_DIR" --world-size 2 --rounds 100
+```
+
+Run the following command inside the allocation. Omit the timing options
+for a correctness-only run. The default invocation without `--prepared`
+can also construct the bounded fixture locally.
+
+```bash
+python -m models.Kimi.megamoe.validate --device "$TASK_DEVICE" --prepared "$FIXTURE_DIR" \
+    --rounds 100 --output build_output/Kimi/ffn.json
+```
+
+The preparation step creates the CPU goldens, packed projections, packed
+expert panels and inputs. The device worker maps its own fixture and
+uploads those tensors. Timing excludes the upload and graph capture.
+Both public entry points must agree bit for bit, including the one-row
+tail of a 401-row prompt. The independent CPU reference now quantizes the
+inputs and weights of each dense projection in groups of 32, matching
+the MXFP8 computation of the mixed kernel.
+
+The CPU reference uses distinct expert prototypes and repeats output
+channels while retaining all K columns. It checks expert row counts,
+stable order, weighted outputs and complete FFN deltas, including a
+401-row chip-local input with a one-row tail. The optional benchmark
+uses the same fixture, MXFP8 shared and latent weights, and the median
+of the per-replay maxima across ranks. Its contents and folded routing
+are synthetic. Production topology, expert diversity and load balance
+require a separate full-scale evaluation.
