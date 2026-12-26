@@ -118,41 +118,54 @@ def _measure_group(p, rows, run, rounds):
                     "rank_us": traces, "round_max_us": critical}
 
 
+def example_weights(rank, layer=0):
+    """Synthetic FFN weights with layer-local seeds and rank-local expert prototypes."""
+    seed = 64 * layer
+    router = _matrix(ROUTED, WIDTH, seed + 49)
+    bias = torch.linspace(-0.02, 0.02, ROUTED)
+    down, up = _matrix(LATENT, WIDTH, seed + 50), _matrix(WIDTH, LATENT, seed + 51)
+    gamma = torch.linspace(0.7, 1.3, LATENT).bfloat16()
+    return Weights(router, bias, down, gamma, up, _shared(seed + rank), prototypes(seed + rank))
+
+
+def pack_example(weights):
+    """Pack a synthetic FFN once for standalone and composed validation."""
+    linear = (weights.latent_down, weights.latent_up, *weights.shared)
+    dense = [tuple(pack_projection(*quantize_mx(w), "cpu")) for w in linear]
+    panels = pack_experts(expand(weights.experts, "cpu"), "cpu")
+    return dict(router=weights.router, bias=weights.bias, gamma=weights.gamma,
+                projections=dense, experts=tuple(panels))
+
+
 def _prepare(rank, world, timing):
     """Create packed tensors and CPU references without initializing an NPU."""
     cases = ((1, "one_owner"), (2, "peer"), (8, "mixed"), (17, "same_slot"), (400, "mixed"))
     routed = [_route_case(rank, world, rows, pattern) for rows, pattern in cases]
-    router = _matrix(ROUTED, WIDTH, 49)
-    bias = torch.linspace(-0.02, 0.02, ROUTED)
-    down, up = _matrix(LATENT, WIDTH, 50), _matrix(WIDTH, LATENT, 51)
-    gamma = torch.linspace(0.7, 1.3, LATENT).bfloat16()
-    local = _shared(rank)
+    weights = example_weights(rank)
     full = []
     for rows in (8, 401):
         x = _matrix(rows, WIDTH, 123 + rank).float().mul_(100).bfloat16()
-        ids, prob = router_golden(x, router, bias)
-        latent = mx_linear(x, down)
+        ids, prob = router_golden(x, weights.router, weights.bias)
+        latent = mx_linear(x, weights.latent_down)
         z = routed_golden(latent, ids, prob, rank, prefill=rows > 8, world=world).float()
-        z = (z * torch.rsqrt(z.square().mean(-1, keepdim=True) + 1.0e-5) * gamma).bfloat16()
+        z = (z * torch.rsqrt(z.square().mean(-1, keepdim=True) + 1.0e-5) * weights.gamma).bfloat16()
         dense = torch.zeros_like(x, dtype=torch.float32)
         partials = [shared_mx(x, _shared(src)) for src in range(world)]
         for i in range(8):
             src = rank if i == 0 else (rank + 1 + (i - 1) % (world - 1)) % world
             dense += partials[src].float()
-        expected = mx_linear(z, up) + dense.bfloat16()
+        expected = mx_linear(z, weights.latent_up) + dense.bfloat16()
         full.append((x, ids, prob, expected))
-    dense = [tuple(pack_projection(*quantize_mx(w), "cpu")) for w in (down, up, *local)]
-    panels = pack_experts(expand(prototypes(rank), "cpu"), "cpu")
     bench = []
     if timing:
         for rows in (8, 16, 32, 64, 128, 256, 400, 3200):
             x = _matrix(rows, WIDTH, 512 + rank).float().mul_(100).bfloat16()
             bench.append(x)
-    return dict(world=world, rank=rank, router=router, bias=bias, gamma=gamma, projections=dense,
-                experts=tuple(panels), routed=routed, full=full, bench=bench)
+    return dict(world=world, rank=rank, routed=routed, full=full, bench=bench, **pack_example(weights))
 
 
-def _weights(data, device):
+def load_weights(data, device):
+    """Bind the packed CPU fixture to the selected device."""
     down, up, gate, proj = (MXProjection(a.to(device), b.to(device)) for a, b in data["projections"])
     panels = ExpertMatrices(*(v.to(device) for v in data["experts"]))
     return Weights(data["router"].to(device), data["bias"].to(device), down, data["gamma"].to(device),
@@ -202,7 +215,7 @@ def _run(p, rounds, output, prepared):
             raise ValueError("Regenerate the inputs for this group and timing mode")
     else:
         data = _prepare(p.rank, op.world, rounds > 0)
-    weights = _weights(data, p.device)
+    weights = load_weights(data, p.device)
     for case in data["routed"]:
         _routed(op, weights.experts, case)
     results = _full(op, weights, data, rounds)
