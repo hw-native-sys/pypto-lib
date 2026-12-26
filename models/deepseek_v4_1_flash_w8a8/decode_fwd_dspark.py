@@ -1529,8 +1529,8 @@ def l3_decode_fwd_dspark(
 ):
     """Dispatch fused DSpark K=5 decode across all 16 TP1/DP16 or TP2/DP8 (EP16) ranks in one L3 launch.
 
-    Supports ``TP_SIZE == 1`` with ``DECODE_CAPACITY in (16, 32)`` (2 or 4 request slots/DP) and
-    ``TP_SIZE == 2`` with ``DECODE_CAPACITY in (16, 32, 80)`` (2, 4, or 12 request slots/DP).
+    Supports ``TP_SIZE == 1`` with ``DECODE_CAPACITY in (16, 32)`` (2 or 5 requests per DP step) and
+    ``TP_SIZE == 2`` with ``DECODE_CAPACITY in (16, 32, 80)`` (2, 4, or 12 requests per DP step).
     For ``TP_SIZE == 2``, both peers in a TP2 group must receive identical request slot mappings,
     ``propose_num_tokens``, ``moe_num_tokens``, and ``attention_num_tokens`` so every TP collective
     is entered or skipped symmetrically.

@@ -27,7 +27,7 @@ model's epsilon before importing either forward module.
 
 For a packed Decode graph, set `tp`, `request_slots` and `decode_capacity`
 in the same configuration call. The supported capacities are 16, 32 and
-80 rows. TP2 with four slots and TP4 with eight slots use transposed NZ
+80 rows. TP2 with four slots and TP4 with eight or sixteen slots use transposed NZ
 routed weights. The default TP4 graph uses ND routed weights. Allocate
 eight state slots per state block. The target forward entries accept a
 tap-row map and a BF16 output buffer for taps from layers 37, 38 and 39.
@@ -95,10 +95,13 @@ verification, on-device Engram hashing and lookup
 greedy/stochastic rejection sampling, acceptance, and accepted-context KV
 publication into a single L3 dispatch. Configure
 `config.configure(input_dtype="BF16", tp=1, decode_capacity=16|32,
-capture_decode_taps=True, engram_storage="device")` (2 or 4 request slots/DP)
+capture_decode_taps=True, engram_storage="device")` (2 or 5 active requests per DP step)
 or `config.configure(input_dtype="BF16", tp=2, decode_capacity=16|32|80,
-capture_decode_taps=True, engram_storage="device")` (2, 4, or 12 request
-slots/DP) before importing `decode_fwd_dspark`. Request slot `req` occupies
+capture_decode_taps=True, engram_storage="device")` (2, 4, or 12 active
+requests per DP step) before importing `decode_fwd_dspark`. TP1 can keep up to
+32 resident state slots on the 32-row graph. TP2 can keep up to 64 on the
+80-row graph. Use `slot_ids` to map each active row group to a resident slot.
+Active request `req` occupies
 fixed slices `[req * 5, req * 5 + 5)` in the proposal slab and
 `[req * 6, req * 6 + 6)` in the verification slab, so callers must pass
 slot-end row spans (`(last_active_req + 1) * 5` and `(last_active_req + 1) * 6`,
