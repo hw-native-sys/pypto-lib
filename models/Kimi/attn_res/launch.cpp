@@ -21,6 +21,8 @@ extern "C" __global__ __vector__ void kimi_initial_update(DirectArgs args) {
 }
 
 extern "C" __global__ __vector__ void kimi_update(DirectArgs args) {
+    // run_update sends every regular one-token call to kimi_update_one.
+    __builtin_assume(args.rows > 1);
     update_rows<true>(args);
 }
 

@@ -151,8 +151,18 @@ can shift the RMS scale enough to affect several outputs. Cached Prepare
 interleaves query products and squares in 32 pairs of FP32 lanes and
 reduces them in groups of 512 elements. Update assigns adjacent vectors
 to four accumulators. Both use reciprocal exponentials for the shifted
-weights. Before converting the mixture to BF16, Update corrects the
-quotient using the remainder from a fused multiply-add.
+weights. Update refines the reciprocal of the shared denominator once
+per row. It retains the residual correction as a second FP32 term.
+Both terms are scaled by 2³² to protect the small product from underflow.
+Each lane computes the small product first, adds the main product with
+a fused multiply-add and scales back by 2⁻³² before rounding to BF16.
+If the scaled quotient overflows, the FP32 sum of squares would already
+overflow at the original scale. The normalization pass masks the
+multiply when the inverse RMS is zero to avoid producing a NaN.
+
+The Torch launcher sends regular single-token Updates to a dedicated
+kernel. The regular multi-token kernel can omit this branch. The first
+Update in a block and the host graph still accept both row counts.
 
 Use the A5 `host_build_graph` runtime for this entry. Prepare refreshes
 task metadata on every available AIV. Its dependent tasks share that refresh

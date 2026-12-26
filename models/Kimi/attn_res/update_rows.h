@@ -90,11 +90,24 @@ __simd_vf__ inline void merge_and_normalize(__ubuf__ float* p, __ubuf__ float* n
     }
     asc_mul(z, z, a, mask);
     asc_add(z, z, b, mask);
-    vector_float inv, neg_z;
+    // Every element has the same denominator. Refine the estimate of
+    // 1/z once and keep its remaining correction in a second vector.
+    vector_float inv, low;
     if constexpr (SingleToken) {
-        asc_duplicate_scalar(inv, 1.0f, mask);
-        asc_div(inv, inv, z, mask);
+        vector_float one, neg_z;
+        asc_duplicate_scalar(one, 1.0f, mask);
+        asc_div(inv, one, z, mask);
         asc_neg(neg_z, z, mask);
+        vector_float residual = one;
+        asc_mula(residual, inv, neg_z, mask);
+        asc_mula(inv, residual, inv, mask);
+        low = one;
+        asc_mula(low, inv, neg_z, mask);
+        asc_mul(low, low, inv, mask);
+        // Scale both components by 2^32 so a tiny low product retains
+        // its precision. Undo the scale before the BF16 conversion.
+        asc_mul_scalar(low, low, 0x1p32f, mask);
+        asc_mul_scalar(inv, inv, 0x1p32f, mask);
     }
     vector_float ss0, ss1;
     asc_duplicate_scalar(ss0, 0.0f, mask);
@@ -121,12 +134,12 @@ __simd_vf__ inline void merge_and_normalize(__ubuf__ float* p, __ubuf__ float* n
         #pragma unroll
         for (uint32_t j = 0; j < vectors; ++j) {
             if constexpr (SingleToken) {
-                // Correct the quotient with the FP32 remainder before rounding to BF16.
+                // Form the small term first. Add the main product in
+                // a single FMA before rounding the mixture to BF16.
                 vector_float q;
-                asc_mul(q, x[j], inv, mask);
-                asc_mula(x[j], q, neg_z, mask);
+                asc_mul(q, x[j], low, mask);
                 asc_mula(q, x[j], inv, mask);
-                x[j] = q;
+                asc_mul_scalar(x[j], q, 0x1p-32f, mask);
             } else {
                 asc_div(x[j], x[j], z, mask);
             }
@@ -156,7 +169,7 @@ __simd_vf__ inline void merge_and_normalize(__ubuf__ float* p, __ubuf__ float* n
     } else if constexpr (SaveMixture) {
         normalize(h, y, gamma, ss0, ss1, eps, mask);
     } else {
-        normalize(numerator, y, gamma, ss0, ss1, eps, mask);
+        normalize<SingleToken>(numerator, y, gamma, ss0, ss1, eps, mask);
     }
 }
 

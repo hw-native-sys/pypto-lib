@@ -85,14 +85,19 @@ __simd_callee__ inline vector_float inverse_rms(vector_float ss0, vector_float s
     return inv;
 }
 
-template <typename T>
+template <bool ScaledQuotient = false, typename T>
 __simd_callee__ inline void scale_mixture(__ubuf__ T* h, __ubuf__ bfloat16_t* dst, __ubuf__ bfloat16_t* gamma,
                                          vector_float scale, vector_bool mask) {
+    // A very large scaled quotient can overflow before being scaled back.
+    // With an infinite square sum the inverse RMS is zero. Mask this
+    // multiply to avoid multiplying infinity by zero.
+    auto active = mask;
+    if constexpr (ScaledQuotient) active = asc_ne_scalar(scale, 0.0f, mask);
     #pragma unroll 4
     for (uint32_t i = 0; i < D; i += VL) {
         auto x = load_mixture(h + i, mask);
         vector_bfloat16_t y;
-        asc_mul(x, x, scale, mask);
+        asc_mul(x, x, scale, active);
         asc_mul(x, x, widen(gamma + i, mask), mask);
         asc_float2bfloat16_rn(y, x, mask);
         store_bf16(dst + i, y, mask);
@@ -100,7 +105,7 @@ __simd_callee__ inline void scale_mixture(__ubuf__ T* h, __ubuf__ bfloat16_t* ds
 }
 
 // RMSNorm always sees the BF16-rounded mixture, regardless of its UB storage.
-template <typename T>
+template <bool ScaledQuotient = false, typename T>
 __simd_callee__ inline void normalize(__ubuf__ T* h, __ubuf__ bfloat16_t* dst, __ubuf__ bfloat16_t* gamma,
                                       vector_float ss0, vector_float ss1, float eps, vector_bool mask) {
     vector_float inv = inverse_rms(ss0, ss1, eps, mask);
@@ -109,6 +114,6 @@ __simd_callee__ inline void normalize(__ubuf__ T* h, __ubuf__ bfloat16_t* dst, _
 
     // All stores of h precede the final BF16 read/scale/write pass.
     asc_mem_bar(VST_VLD);
-    scale_mixture(h, dst, gamma, scale, mask);
+    scale_mixture<ScaledQuotient>(h, dst, gamma, scale, mask);
 }
 }  // namespace
