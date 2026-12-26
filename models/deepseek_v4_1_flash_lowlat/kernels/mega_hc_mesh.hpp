@@ -649,19 +649,23 @@ __aicore__ inline void pull_hc(Args args, int v, int epoch, bool retain, __gm__ 
                 trap();
         }
         mega_sync::aiv_signal_after_scalar<mega_sync::AIV_MESH_READY, EVENT_ID6>();
+    } else if (observer == 7) {
+        mega_sync::aiv_signal_after_scalar<mega_sync::AIV_MESH_READY, EVENT_ID6>();
     } else {
         mega_sync::aiv_signal<mega_sync::AIV_MESH_READY>();
     }
 #if defined(PAIRED_REUSE) || defined(PAIRED_FFN)
-    // Only the generation owner modifies a tag after the grant. Every other
-    // consumer can issue the eight reads behind a single DMA queue wait.
-    if (observer != 7) {
+    // Keep a fixed wait pipe per lane across PAIRED_REUSE (v=31) and PAIRED_FFN (v=7)
+    // so publishers always wait on PIPE_S and all other 62 lanes wait on PIPE_MTE2.
+    if (v != reuse_pair::Publisher && v != reuse_pair::Publisher + 24) {
         mega_sync::aiv_wait<mega_sync::AIV_MESH_READY, PIPE_MTE2>();
     } else
 #endif
     {
         mega_sync::aiv_wait<mega_sync::AIV_MESH_READY, PIPE_S>();
         dsb(DSB_DDR);
+        set_flag(PIPE_S, PIPE_MTE2, EVENT_ID6);
+        wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID6);
     }
 #if defined(PAIRED_FFN) || defined(DSPARK_HC_PRODUCER)
     TLOAD(own, source);
@@ -1045,7 +1049,8 @@ __aicore__ inline void packed_sinkhorn(Args args, int start, __gm__ float* next_
 // start normalize() without waiting for cold Cube weight preloads, then releases X/SX one-way to
 // Cubes [NormCubeStart, NormCubeEnd) on LocalNormFlag.
 template <int HcStart, int HcEnd, int NormCubeStart, int NormCubeEnd, int LocalResidualFlag, int LocalNormFlag,
-          int EarlyBf16Flag = -1, int LocalBf16Flag = -1, int Bf16CubeEnd = 0>
+          int EarlyBf16Flag = -1, int LocalBf16Flag = -1, int Bf16CubeEnd = 0,
+          uint16_t MeshDoneFlag = mega_sync::AIV_MESH_DONE, uint16_t NormDoneFlag = mega_sync::AIV_NORM_DONE>
 __aicore__ inline void mesh_normalize_tickets(Args args, int v, int active, __gm__ float* pre, __gm__ float* post,
                                               __gm__ float* comb, __gm__ BF* bf16 = nullptr,
                                               bool row_scales = false) {
@@ -1086,22 +1091,22 @@ __aicore__ inline void mesh_normalize_tickets(Args args, int v, int active, __gm
         mega_sync::aiv_signal<mega_sync::AIV_MESH_READY>();
         mega_sync::aiv_wait<mega_sync::AIV_MESH_READY, PIPE_MTE3>();
     }
-    mega_sync::aiv_signal<mega_sync::AIV_MESH_DONE>();
+    mega_sync::aiv_signal<MeshDoneFlag>();
     const int worker = v >> 1;
     const int lane = v & 1;
     const bool fwd_hc = lane == 0 && worker >= HcStart && worker < HcEnd;
     if (fwd_hc) {
         if (retain || v <= 40) {
-            mega_sync::aiv_wait<mega_sync::AIV_MESH_DONE, PIPE_S>();
+            mega_sync::aiv_wait<MeshDoneFlag, PIPE_S>();
             set_intra_block(PIPE_S, LocalResidualFlag);
         } else {
-            mega_sync::aiv_wait<mega_sync::AIV_MESH_DONE, PIPE_MTE3>();
+            mega_sync::aiv_wait<MeshDoneFlag, PIPE_MTE3>();
             set_intra_block(PIPE_MTE3, LocalResidualFlag);
         }
     } else if (retain || v <= 40) {
-        mega_sync::aiv_wait<mega_sync::AIV_MESH_DONE, PIPE_MTE2>();
+        mega_sync::aiv_wait<MeshDoneFlag, PIPE_MTE2>();
     } else {
-        mega_sync::aiv_wait<mega_sync::AIV_MESH_DONE, PIPE_MTE3>();
+        mega_sync::aiv_wait<MeshDoneFlag, PIPE_MTE3>();
     }
 
     if (retain) {
@@ -1123,10 +1128,10 @@ __aicore__ inline void mesh_normalize_tickets(Args args, int v, int active, __gm
         if (v == 40)
             compute_inv_rms(args, active);
     }
-    mega_sync::aiv_signal<mega_sync::AIV_NORM_DONE>();
+    mega_sync::aiv_signal<NormDoneFlag>();
     const bool fwd_norm = lane == 0 && worker >= NormCubeStart && worker < NormCubeEnd;
     if (fwd_norm) {
-        mega_sync::aiv_wait<mega_sync::AIV_NORM_DONE, PIPE_MTE3>();
+        mega_sync::aiv_wait<NormDoneFlag, PIPE_MTE3>();
         set_intra_block(PIPE_MTE3, LocalNormFlag);
         // Direct owners above lane 40 also read UB on V. In particular draft
         // RoPE loads cos/sin at 20480/22528 over the still-live peer strips.
@@ -1135,7 +1140,7 @@ __aicore__ inline void mesh_normalize_tickets(Args args, int v, int active, __gm
             wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID7);
         }
     } else {
-        mega_sync::aiv_wait<mega_sync::AIV_NORM_DONE, PIPE_MTE2>();
+        mega_sync::aiv_wait<NormDoneFlag, PIPE_MTE2>();
     }
 }
 #endif

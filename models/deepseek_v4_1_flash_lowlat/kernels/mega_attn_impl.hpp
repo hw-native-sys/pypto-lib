@@ -68,7 +68,7 @@ constexpr auto ONE = TileSplitAxis::TILE_NO_SPLIT;
 
 // Shared AIV/AIC FFTS and intra-cluster IDs referenced by SWA/DSpark/Prolog kernels.
 constexpr uint16_t ATTN_AIV_QBNORM_DONE = 5;
-constexpr uint16_t ATTN_AIV_WINDOW_DONE = 6;
+constexpr uint16_t ATTN_AIV_WINDOW_DONE = 13;
 constexpr uint16_t ATTN_AIC_HC_DONE = 0;
 constexpr uint16_t ATTN_AIC_QB_DONE = 3;
 constexpr int ATTN_LOCAL_RESIDUAL_READY = 8;
@@ -619,14 +619,14 @@ static_assert(SA_WIN_KV_LO + 65536 <= SA_Q_BASE);
 static_assert(SA_WIN_P_L1 + 16 * 128 * 2 <= SA_KV_LO);
 static_assert(SA_WIN_KV_HI + 65536 <= 512 * 1024);
 
-// Fine-grained FFTS & local ticket map (strictly disjoint from OAPipe C2V flags 0, 1 on V0).
-enum VEvent : uint16_t { V_JOINT_STATS = 8 };
+// Fine-grained FFTS & local ticket map (aligned with reuse_v2, disjoint from MoE & OAPipe flags 0, 1).
+enum VEvent : uint16_t { V_JOINT_STATS = 12 };
 enum CEvent : uint16_t {
-    C_ALL_PARTS = 1,
-    C_MERGE_LO = 2,
-    C_MERGE_HI = 3,
-    C_LATENT_LO = 4,
-    C_LATENT_HI = 5,
+    C_ALL_PARTS = 3,
+    C_MERGE_LO = 4,
+    C_MERGE_HI = 5,
+    C_LATENT_LO = 6,
+    C_LATENT_HI = 7,
 };
 enum LFlag : int {
     L_KV_STAGED = 2,

@@ -125,6 +125,8 @@ constexpr uint16_t MARKOV_AIV_PANELS_BASE = 0; // 0, 1 (score_panel -> exchange_
 constexpr uint16_t MARKOV_AIV_STEP_BASE = 2;   // 2, 3 (step token ready -> Cube next step)
 constexpr uint16_t MARKOV_AIV_MAX_BASE = 4;    // 4, 5 (reduce_max -> exponentiate, stochastic)
 constexpr uint16_t MARKOV_AIV_EXP_BASE = 6;    // 6, 7 (exponentiate -> pack_masses, stochastic)
+constexpr uint16_t MARKOV_AIV_FINAL_DONE = 10; // Final step (STEPS - 1) release before store_probs / publish
+constexpr uint16_t MARKOV_AIV_GREEDY_PREP = 11; // Greedy mailbox zeroing release before step 0 greedy_winner
 constexpr int MARKOV_LOCAL_STEP_BASE = 8;      // 8, 9 (V0 -> C, step + 1 < STEPS)
 
 #if defined(__DAV_CUBE__)
@@ -602,6 +604,7 @@ __aicore__ inline void send_exp_row(Args args, int rank, int worker, int step) {
 __aicore__ inline void store_confidence_cached(Args args, __gm__ Scratch* scratch, int step) {
     float val = confidence_cached(args, scratch, step);
     st_dev(__builtin_bit_cast(uint32_t, val), reinterpret_cast<__gm__ uint32_t*>(&scratch->confidence[step].value), 0);
+    dsb(DSB_DDR);
 }
 
 __aicore__ inline float partial_sum(__gm__ float* row, int lane) {
@@ -810,6 +813,21 @@ __aicore__ inline void propose(Args args, int worker, int lane, int rank, float 
         preload_conf_weight(args);
     }
 
+    if (!stochastic) {
+        // Order greedy mailbox zeroing (PIPE_S on lane 1, workers 0..TP-2) before step-0 greedy_winner.
+        // Overlapped with Cube's cold 256 KiB MARKOV_W2 HBM load.
+        if (lane == 1 && worker < TP - 1)
+            mega_sync::aiv_signal_after_scalar<MARKOV_AIV_GREEDY_PREP>();
+        else
+            mega_sync::aiv_signal<MARKOV_AIV_GREEDY_PREP>();
+        if (lane == 0 && worker == TP - 1) {
+            mega_sync::aiv_wait<MARKOV_AIV_GREEDY_PREP, PIPE_S>();
+            dsb(DSB_DDR);
+        } else {
+            mega_sync::aiv_wait<MARKOV_AIV_GREEDY_PREP, PIPE_MTE3>();
+        }
+    }
+
     uint32_t seed = 0;
     uint32_t position = 0;
     if (stochastic && id == 0) {
@@ -872,9 +890,10 @@ __aicore__ inline void propose(Args args, int worker, int lane, int rank, float 
                 stores_ready();
                 if (worker == 0) dsb(DSB_DDR);
                 else notify(args, 2 * step + 1, peer);
-            } else if (lane == 1 && step == STEPS - 1 && worker < 2 * (TP - 1)) {
+            } else if (lane == 1 && worker < 2 * (TP - 1)) {
                 aiv_wait_pp<MARKOV_AIV_EXP_BASE, PIPE_MTE2>(even);
-                send_exp_row(args, rank, worker, step);
+                if (step == STEPS - 1)
+                    send_exp_row(args, rank, worker, step);
             } else {
                 aiv_wait_pp<MARKOV_AIV_EXP_BASE, PIPE_MTE3>(even);
             }
@@ -888,15 +907,35 @@ __aicore__ inline void propose(Args args, int worker, int lane, int rank, float 
                        reinterpret_cast<__gm__ uint32_t*>(&scratch->selected[step].token), 0);
                 dsb(DSB_DDR);
             }
-            step_release_pp(even, id == 0 || (is_conf_worker && step == STEPS - 1),
-                            step == STEPS - 1 || is_conf_worker, lane == 0 && step + 1 < STEPS);
+            if (step + 1 < STEPS) {
+                const bool wrote_scalar = id == 0 ||
+                                          (step == 0 && clear_signals && lane == 1 && worker >= 1 && worker <= 3);
+                step_release_pp(even, wrote_scalar, is_conf_worker, lane == 0);
+            } else {
+                if (id == 0 || is_conf_worker)
+                    mega_sync::aiv_signal_after_scalar<MARKOV_AIV_FINAL_DONE>();
+                else
+                    mega_sync::aiv_signal<MARKOV_AIV_FINAL_DONE>();
+                mega_sync::aiv_wait<MARKOV_AIV_FINAL_DONE, PIPE_S>();
+                dsb(DSB_DDR);
+            }
         } else {
-            const bool wrote_scalar = (lane == 0 && worker == TP - 1) ||
-                                      (is_conf_worker && step == STEPS - 1) ||
-                                      (step == 0 && clear_signals && lane == 1 && worker >= 1 && worker <= 3);
-            const bool need_scalar_wait =
-                (step == STEPS - 1 && (id == 0 || !compact_greedy)) || (is_conf_worker && step + 1 < STEPS);
-            step_release_pp(even, wrote_scalar, need_scalar_wait, lane == 0 && step + 1 < STEPS);
+            if (step + 1 < STEPS) {
+                const bool wrote_scalar = (lane == 0 && worker == TP - 1) ||
+                                          (step == 0 && clear_signals && lane == 1 && worker >= 1 && worker <= 3);
+                step_release_pp(even, wrote_scalar, is_conf_worker, lane == 0);
+            } else {
+                if ((lane == 0 && worker == TP - 1) || is_conf_worker)
+                    mega_sync::aiv_signal_after_scalar<MARKOV_AIV_FINAL_DONE>();
+                else
+                    mega_sync::aiv_signal<MARKOV_AIV_FINAL_DONE>();
+                if (id == 0 || !compact_greedy) {
+                    mega_sync::aiv_wait<MARKOV_AIV_FINAL_DONE, PIPE_S>();
+                    dsb(DSB_DDR);
+                } else {
+                    mega_sync::aiv_wait<MARKOV_AIV_FINAL_DONE, PIPE_MTE3>();
+                }
+            }
         }
     }
 

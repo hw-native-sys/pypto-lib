@@ -135,8 +135,8 @@ static_assert(WOB_BASE_HI + 1024 * 160 + 32 * 160 <= R_WIN_KV_LO && R_WIN_KV_LO 
 static_assert(R_OA_PREFIX + 65536 == SWA_BASE && SWA_BASE + 8192 == GATHER_Q_WIDE);
 static_assert(R_WIN_KV_HI + 65536 <= R_QB_SCALE_L1 && R_QB_SCALE_L1 + 40 * 128 <= 524288);
 
-// FFTS & intra-block tickets (disjoint from mega_hc_mesh AIV FFTS 0..2 and TPipe<0> local 0..1 on V0).
-enum RVEvent : uint16_t { V_WINDOW_ROWS = 4, V_JOINT_STATS = 5 };
+// FFTS & intra-block tickets (disjoint from mega_hc_mesh AIV FFTS 0..2, MoE 3..8/14..15, LayerDone 10).
+enum RVEvent : uint16_t { V_WINDOW_ROWS = 11, V_JOINT_STATS = 12 };
 enum RCEvent : uint16_t {
     C_ALL_RAW = 0,
     C_ALL_NORM = 1,
@@ -555,7 +555,7 @@ __aicore__ inline void stage_window128_v2(Args args, __gm__ int32_t* win_ids, in
     attn_v2::decode_pair_to_l1<R_WIN_KV_LO, R_WIN_KV_HI, -1, true, 2, 1>(false, lane);
     set_intra_block(PIPE_MTE3, L_WIN_KV_STAGED);
     if (clean0 && clean1)
-        mega_sync::aiv_wait<V_WINDOW_ROWS, PIPE_MTE3>();
+        mega_sync::aiv_wait<V_WINDOW_ROWS, PIPE_MTE2>();
 }
 
 template <bool FullBatch = true>

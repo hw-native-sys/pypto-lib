@@ -217,7 +217,7 @@ __aicore__ inline void twin_w13_panels(Args args, int job, int used, int& p0, in
 }
 
 // Fine-grained FFTS and intra-cluster ticket map for routed/shared MoE kernels.
-// AIV FFTS [0..8] (0..2 owned by mega_hc_mesh.hpp), AIC FFTS [0..2].
+// AIV FFTS [3..8, 14..15] (disjoint from Reuse/DSpark attention FFTS), AIC FFTS [0, 11, 14].
 // Intra-block [0..7] owned by W13Pipe/YPipe/W2Pipe/OutPipe; [8..15] (+16 for AIV1) used below.
 constexpr uint16_t MOE_AIV_ROUTE_DONE = 3;
 constexpr uint16_t MOE_AIV_PLAN_DONE = 4;
@@ -225,9 +225,11 @@ constexpr uint16_t MOE_AIV_SHARED_X_DONE = 5;
 constexpr uint16_t MOE_AIV_W13_Y_DONE = 6;
 constexpr uint16_t MOE_AIV_BF16_NORM_DONE = 7;
 constexpr uint16_t MOE_AIV_Y_PREFIX = 8;
+constexpr uint16_t MOE_AIV_MESH_DONE = 14;
+constexpr uint16_t MOE_AIV_NORM_DONE = 15;
 constexpr uint16_t MOE_AIC_GATE_DONE = 0;
-constexpr uint16_t MOE_AIC_SHARED_DONE = 1;
-constexpr uint16_t MOE_AIC_HC_DONE = 2;
+constexpr uint16_t MOE_AIC_SHARED_DONE = 11;
+constexpr uint16_t MOE_AIC_HC_DONE = 14;
 constexpr int MOE_LOCAL_RESIDUAL_READY = 8; // V0 -> C (HC clusters 22..25 only)
 constexpr int MOE_LOCAL_BF16_NORM_READY = 8; // V0 -> C (Gate clusters 0..11 only, disjoint from 22..25)
 constexpr int MOE_LOCAL_NORM_READY = 9;     // V0 -> C (all 32 clusters)
@@ -238,7 +240,7 @@ constexpr int MOE_LOCAL_PLAN_READY = 11;    // V0 -> C (all 32 clusters)
 constexpr int MOE_LOCAL_HC_READY = 11;      // C -> V1 (all 32 clusters, +16 on C)
 constexpr int MOE_LOCAL_SHARED_X_READY = 12; // V0 -> C (all 32 clusters)
 constexpr int MOE_LOCAL_W13_L1_FREE = 13;   // C -> V0 & V1 (all 32 clusters, 13 & 29)
-constexpr int MOE_LOCAL_Y_REMAINDER = 10; // V0 -> C after ROUTE_READY has retired
+constexpr int MOE_LOCAL_Y_REMAINDER = 13;   // V0 -> C (disjoint from ROUTE_READY = 10 on PIPE_S)
 constexpr int MOE_LOCAL_Y_READY = 15;       // V0 -> C (all 32 clusters)
 static_assert(MOE_AIV_ROUTE_DONE > mega_sync::AIV_NORM_DONE && MOE_AIV_BF16_NORM_DONE < 16);
 static_assert(MOE_LOCAL_RESIDUAL_READY >= 8 && MOE_LOCAL_Y_READY < 16);

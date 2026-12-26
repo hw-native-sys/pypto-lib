@@ -591,18 +591,19 @@ __aicore__ inline bool moe_vector_prolog(Args args, int worker, int active, int 
     int v = worker * 2 + lane;
     if (worker < 32) {
         mesh_normalize_tickets<HcStart, HcEnd, 0, 32, MOE_LOCAL_RESIDUAL_READY, MOE_LOCAL_NORM_READY,
-                               MOE_AIV_BF16_NORM_DONE, MOE_LOCAL_BF16_NORM_READY, GateWorkers>(
+                               MOE_AIV_BF16_NORM_DONE, MOE_LOCAL_BF16_NORM_READY, GateWorkers,
+                               MOE_AIV_MESH_DONE, MOE_AIV_NORM_DONE>(
             args, v, active, data<float>(args, ATTN_PRE), data<float>(args, ATTN_POST),
             data<float>(args, ATTN_COMB), data<BF>(args, NORMALIZED), UseRowScales);
     } else {
         mega_sync::aiv_signal<mega_sync::AIV_MESH_READY>();
         mega_sync::aiv_wait<mega_sync::AIV_MESH_READY, PIPE_MTE3>();
-        mega_sync::aiv_signal<mega_sync::AIV_MESH_DONE>();
-        mega_sync::aiv_wait<mega_sync::AIV_MESH_DONE, PIPE_MTE3>();
+        mega_sync::aiv_signal<MOE_AIV_MESH_DONE>();
+        mega_sync::aiv_wait<MOE_AIV_MESH_DONE, PIPE_MTE3>();
         mega_sync::aiv_signal<MOE_AIV_BF16_NORM_DONE>();
         mega_sync::aiv_wait<MOE_AIV_BF16_NORM_DONE, PIPE_MTE3>();
-        mega_sync::aiv_signal<mega_sync::AIV_NORM_DONE>();
-        mega_sync::aiv_wait<mega_sync::AIV_NORM_DONE, PIPE_MTE3>();
+        mega_sync::aiv_signal<MOE_AIV_NORM_DONE>();
+        mega_sync::aiv_wait<MOE_AIV_NORM_DONE, PIPE_MTE3>();
     }
 
     bool w13_preloaded = false;
