@@ -13,6 +13,23 @@ from pathlib import Path
 import pypto.language as pl
 import pypto.language.distributed as pld
 
+if __name__ == "__main__":
+    import argparse
+
+    import config as C
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-p", "--platform", choices=["a2a3"], default="a2a3")
+    parser.add_argument("--sim", action="store_true")
+    parser.add_argument("-d", "--device", type=int, default=0)
+    parser.add_argument("--history", type=int, default=640)
+    parser.add_argument("--compile-only", action="store_true")
+    parser.add_argument("--report", type=Path)
+    parser.add_argument("--tp", type=int, choices=C.SUPPORTED_TP_SIZES, default=C.TP_SIZE)
+    args = parser.parse_args()
+    if args.tp != C.TP_SIZE:
+        C.configure(tp=args.tp)
+
 from config import (
     B_DYN, CMP_POSITIONS_DYN, FLASH, INDEX_BLOCKS_DYN, INDEX_CACHE_GROUP, INDEX_POOL_BLOCKS_DYN,
     INDEX_POOL_POSITIONS_DYN, T_DYN, TABLE_DYN, TP_SIZE,
@@ -63,6 +80,7 @@ SCORE_SCALE_COLS_DYN = pl.dynamic("A3_SCORE_SCALE_COLS_DYN")
 C1A_REQUEST_GROUP_SCORE_WIDTH = 8320
 C2A_REQUEST_GROUP_SCORE_WIDTH = 4224
 LONG_TOPK_MIN_WIDTH = 16384
+C1A_SHARDED_MAX_WIDTH = 524288
 # Keep the expanded key workspace within the verified 128K, B32, TP4 budget.
 # Eight local rows at 65,664 score columns use 128.25 MiB with 128-wide BF16 keys.
 EXPANDED_KEY_MAX_BYTES = 128 * 1024 * 1024 + 256 * 1024
@@ -370,7 +388,7 @@ def _score_verify_rows(
             # The sharded <=512K selector still consumes padding. The standard C1A
             # selector and candidate pool both stop at each row's visible length.
             panel_end = width
-            if clip_history and width > 524288:
+            if clip_history and width > C1A_SHARDED_MAX_WIDTH:
                 panel_end = pl.cast(pl.max(0, last), pl.INDEX)
             for panel in pl.range(worker, (panel_end + 63) // 64, stride):
                 begin = panel * 64
@@ -627,7 +645,7 @@ def _publish_candidate_counts(
 
 @pl.jit.inline(auto_scope=False)
 def select_candidate_block_pool(
-    index_scores: pl.Tensor[[T_DYN, INDEX_SCORE_POSITIONS_DYN], pl.FP32],
+    index_scores: pl.Tensor[[POOL_SCORE_ROWS_DYN, INDEX_SCORE_POSITIONS_DYN], pl.FP32],
     compressed_lens: pl.Tensor[[T_DYN], pl.INT32],
     pool_block_ids: pl.Tensor[[POOL_ROWS_DYN, INDEX_POOL_BLOCKS_DYN], pl.INT32],
     pool_block_counts: pl.Tensor[[POOL_ROWS_DYN], pl.INT32],
@@ -1155,15 +1173,15 @@ def make_index_scores(skip_short=False, request_workers=32, query_tile=6, clip_h
 
     @pl.jit.inline
     def score(
-        query: pl.Tensor[[T_DYN, INDEX_H * INDEX_DIM // 2], pl.UINT8],
-        query_scale: pl.Tensor[[T_DYN, INDEX_H * _SCALE_COUNT], pl.UINT8],
-        weights: pl.Tensor[[T_DYN, INDEX_H], pl.BF16],
+        query: pl.Tensor[[POOL_SCORE_ROWS_DYN, INDEX_H * INDEX_DIM // 2], pl.UINT8],
+        query_scale: pl.Tensor[[POOL_SCORE_ROWS_DYN, INDEX_H * _SCALE_COUNT], pl.UINT8],
+        weights: pl.Tensor[[POOL_SCORE_ROWS_DYN, INDEX_H], pl.BF16],
         index_cache: pl.Tensor[[INDEX_BLOCKS_DYN, 128, 1, INDEX_DIM // 2], pl.UINT8],
         index_cache_scale: pl.Tensor[[INDEX_BLOCKS_DYN, 128, 1, _SCALE_COUNT], pl.UINT8],
         block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
         request_ids: pl.Tensor[[T_DYN], pl.INT32],
         lengths: pl.Tensor[[T_DYN], pl.INT32],
-        output: pl.Tensor,
+        output: pl.Tensor[[POOL_SCORE_ROWS_DYN, INDEX_SCORE_POSITIONS_DYN], pl.FP32],
         num_tokens: pl.Scalar[pl.INT32],
         cache_ready: pl.Scalar[pl.TASK_ID],
         query_ready: pl.Scalar[pl.TASK_ID],
@@ -1316,9 +1334,6 @@ def _make_pool_gather(tile_n, panels_per_task, workers):
         table_width = pl.tensor.dim(block_table, 1)
         request_count = pl.tensor.dim(block_table, 0)
         gather_workers = pl.max(1, pl.min(workers, pl.system.available_aiv_count()))
-        if panels_per_task == 2:
-            # Four 512-row units per logical worker at B4. This launch has no start barrier.
-            gather_workers = pl.max(gather_workers, pl.min(192, (pl.cast(num_tokens, pl.INDEX) * (capacity // 64) + 3) // 4))
         with pl.spmd(gather_workers, name_hint="idx_gather_pool", deps=[ready]) as gather_tid:
             worker = pl.tile.get_block_idx()
             pair_table = _index_fp4_pairs()
@@ -1518,9 +1533,9 @@ def prepare_reindex(
 
 @pl.jit.inline(auto_scope=False)
 def score_reindex(
-    query: pl.Tensor[[T_DYN, INDEX_H * INDEX_DIM // 2], pl.UINT8],
-    query_scale: pl.Tensor[[T_DYN, INDEX_H * _SCALE_COUNT], pl.UINT8],
-    weights: pl.Tensor[[T_DYN, INDEX_H], pl.BF16],
+    query: pl.Tensor[[POOL_SCORE_ROWS_DYN, INDEX_H * INDEX_DIM // 2], pl.UINT8],
+    query_scale: pl.Tensor[[POOL_SCORE_ROWS_DYN, INDEX_H * _SCALE_COUNT], pl.UINT8],
+    weights: pl.Tensor[[POOL_SCORE_ROWS_DYN, INDEX_H], pl.BF16],
     index_cache: pl.Tensor[[INDEX_BLOCKS_DYN, 128, 1, INDEX_DIM // 2], pl.UINT8],
     index_cache_scale: pl.Tensor[[INDEX_BLOCKS_DYN, 128, 1, _SCALE_COUNT], pl.UINT8],
     block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
@@ -1531,7 +1546,7 @@ def score_reindex(
     scales: pl.Tensor,
     valid: pl.Tensor,
     route: pl.Tensor,
-    output: pl.Tensor,
+    output: pl.Tensor[[POOL_SCORE_ROWS_DYN, INDEX_POOL_POSITIONS_DYN], pl.FP32],
     num_tokens: pl.Scalar[pl.INT32],
     query_ready: pl.Scalar[pl.TASK_ID],
     weights_ready: pl.Scalar[pl.TASK_ID],
@@ -1876,7 +1891,7 @@ def _select_scored_c1a_topk(
     ready: pl.Scalar[pl.TASK_ID],
 ):
     width = pl.tensor.dim(scores, 1)
-    if width > LONG_TOPK_MIN_WIDTH and width <= 524288:
+    if width > LONG_TOPK_MIN_WIDTH and width <= C1A_SHARDED_MAX_WIDTH:
         long_tid = _select_long_index_topk(scores, table, requests, output, active, ready, lengths, False, False)
         selected = pl.yield_(long_tid)
     else:
@@ -3073,7 +3088,20 @@ def golden_decode_indexer_validation(tensors, *, grouped=None):
     for target, source in (("query", "codes"), ("query_scale", "scales"), ("weights", "raw_weights")):
         tensors[target][:active] = reference[source][:active]
     if grouped != "c1a":
-        tensors["scores"][:active] = reference["scores"][:active]
+        # The six-row C1A scorer writes through the last visible 64-column panel.
+        # Check masked lanes inside it and preserve the initial sentinel beyond it.
+        width = reference["scores"].shape[1]
+        clipped = TP_SIZE in (1, 2) and width > C1A_SHARDED_MAX_WIDTH and active % 6 == 0
+        if clipped:
+            ids = tensors["request_ids"][:active].view(-1, 6)
+            clipped = torch.equal(ids, ids[:, :1].expand_as(ids))
+        if clipped:
+            for start in range(0, active, 6):
+                rows = slice(start, start + 6)
+                end = (int(tensors["lengths"][rows].max()) + 63) // 64 * 64
+                tensors["scores"][rows, :end] = reference["scores"][rows, :end]
+        else:
+            tensors["scores"][:active] = reference["scores"][:active]
     if grouped != "c2a":
         scores = reference["scores"][:active]
         short = tensors["lengths"][:active] <= INDEX_TOPK
@@ -3088,22 +3116,12 @@ def golden_decode_indexer_validation(tensors, *, grouped=None):
 
 
 if __name__ == "__main__":
-    import argparse
     import json
     from functools import partial
-    from pathlib import Path
 
     from golden import ScalarSpec, TensorSpec, ratio_allclose, run
     from lightning_indexer import compare_index_scores, compare_pool_scores, make_index_case
 
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("-p", "--platform", choices=["a2a3"], default="a2a3")
-    parser.add_argument("--sim", action="store_true")
-    parser.add_argument("-d", "--device", type=int, default=0)
-    parser.add_argument("--history", type=int, default=640)
-    parser.add_argument("--compile-only", action="store_true")
-    parser.add_argument("--report", type=Path)
-    args = parser.parse_args()
     if args.history < 16:
         parser.error("--history must be at least 16")
     torch.set_num_threads(8)

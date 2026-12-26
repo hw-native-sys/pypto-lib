@@ -14,6 +14,25 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import torch
 
+VALIDATION_ROWS = 144
+
+if __name__ == "__main__":
+    import argparse
+
+    import config as C
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-p", "--platform", choices=["a2a3"], default="a2a3")
+    parser.add_argument("-d", "--device", type=int, default=0)
+    parser.add_argument("--sim", action="store_true")
+    parser.add_argument("--phase", choices=("prefill", "decode-swa"))
+    parser.add_argument("--num-tokens", type=int, choices=range(1, VALIDATION_ROWS + 1))
+    parser.add_argument("--compile-only", action="store_true")
+    parser.add_argument("--report", type=Path)
+    parser.add_argument("--tp", type=int, choices=C.SUPPORTED_TP_SIZES, default=1)
+    args = parser.parse_args()
+    C.configure(tp=args.tp)
+
 from config import PACKED_ROUTED_WEIGHTS, PREFILL_MAX_TOKENS, SP_T_DYN, T_DYN, TP_SIZE, FLASH as M
 from gemm import PREFILL_BF16_K_SUBTILE, make_gemm_bf16_native
 from hc import hc_post_collapse_tile, hc_post_token_tile
@@ -1024,10 +1043,6 @@ def decode_tp_output_post(
     return output
 
 
-# Standalone validation shapes.
-VALIDATION_ROWS = 144
-
-
 @pl.jit
 def l2_prefill_o_proj(
     attended: pl.Tensor[[VALIDATION_ROWS, LOCAL_H * HEAD_DIM], pl.BF16],
@@ -1071,17 +1086,22 @@ def golden_grouped_output(grouped, wo_a, *, output_dtype=None):
     return value.to(output_dtype or torch.bfloat16)
 
 
-def _golden_cube_bf16_mm(left, right):
-    """Model A3 BF16 Cube by rounding the accumulator after each 16-term dot."""
-    left, right = left.double(), right.double()
+def _golden_cube_bf16_mm(left, right, *, sim=False):
+    """CPU simulation accumulates scalar FP32 FMAs. A3 rounds each 16-term dot."""
     acc = left.new_zeros((*left.shape[:-1], right.shape[-1]), dtype=torch.float32)
+    if sim:
+        left, right = left.float(), right.float()
+        for k in range(left.shape[-1]):
+            acc.addcmul_(left[..., k:k + 1], right[..., k:k + 1, :])
+        return acc.bfloat16()
+    left, right = left.double(), right.double()
     for k in range(0, left.shape[-1], 16):
         panel = left[..., k:k + 16] @ right[..., k:k + 16, :]
         acc = (acc.double() + panel).float()
     return acc.bfloat16()
 
 
-def golden_o_proj(attended, cos, sin, wo_a, wo_b, *, output_dtype=None, emulate_cube=False):
+def golden_o_proj(attended, cos, sin, wo_a, wo_b, *, output_dtype=None, emulate_cube=False, sim=False):
     """Evaluate inverse RoPE and the checkpoint's two BF16 output projections."""
     rope_dim = cos.shape[-1] * 2
     tail = rope_interleave(attended[..., -rope_dim:], cos, sin, inverse=True)
@@ -1089,15 +1109,15 @@ def golden_o_proj(attended, cos, sin, wo_a, wo_b, *, output_dtype=None, emulate_
     groups = wo_a.shape[0]
     grouped = rotated.flatten(-2).unflatten(-1, (groups, -1))
     if emulate_cube:
-        latent = _golden_cube_bf16_mm(grouped.transpose(0, 1), wo_a).transpose(0, 1)
-        result = _golden_cube_bf16_mm(latent.flatten(-2), wo_b)
+        latent = _golden_cube_bf16_mm(grouped.transpose(0, 1), wo_a, sim=sim).transpose(0, 1)
+        result = _golden_cube_bf16_mm(latent.flatten(-2), wo_b, sim=sim)
     else:
         latent = golden_grouped_output(grouped, wo_a)
         result = latent.flatten(-2).float() @ wo_b.float()
     return result.to(output_dtype or torch.bfloat16)
 
 
-def golden_l2_o_proj(tensors):
+def golden_l2_o_proj(tensors, *, sim=False):
     """Project the live rows and preserve the output tail."""
     from quant import unpack_bf16_nz
 
@@ -1109,7 +1129,7 @@ def golden_l2_o_proj(tensors):
     # Preserve the BF16 rounding boundary of each TP4 partial on wider ranks.
     parts = REFERENCE_TP // TP_SIZE
     shards = zip(attended.chunk(parts, dim=1), wo_a.chunk(parts), wo_b.chunk(parts))
-    partials = [golden_o_proj(x, cos, sin, a, b, emulate_cube=True) for x, a, b in shards]
+    partials = [golden_o_proj(x, cos, sin, a, b, emulate_cube=True, sim=sim) for x, a, b in shards]
     if TP_SIZE == 1:
         result = sum(part.float() for part in partials).bfloat16()
     else:
@@ -1140,22 +1160,22 @@ def build_validation_specs(count, *, wo_a, wo_b):
 
 
 if __name__ == "__main__":
-    import argparse
     import json
+    from functools import partial
 
     from golden import ratio_allclose, run
 
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("-p", "--platform", choices=["a2a3"], default="a2a3")
-    parser.add_argument("-d", "--device", type=int, default=0)
-    parser.add_argument("--sim", action="store_true")
-    parser.add_argument("--phase", choices=("prefill", "decode-swa"))
-    parser.add_argument("--num-tokens", type=int, choices=range(1, VALIDATION_ROWS + 1))
-    parser.add_argument("--compile-only", action="store_true")
-    parser.add_argument("--report", type=Path)
-    args = parser.parse_args()
+    def compare_output(actual, expected, *, inputs, **kwargs):
+        count = int(inputs["counts"][0])
+        if not torch.equal(actual[count:], expected[count:]):
+            return False, "O projection modified inactive rows"
+        check = ratio_allclose(atol=0.003, rtol=1.0 / 128, max_error_ratio=0.0)
+        return check(actual[:count], expected[:count], inputs=inputs, **kwargs)
 
-    phase_cases = (("prefill", (17, 129), l2_prefill_o_proj), ("decode-swa", (1, 3, 12), l2_decode_swa_o_proj))
+
+
+    decode_counts = (1, 3, 12, 24, 30) if TP_SIZE == 1 else (1, 3, 12)
+    phase_cases = (("prefill", (17, 129), l2_prefill_o_proj), ("decode-swa", decode_counts, l2_decode_swa_o_proj))
     generator = torch.Generator().manual_seed(42)
     reports = []
     passed = True
@@ -1171,8 +1191,8 @@ if __name__ == "__main__":
             result = run(
                 fn=kernel,
                 specs=specs,
-                golden_fn=golden_l2_o_proj,
-                compare_fn={"output": ratio_allclose(atol=0.003, rtol=1.0 / 128, max_error_ratio=0.0)},
+                golden_fn=partial(golden_l2_o_proj, sim=args.sim),
+                compare_fn={"output": compare_output},
                 config={"backend_type": args.platform, "execution_mode": args.sim, "device_id": args.device},
                 compile_only=args.compile_only,
             )
