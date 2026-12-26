@@ -6,7 +6,7 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
-#include "activation.hpp"
+#include "quant.hpp"
 using namespace kimi_activation;
 
 
@@ -43,4 +43,55 @@ extern "C" __global__ __vector__ void kimi_situ(__gm__ BF *src, __gm__ BF *dst, 
 
 extern "C" void run_situ(void *stream, BF *src, BF *dst, int rows, int width, int workers) {
     kimi_situ<<<workers, nullptr, stream>>>(src, dst, rows, width);
+}
+
+// The shared column shard has 768 channels. Every input block produced
+// by the TP8 gather has a multiple of eight rows. Pack adjacent rows in
+// one VF without changing either BF16 rounding point or the MX groups.
+template <int Rows>
+__aicore__ inline void shared_tile(__gm__ bfloat16_t *x, __gm__ uint8_t *q,
+                                   __gm__ uint8_t *scales, int rows) {
+#ifdef __DAV_VEC__
+    using namespace k31;
+    constexpr int Width = 768;
+    constexpr int Gap = kimi_activation::TileSlots;
+    constexpr int K = Rows * Width;
+    constexpr int Region = 64 * 1024;
+    static_assert(K <= Gap && 6 * Gap + K + K / 32 <= Region);
+    for (int job = get_block_idx(); job < rows / Rows; job += get_block_num()) {
+        int turn = job / get_block_num();
+        auto id = static_cast<event_t>(turn & 1);
+        auto src = reinterpret_cast<__ubuf__ BF *>((turn & 1) * Region);
+        auto dst = reinterpret_cast<Buffer>(src + 3 * Gap);
+        auto sf = reinterpret_cast<__ubuf__ uint16_t *>(dst + K);
+        if (turn >= 2)
+            wait_flag(PIPE_MTE3, PIPE_MTE2, id);
+        read_rows((Buffer)src, (Bytes)(x + job * 2 * K), Rows, 2 * Width, 4 * Width);
+        read_rows((Buffer)(src + Gap), (Bytes)(x + job * 2 * K + Width), Rows, 2 * Width, 4 * Width);
+        set_flag(PIPE_MTE2, PIPE_V, id);
+        wait_flag(PIPE_MTE2, PIPE_V, id);
+        kimi_activation::activate<true>(src, K / 128);
+        pack<K, true>(src + 2 * Gap, dst, sf);
+        set_flag(PIPE_V, PIPE_MTE3, id);
+        wait_flag(PIPE_V, PIPE_MTE3, id);
+        write_rows(q + job * K, dst, 1, K, 0);
+        write_rows(scales + job * (K / 32), (Buffer)sf, 1, K / 32, 0);
+        if (job + 2 * get_block_num() < rows / Rows)
+            set_flag(PIPE_MTE3, PIPE_MTE2, id);
+    }
+    pipe_barrier(PIPE_ALL);
+#endif
+}
+
+extern "C" __global__ __vector__ void shared_situ_mx(__gm__ bfloat16_t *x, __gm__ uint8_t *q,
+                                                       __gm__ uint8_t *scales, int rows, int grain) {
+    if (grain == 4)
+        shared_tile<4>(x, q, scales, rows);
+    else
+        shared_tile<1>(x, q, scales, rows);
+}
+
+extern "C" void run_situ_mx(void *stream, bfloat16_t *x, uint8_t *q, uint8_t *scales,
+                             int rows, int workers, int grain) {
+    shared_situ_mx<<<workers, nullptr, stream>>>(x, q, scales, rows, grain);
 }

@@ -14,6 +14,14 @@ out="${PYPTO_PROG_BUILD_DIR:-$root/build_output}/Kimi"
 mkdir -p "$out"
 tp_dir="${KIMI_TP_DIR:-$here/../tp}"
 test -f "$tp_dir/window.hpp" || { echo "Set KIMI_TP_DIR to the Kimi tp directory" >&2; exit 2; }
-bisheng -O3 -std=c++17 -xcce --npu-arch=dav-3510 -fPIC -shared \
-    -I"$tp_dir" -I"$ASCEND_HOME_PATH/asc/include" "$here"/*.cpp \
-    -L"$ASCEND_HOME_PATH/lib64" -lprofapi -o "$out/megamoe.so"
+# Compile the same device algorithm with constant peer counts. Existing
+# two-rank callers continue to use megamoe.so.
+for ranks in 2 4 8; do
+    target="megamoe_ep${ranks}.so"
+    if [[ "$ranks" == 2 ]]; then
+        target=megamoe.so
+    fi
+    bisheng -O3 -std=c++17 -xcce --npu-arch=dav-3510 -fPIC -shared -DKIMI_EP_SIZE="$ranks" \
+        -I"$tp_dir" -I"$ASCEND_HOME_PATH/asc/include" "$here"/*.cpp \
+        -L"$ASCEND_HOME_PATH/lib64" -lprofapi -o "$out/$target"
+done
