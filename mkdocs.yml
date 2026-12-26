@@ -101,6 +101,9 @@ nav:
           - Prefill output projection batching: models/deepseek_v4_flash_lowlat/prefill_oproj_batch.md
           - Prefill owner reduction: models/deepseek_v4_flash_lowlat/prefill_owner_reduce.md
       - DeepSeek V4.1-Flash: models/deepseek_v4_1_flash/index.md
+      - DeepSeek V4.1-Flash (DSL):
+          - Model overview: models/deepseek_v4_1_flash_dsl/index.md
+          - Model milestones: models/deepseek_v4_1_flash_dsl/milestones.md
       - DeepSeek V4.1-Flash (low latency):
           - Model overview: models/deepseek_v4_1_flash_lowlat/index.md
           - Kernel coverage and compiler limits: models/deepseek_v4_1_flash_lowlat/kernel_support.md
