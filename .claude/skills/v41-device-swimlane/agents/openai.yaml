@@ -1,0 +1,5 @@
+interface:
+  display_name: "V4.1 Device Swimlane"
+  short_description: "Capture a device swimlane for a PR 2198 evaluation case"
+policy:
+  allow_implicit_invocation: false

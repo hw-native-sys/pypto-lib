@@ -1,0 +1,145 @@
+--- a/models/deepseek_v4_1_flash/prefill_fwd.py
++++ b/models/deepseek_v4_1_flash/prefill_fwd.py
+@@ -125,7 +125,7 @@
+ LOCAL_O_WIDTH = LOCAL_O_GROUPS * M.o_lora_rank
+ MIX_HC = M.mix_hc
+ MOE_INTER = M.moe_intermediate_size
+-N_EXPERTS = RANKS * LOCAL_EXPERTS
++N_EXPERTS = min(RANKS * LOCAL_EXPERTS, M.n_routed_experts)
+ O_GROUP_IN = M.num_attention_heads * M.head_dim // M.o_groups
+ O_LORA = M.o_lora_rank
+ Q_LORA = M.q_lora_rank
+@@ -1158,7 +1158,7 @@
+             layer_routed_w3, layer_routed_w3_scale,
+             layer_shared_w1, layer_shared_w1_scale, layer_shared_w2, layer_shared_w2_scale,
+             layer_shared_w3, layer_shared_w3_scale,
+-            moe_output, moe_workspace, local_active, moe_rows, prev_ready,
++            moe_output, moe_workspace, local_active, moe_rows, prev_ready, rank,
+             payload_offset=MOE_INPUT_PAYLOAD_OFFSET, scale_offset=MOE_INPUT_SCALE_OFFSET,
+             capacity=LOCAL_CAPACITY, local_experts=LOCAL_EXPERTS, active_prefix_only=True,
+         )
+@@ -1901,7 +1901,7 @@
+     local_groups = M.o_groups
+     o_width = local_groups * M.o_lora_rank
+     o_group_in = M.num_attention_heads * M.head_dim // M.o_groups
+-    experts = C.EP_SIZE * local_experts
++    experts = min(C.EP_SIZE * local_experts, M.n_routed_experts)
+     packed_rows = d * inter // 256
+     kv_sources = len(M.kv_source_layer_ids)
+     index_sources = len(M.index_source_layer_ids)
+@@ -2517,7 +2517,11 @@
+     parser.add_argument("--cp", type=int, default=CP_SIZE, choices=[1, 2, 4, 8])
+     parser.add_argument("--ep", type=int, default=RANKS, choices=[2, 4, 8])
+     parser.add_argument("--dp", type=int, default=DP_SIZE, choices=[1, 2, 4, 8])
+-    parser.add_argument("--experts-per-rank", type=int, default=LOCAL_EXPERTS, help="routed experts on each EP rank")
++    expert_layout = parser.add_mutually_exclusive_group()
++    expert_layout.add_argument("--experts-per-rank", type=int, default=LOCAL_EXPERTS,
++                               help="routed experts on each EP rank")
++    expert_layout.add_argument("--prefill-physical-experts-per-rank", type=int, dest="experts_per_rank",
++                               help="physical slots on each EP rank for forced prefill routing")
+     bank_help = "layer weight sets except per-layer WKV (default: 1 for smoke, full layer count for --compile-only)"
+     parser.add_argument("--weight-bank-size", type=int, choices=(1, N_LAYERS), default=WEIGHT_BANK_SIZE, help=bank_help)
+     parser.add_argument("--requests", type=int, default=1)
+@@ -2527,7 +2531,10 @@
+     parser.add_argument("--capacity", type=int, default=CAPACITY)
+     parser.add_argument("--max-requests", type=int, default=PREFILL_REQUEST_CAPACITY)
+     parser.add_argument("--max-seq-len", type=int, help="reserved history length per request, shared by all chunks")
+-    parser.add_argument("--balanced-routing", action="store_true", help="use packed synthetic per-token routes")
++    routing = parser.add_mutually_exclusive_group()
++    routing.add_argument("--balanced-routing", action="store_true", help="use packed synthetic per-token routes")
++    routing.add_argument("--force-physical-routing", action="store_true",
++                         help="replace dispatch IDs with balanced physical slots while keeping logical gate weights")
+     parser.add_argument("-d", "--device", default=",".join(str(rank) for rank in range(RANKS)))
+     add_engram_arguments(parser)
+     parser.add_argument("--compile-only", action="store_true")
+--- a/models/deepseek_v4_1_flash/prefill_layer.py
++++ b/models/deepseek_v4_1_flash/prefill_layer.py
+@@ -113,7 +113,7 @@
+         gate_weight, correction_bias,
+         routed_w1, routed_w1_scale, routed_w2, routed_w2_scale, routed_w3, routed_w3_scale,
+         shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
+-        output, moe_workspace, active, LOCAL_CAPACITY, pl.system.task_invalid(),
++        output, moe_workspace, active, LOCAL_CAPACITY, pl.system.task_invalid(), 0,
+         payload_offset=MOE_INPUT_PAYLOAD_OFFSET, scale_offset=MOE_INPUT_SCALE_OFFSET,
+         capacity=LOCAL_CAPACITY, local_experts=N_LOCAL_EXPERTS, active_prefix_only=False,
+     )
+--- a/models/deepseek_v4_1_flash/prefill_moe.py
++++ b/models/deepseek_v4_1_flash/prefill_moe.py
+@@ -39,11 +39,19 @@
+ else:
+     VALIDATION_TOKENS = config.MOE_TOKENS
+ _requested_experts = _parse_int_option("--experts-per-rank", None)
++_prefill_slots = _parse_int_option("--prefill-physical-experts-per-rank", None)
++if _prefill_slots is not None:
++    _requested_experts = _prefill_slots
+ _model_local_experts = config.FLASH.n_routed_experts // config.EP_SIZE
+ _default_experts = 12 if __name__ == "__main__" else _model_local_experts
+ N_LOCAL_EXPERTS = _default_experts if _requested_experts is None else _requested_experts
+-if N_LOCAL_EXPERTS <= 0 or not config.FLASH.num_experts_per_tok <= config.EP_SIZE * N_LOCAL_EXPERTS <= 384:
+-    raise ValueError("--experts-per-rank must give between TopK and 384 total routed experts")
++FORCE_PHYSICAL_ROUTING = "--force-physical-routing" in sys.argv
++_physical_slots = config.EP_SIZE * N_LOCAL_EXPERTS
++_logical_limit = config.FLASH.n_routed_experts
++if not config.FLASH.num_experts_per_tok <= _physical_slots <= (1024 if FORCE_PHYSICAL_ROUTING else _logical_limit):
++    raise ValueError("invalid physical slot count for the selected prefill routing mode")
++if FORCE_PHYSICAL_ROUTING and _physical_slots < _logical_limit:
++    raise ValueError("--force-physical-routing requires at least one physical slot per logical expert")
+
+
+ from config import FLASH as M
+@@ -68,7 +76,7 @@
+ HC_MULT = M.hc_mult
+ HC_DIM = M.hc_dim
+ MIX_HC = M.mix_hc
+-N_EXPERTS = EP_SIZE * N_LOCAL_EXPERTS
++N_EXPERTS = min(EP_SIZE * N_LOCAL_EXPERTS, M.n_routed_experts)
+ TOPK = M.num_experts_per_tok
+ MOE_INTER = M.moe_intermediate_size
+ MX_GROUP = M.weight_block_size[0]
+@@ -172,6 +180,29 @@
+
+
+ @pl.jit.inline(auto_scope=False)
++def force_prefill_physical_routes(
++    routes: pl.Out[pl.Tensor], active: pl.Scalar[pl.INT32], rank: pl.Scalar[pl.INT32],
++    local_experts: pl.constexpr,
++):
++    """Assign the synthetic routes in rank-interleaved physical slot order."""
++    workers = pl.min(MOE_TOKENS, pl.system.available_aiv_count())
++    stride = active * TOPK + 1
++    with pl.spmd(workers, name_hint="force_prefill_physical_routes"):
++        core = pl.tile.get_block_idx()
++        for row in pl.range(core, active, workers):
++            values = pl.tile.full([1, 8], dtype=pl.INT32, value=0)
++            for lane in pl.unroll(TOPK):
++                offset = row * TOPK + lane + rank * stride
++                peer = offset % EP_SIZE
++                local_slot = offset // EP_SIZE % local_experts
++                physical = pl.cast(peer * local_experts + local_slot, pl.INT32)
++                pl.tile.write(values, [0, lane], physical)
++            live = pl.set_validshape(values, 1, TOPK)
++            routes = pl.store(live, [row, 0], routes)
++    return routes
++
++
++@pl.jit.inline(auto_scope=False)
+ def prefill_moe(
+     previous: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor,
+     post_mix: pl.Tensor, residual_mix: pl.Tensor, function: pl.Tensor,
+@@ -187,6 +218,7 @@
+     output: pl.Tensor,
+     moe_workspace: pld.DistributedTensor, num_tokens: pl.Scalar[pl.INT32],
+     ep_rows: pl.Scalar[pl.INT32], prev_ready: pl.Scalar[pl.TASK_ID],
++    rank: pl.Scalar[pl.INT32],
+     payload_offset: pl.constexpr, scale_offset: pl.constexpr,
+     capacity: pl.constexpr, local_experts: pl.constexpr,
+     active_prefix_only: pl.constexpr,
+@@ -303,7 +335,7 @@
+         gate_weight, correction_bias,
+         routed_w1, routed_w1_scale, routed_w2, routed_w2_scale, routed_w3, routed_w3_scale,
+         shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
+-        output, moe_workspace, num_active, VALIDATION_TOKENS, pl.system.task_invalid(),
++        output, moe_workspace, num_active, VALIDATION_TOKENS, pl.system.task_invalid(), ep_rank,
+         payload_offset=MOE_INPUT_PAYLOAD_OFFSET, scale_offset=MOE_INPUT_SCALE_OFFSET,
+         capacity=VALIDATION_TOKENS, local_experts=N_LOCAL_EXPERTS, active_prefix_only=False,
+     )
