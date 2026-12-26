@@ -3184,6 +3184,13 @@ __aicore__ __attribute__((always_inline)) inline void aiv1_epilogue_comm(
 
     uint32_t num_routed_m_blocks = 0;
     bool metadata_ready = false;
+#if defined(MOE_PREFILL_ROWS) && defined(MOE_SKIP_OUTPUT_TAIL_ZERO)
+    constexpr bool kAllowPullDuringSharedLinear1 = !kLowLatency;
+#else
+    constexpr bool kAllowPullDuringSharedLinear1 = false;
+#endif
+    bool dispatch_metadata_ready = false;
+    uint32_t dispatch_routed_m_blocks = 0;
     const auto routed_m_block_count_ptr = kWorkspace.routed_m_block_count.get_ptr(buffer);
 
     for (uint32_t i = 0; i < ub_progress_delta.shape_n; ++ i)
@@ -3237,7 +3244,7 @@ __aicore__ __attribute__((always_inline)) inline void aiv1_epilogue_comm(
                 return;
 
             uint32_t expert_m_begin;
-            pull.valid_m = pull.expert.advance_to(kWorkspace, buffer, pull.pool_block_idx, topology, &expert_m_begin, not metadata_ready);
+            pull.valid_m = pull.expert.advance_to(kWorkspace, buffer, pull.pool_block_idx, topology, &expert_m_begin, !(metadata_ready || dispatch_metadata_ready));
             if (pull.valid_m == 0)
                 return;
             if (expert_m_begin == 0) {
@@ -3356,11 +3363,26 @@ __aicore__ __attribute__((always_inline)) inline void aiv1_epilogue_comm(
             epi.task_idx = sched::take_linear_task<kNumTopk, kLowLatency>(
                 num_tokens, num_routed_m_blocks, epi.schedule, core_idx, epi.phase, topology, metadata_ready);
 
-        if (not metadata_ready and (kLowLatency or epi.phase != sched::BlockPhase::kSharedLinear1) and
-            asc_load_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx)) == layout::kMetadataComplete) {
-            asc_sync_data_barrier(DSB_DDR);
-            num_routed_m_blocks = asc_load_dev(routed_m_block_count_ptr) & layout::kCountValueMask;
-            metadata_ready = true;
+        const bool serve_other_routed = kLowLatency || epi.phase != sched::BlockPhase::kSharedLinear1;
+        if constexpr (kAllowPullDuringSharedLinear1) {
+            // Acquire the usual metadata fence early, but leave combine/compute scheduling gated as before.
+            if (!dispatch_metadata_ready &&
+                asc_load_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx)) == layout::kMetadataComplete) {
+                asc_sync_data_barrier(DSB_DDR);
+                dispatch_routed_m_blocks = asc_load_dev(routed_m_block_count_ptr) & layout::kCountValueMask;
+                dispatch_metadata_ready = true;
+            }
+            if (!metadata_ready && serve_other_routed && dispatch_metadata_ready) {
+                num_routed_m_blocks = dispatch_routed_m_blocks;
+                metadata_ready = true;
+            }
+        } else {
+            if (!metadata_ready && serve_other_routed &&
+                asc_load_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx)) == layout::kMetadataComplete) {
+                asc_sync_data_barrier(DSB_DDR);
+                num_routed_m_blocks = asc_load_dev(routed_m_block_count_ptr) & layout::kCountValueMask;
+                metadata_ready = true;
+            }
         }
         if (epi.phase == sched::BlockPhase::kNone or epi.phase == sched::BlockPhase::kDone)
             return;
@@ -3606,8 +3628,13 @@ __aicore__ __attribute__((always_inline)) inline void aiv1_epilogue_comm(
             (kLowLatency or published_prefix == ~uint64_t{0}) and push.pool_block_idx == num_routed_m_blocks)
             return true;
 
-        if (not pull_finished and (metadata_ready or (kLowLatency and pull.pool_block_idx < num_first_wave_blocks)))
-            advance_dispatch_pull();
+        if constexpr (kAllowPullDuringSharedLinear1) {
+            if (dispatch_metadata_ready && pull.pool_block_idx < dispatch_routed_m_blocks)
+                advance_dispatch_pull();
+        } else {
+            if (not pull_finished and (metadata_ready or (kLowLatency and pull.pool_block_idx < num_first_wave_blocks)))
+                advance_dispatch_pull();
+        }
         if (metadata_ready)
             advance_combine_push();
         if (not kLowLatency and pull_finished and epi.m_idx_in_block == 0)
