@@ -1,0 +1,133 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+"""Resident Decode pages and the two zigzag query segments of K3.1 CP2."""
+
+from typing import NamedTuple
+
+import torch
+
+from models.Kimi.dsa.config import CACHE_BYTES, DIM, INDEX, MAX_PROMPT, MAX_REQUESTS, PAGE, STEPS, TOP_K, TP
+
+
+class Cache(NamedTuple):
+    kv: torch.Tensor
+    keys: torch.Tensor
+    scales: torch.Tensor
+
+
+class Step(NamedTuple):
+    table: torch.Tensor
+    lengths: torch.Tensor
+    cumulative: torch.Tensor
+    indexer: torch.Tensor
+    slots: torch.Tensor
+    metadata: torch.Tensor
+    pages: int
+    tokens: int
+
+
+def allocate(device, pages):
+    """Page zero is always reserved. The KV tensor contains three byte fields."""
+    if pages < 2:
+        raise ValueError("Provide the null page and at least one live page")
+
+    def storage(width):
+        return torch.zeros((pages, PAGE, 1, width), device=device, dtype=torch.uint8)
+
+    return Cache(storage(CACHE_BYTES).view(torch.float8_e4m3fn), storage(DIM), storage(DIM // 32))
+
+
+def _step(table, lengths, cumulative, slots, pages, tokens, device):
+    import cann_ops_transformer.ops  # noqa: F401
+
+    ends = torch.tensor(cumulative, device=device, dtype=torch.int32)
+    indexer = torch.tensor([0, *cumulative], device=device, dtype=torch.int32)
+    sizes = torch.tensor(lengths, device=device, dtype=torch.int32)
+    meta = torch.ops.cann_ops_transformer.quant_lightning_indexer_metadata(
+        num_heads_q=INDEX, num_heads_k=1, head_dim=DIM, topk=TOP_K, quant_mode=3,
+        cu_seqlens_q=indexer, seqused_k=sizes, batch_size=len(lengths),
+        max_seqlen_q=-1, max_seqlen_k=-1, layout_q="TND", layout_k="PA_BBND", mask_mode=3, cmp_ratio=1,
+    )
+    return Step(table.to(device), sizes, ends, indexer, slots.to(device), meta, pages, tokens)
+
+
+def decode_step(device, lengths, table=None):
+    """Lengths include all eight new query positions, one contiguous segment per request.
+
+    Allocate a fixed-stride table by default. For a persistent cache, pass its
+    existing CPU page table so that changing lengths never renumber live pages.
+    """
+    count = len(lengths)
+    if not 1 <= count <= MAX_REQUESTS or any(n < STEPS for n in lengths):
+        raise ValueError("Expected 1..32 live lengths including this eight-token Verify")
+    blocks = (max(lengths) + PAGE - 1) // PAGE
+    if table is None:
+        table = torch.arange(1, 1 + blocks * count, dtype=torch.int32).view(count, blocks)
+    if (table.device.type != "cpu" or table.dtype != torch.int32 or table.ndim != 2 or
+            len(table) != count or table.size(1) < blocks or (table < 0).any()):
+        raise ValueError("Invalid physical page table")
+    for row, n in zip(table, lengths, strict=True):
+        if (row[:(n + PAGE - 1) // PAGE] == 0).any():
+            raise ValueError("Page zero cannot be used by a valid request")
+    positions = torch.tensor(lengths).view(-1, 1) + torch.arange(-STEPS, 0)
+    slots = table.gather(1, positions // PAGE).long() * PAGE + positions % PAGE
+    if slots.unique().numel() != slots.numel():
+        raise ValueError("Verify requests need disjoint write positions")
+    return _step(table.contiguous(), lengths, list(range(STEPS, count * STEPS + 1, STEPS)),
+                 slots.flatten(), int(table.max()) + 1, count * STEPS, device)
+
+
+def prefill_step(device, rank, rows, *, owner=True):
+    """Both CP ranks compute one full prompt. The owner retains it for Decode."""
+    total = rows * TP * 2
+    if rank not in (0, 1) or not 0 < total <= MAX_PROMPT:
+        raise ValueError("Expected two equal nonempty CP shards, up to 102400 tokens in all")
+    blocks = (total + PAGE - 1) // PAGE
+    table = torch.arange(1, 1 + blocks, dtype=torch.int32).repeat(2, 1)
+    fragment = total // 4
+    lengths = [(rank + 1) * fragment, (4 - rank) * fragment]
+    slots = torch.arange(PAGE, PAGE + (total if owner else 0), dtype=torch.int64)
+    return _step(table, lengths, [fragment, total // 2], slots, blocks + 1, total // 2, device)
+
+
+def write(cache, slots, values):
+    """Store all fields at the same positions. Slot zero is never generated."""
+    import torch_npu
+
+    if not slots.numel():
+        return
+    for buf, value in zip(cache, values, strict=True):
+        width = buf.size(-1)
+        flat = buf.view(torch.uint8).view(-1, width)
+        torch_npu.npu_scatter_nd_update_(flat, slots.view(-1, 1), value.reshape(-1, width).contiguous())
+
+
+def gather_pages(pair, step, values, resident):
+    """Gather the three byte fields in contiguous order before exchanging queries."""
+    tails = []
+    for data in values:
+        rows = pair.gather(data, group=2)
+        width = rows.size(-1)
+        temp = rows.new_zeros((step.pages, PAGE, 1, width))
+        temp.flatten(0, 2)[PAGE:PAGE + rows.size(0)].copy_(rows)
+        tails.append(temp)
+    cache = Cache(*tails)
+    if step.slots.numel():
+        write(resident, step.slots, [t.flatten(0, 2)[PAGE:PAGE + step.slots.numel()] for t in cache])
+    return cache
+
+
+def zigzag(pair, data, *, inverse=False):
+    """Exchange segments 1 and 3, mapping [0,1] [2,3] to [0,3] [1,2]."""
+    first, last = data.chunk(2, dim=0)
+    if pair.rank == 0:
+        return torch.cat((first, pair.exchange(last)), dim=0)
+    if inverse:
+        return torch.cat((last, pair.exchange(first)), dim=0)
+    return torch.cat((pair.exchange(last), first), dim=0)

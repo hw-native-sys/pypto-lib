@@ -1,0 +1,220 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+"""K3.1 NoPE DSA with BF16 projections, MXFP8 indexing and paged FP8 latent KV."""
+
+import ctypes as ct
+import os
+from pathlib import Path
+from typing import NamedTuple
+
+import torch
+import torch.nn.functional as F
+
+from models.Kimi.dsa.cache import Cache, Step, gather_pages, write, zigzag
+from models.Kimi.dsa.config import (
+    AUX, CACHE_BYTES, DIM, HEADS, INDEX, KV_RANK, LOCAL, PAGE, Q_RANK, TOP_K, TP, WIDTH,
+)
+
+BF = torch.bfloat16
+FP8 = torch.float8_e4m3fn
+
+
+class Weights(NamedTuple):
+    """Output-major checkpoint weights. Only gate and out are TP16 shards."""
+
+    qa: torch.Tensor
+    q_gamma: torch.Tensor
+    qb: torch.Tensor
+    kva: torch.Tensor
+    kv_gamma: torch.Tensor
+    kvb: torch.Tensor
+    index_q: torch.Tensor
+    index_k: torch.Tensor
+    score: torch.Tensor
+    norm_weight: torch.Tensor
+    norm_bias: torch.Tensor
+    gate: torch.Tensor
+    out: torch.Tensor
+
+
+def _validate(t, shape, dtype):
+    if tuple(t.shape) != shape or t.dtype != dtype or t.requires_grad or not t.is_contiguous():
+        raise ValueError(f"Expected a contiguous inference tensor of shape {shape} and type {dtype}")
+
+
+def _index(x, normalized, weights, rotate, scores):
+    import torch_npu
+
+    q = F.linear(normalized, weights.index_q).view(-1, INDEX, DIM)
+    k = F.layer_norm(F.linear(x, weights.index_k), (DIM,), weights.norm_weight, weights.norm_bias, 1.0e-6)
+    q, qs = torch_npu.npu_dynamic_mx_quant(q @ rotate, dst_type=FP8, block_size=32)
+    k, ks = torch_npu.npu_dynamic_mx_quant(k[:, None] @ rotate, dst_type=FP8, block_size=32)
+    importance = F.linear(x.float(), scores) * (INDEX ** -0.5)
+    return q.view(torch.uint8), qs.view(torch.uint8), importance, k[:, 0].view(torch.uint8), ks.view(-1, DIM // 32)
+
+
+def _latent(latent, aux):
+    # Pack the four FP32 descales explicitly. Each covers 128 latent
+    # channels and the 64 auxiliary channels stay in BF16.
+    groups = latent.float().reshape(-1, 4, 128)
+    scales = (groups.abs().amax(dim=-1) / 448.0).clamp_min(1.0e-30)
+    kv = (groups / scales.unsqueeze(-1)).clamp(-448, 448).to(FP8)
+    return torch.cat((kv.view(torch.uint8).flatten(1), aux.contiguous().view(torch.uint8),
+                      scales.contiguous().view(torch.uint8)), dim=1)
+
+
+def select(q, qs, scores, cache: Cache, step: Step):
+    """Return logical key positions per query, applying the causal right alignment."""
+    result, _ = torch.ops.cann_ops_transformer.quant_lightning_indexer(
+        query=q.view(FP8).contiguous(), key=cache.keys.view(FP8),
+        weights=(scores * (DIM ** -0.5)).contiguous(),
+        query_dequant_scale=qs.view(torch.float8_e8m0fnu),
+        key_dequant_scale=cache.scales.view(step.pages, PAGE, 1, DIM // 64, 2).view(torch.float8_e8m0fnu),
+        topk=TOP_K, quant_mode=3, cu_seqlens_q=step.indexer, seqused_k=step.lengths,
+        block_table=step.table, metadata=step.metadata, layout_q="TND", layout_k="PA_BBND",
+        mask_mode=3, cmp_ratio=1, return_value=0,
+    )
+    return result.view(step.tokens, 1, TOP_K).int()
+
+
+def sparse_attention(query, cache: Cache, indices, step: Step):
+    import torch_npu
+
+    heads = query.size(1)
+    # The 950 CANN 9.3 sparse kernel accepts 8 or 128 heads but rejects
+    # unpadded groups of 6 and 96. Remove the extra lanes before V.
+    padded = 8 if heads == LOCAL else 128
+    query = F.pad(query, (0, 0, 0, padded - heads))
+    kv = cache.kv.view(FP8)
+    result = torch_npu.npu_kv_quant_sparse_flash_attention(
+        query=query.contiguous(), key=kv, value=kv, sparse_indices=indices.contiguous(),
+        scale_value=(DIM + AUX) ** -0.5, key_quant_mode=2, value_quant_mode=2,
+        quant_scale_repo_mode=1, tile_size=128, rope_head_dim=AUX,
+        actual_seq_lengths_query=step.cumulative, actual_seq_lengths_kv=step.lengths,
+        block_table=step.table, sparse_block_size=1, layout_query="TND", layout_kv="PA_BSND",
+        sparse_mode=3, attention_mode=2,
+    )
+    return result[:, :heads, :].contiguous()
+
+
+class DSA:
+    """Store one layer. A CP pair must load the same local head shard."""
+
+    def __init__(self, pair, weights: Weights, *, shard=0, library=None):
+        import torch_npu
+
+        if not 0 <= shard < TP:
+            raise ValueError("Invalid TP16 head shard")
+        self.pair = pair
+        shapes = (
+            (Q_RANK, WIDTH), (Q_RANK,), (HEADS * (DIM + AUX), Q_RANK), (KV_RANK + AUX, WIDTH),
+            (KV_RANK,), (HEADS * 2 * DIM, KV_RANK), (INDEX * DIM, Q_RANK), (DIM, WIDTH), (INDEX, WIDTH),
+            (DIM,), (DIM,), (LOCAL * DIM, WIDTH), (WIDTH, LOCAL * DIM),
+        )
+        for x, shape in zip(weights, shapes, strict=True):
+            _validate(x, shape, BF)
+        w = Weights(*(t.to(pair.device) for t in weights))
+        self.weights = w
+        self.scores = w.score.float()
+        self.lanes = slice(shard * LOCAL, (shard + 1) * LOCAL)
+        k, v = w.kvb.view(HEADS, 2 * DIM, KV_RANK).split(DIM, dim=1)
+        self.k = k.contiguous()
+        self.v = v.transpose(1, 2).contiguous()
+        h = torch.ones(1, 1)
+        while h.size(0) < DIM:
+            h = torch.cat((torch.cat((h, h), dim=1), torch.cat((h, -h), dim=1)))
+        self.rotate = (h * DIM ** -0.5).bfloat16().to(pair.device)
+
+        def nz(t):
+            return torch_npu.npu_format_cast(t.t().contiguous(), 29)
+
+        self.qa, self.qb, self.kva = nz(w.qa), nz(w.qb), nz(w.kva)
+        self.local_qb = nz(w.qb.view(HEADS, DIM + AUX, Q_RANK)[self.lanes].flatten(0, 1))
+        self.gate, self.out = nz(w.gate), nz(w.out)
+        if library is None:
+            root = Path(__file__).resolve().parents[3]
+            library = Path(os.getenv("PYPTO_PROG_BUILD_DIR", root / "build_output")) / "Kimi/dsa.so"
+        self.lib = ct.CDLL(str(library))
+        self.lib.run_gate.restype = None
+
+    def _check(self, x, step, cache, prefill):
+        if not prefill and len(step.slots) != step.tokens:
+            raise ValueError("Decode metadata must provide one address per token")
+        rows = step.tokens // TP if prefill else step.tokens
+        _validate(x, (rows, WIDTH), BF)
+        if prefill and step.tokens % TP:
+            raise ValueError("CP2 Prefill requires complete TP16 blocks")
+        for t in (*step[:6], x, *cache):
+            if t.device != self.pair.device:
+                raise ValueError("All inputs must be on the local 950")
+        pages = cache.kv.size(0)
+        if pages < step.pages and step.slots.numel():
+            raise ValueError("Resident cache is too small")
+        for t, cols, dtype in zip(cache, (CACHE_BYTES, DIM, DIM // 32), (FP8, torch.uint8, torch.uint8), strict=True):
+            _validate(t, (pages, PAGE, 1, cols), dtype)
+
+    def _output(self, full, values):
+        gate = full @ self.gate
+        gated = torch.empty_like(gate)
+        size = gated.numel()
+        grid = min(self.pair.vectors, (size + 8191) // 8192)
+        stream = torch.npu.current_stream(self.pair.device)
+        if stream != self.pair.stream or not values.is_contiguous() or values.shape != gate.shape:
+            raise ValueError("DSA output must be contiguous and on the transport stream")
+        args = (stream.npu_stream, values.data_ptr(), gate.data_ptr(), gated.data_ptr())
+        self.lib.run_gate(*map(ct.c_void_p, args), size, grid)
+        return self.pair.scatter(gated @ self.out, TP)
+
+    def prefill(self, x, step: Step, cache: Cache):
+        """Local SP rows -> CP2 zigzag attention -> local SP output delta."""
+        import torch_npu
+
+        self._check(x, step, cache, True)
+        p, w = self.pair, self.weights
+        hidden = p.gather(x, TP)
+        norm, _ = torch_npu.npu_rms_norm(hidden @ self.qa, w.q_gamma, 1.0e-6)
+        query = (norm @ self.local_qb).view(-1, LOCAL, DIM + AUX)
+        kv, aux = (hidden @ self.kva).split([KV_RANK, AUX], dim=1)
+        kv, _ = torch_npu.npu_rms_norm(kv, w.kv_gamma, 1.0e-6)
+        q, qs, scores, keys, scales = _index(hidden, norm, w, self.rotate, self.scores)
+        pages = gather_pages(p, step, (_latent(kv, aux), keys, scales), cache)
+        # Exchange the narrow query before absorbing K. CP2 sends one half
+        # to the peer and keeps the other half on its original rank.
+        content, extra = zigzag(p, query).split([DIM, AUX], dim=-1)
+        absorbed = (content.transpose(0, 1) @ self.k[self.lanes]).transpose(0, 1)
+        combined = torch.cat((absorbed, extra), dim=-1)
+        indices = select(zigzag(p, q), zigzag(p, qs), zigzag(p, scores), pages, step)
+        latent = sparse_attention(combined, pages, indices, step)
+        value = (latent.transpose(0, 1) @ self.v[self.lanes]).transpose(0, 1).contiguous()
+        return self._output(hidden, zigzag(p, value, inverse=True).flatten(1))
+
+    def decode(self, x, step: Step, cache: Cache):
+        """DSpark Verify processes 96 heads on the owner before the TP16 transpose."""
+        import torch_npu
+
+        self._check(x, step, cache, False)
+        w = self.weights
+        norm, _ = torch_npu.npu_rms_norm(x @ self.qa, w.q_gamma, 1.0e-6)
+        query = (norm @ self.qb).view(-1, HEADS, DIM + AUX)
+        content, extra = query.split([DIM, AUX], dim=-1)
+        absorbed = (content.transpose(0, 1) @ self.k).transpose(0, 1)
+        combined = torch.cat((absorbed, extra), dim=-1)
+        kv, aux = (x @ self.kva).split([KV_RANK, AUX], dim=1)
+        kv, _ = torch_npu.npu_rms_norm(kv, w.kv_gamma, 1.0e-6)
+        q, qs, scores, keys, scales = _index(x, norm, w, self.rotate, self.scores)
+        write(cache, step.slots, (_latent(kv, aux), keys, scales))
+        indices = select(q, qs, scores, cache, step)
+        latent = sparse_attention(combined, cache, indices, step)
+        packed = torch_npu.npu_transpose_batchmatmul(
+            latent, self.v, bias=None, scale=None, perm_x1=(1, 0, 2), perm_x2=(0, 1, 2),
+            perm_y=(1, 0, 2), batch_split_factor=TP,
+        )
+        values = self.pair.transpose(packed.view(TP, step.tokens, LOCAL * DIM), TP)
+        full = self.pair.gather(x, TP)
+        return self._output(full, values)
