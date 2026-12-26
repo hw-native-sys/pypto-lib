@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Kimi K3.1 Pro interior block with live attention and FFN outputs."""
+"""Compose live KDA, DSA, MegaMoE and AttnRes calls for one Kimi K3.1 Pro block."""
 
 from collections.abc import Sequence
 from typing import NamedTuple
@@ -16,109 +16,84 @@ import torch
 from models.Kimi.attn_res.config import SLOTS_PER_BLOCK
 from models.Kimi.attn_res.torch_api import AttnRes
 from models.Kimi.block12.config import DSA_LAYERS, INTERIOR_BLOCKS, KDA_COUNT, LAYERS
-from models.Kimi.config import TP, WIDTH
+from models.Kimi.config import TP
 from models.Kimi.cp import STATE
-from models.Kimi.decode import STEPS
 from models.Kimi.dsa.attention import DSA
 from models.Kimi.dsa.cache import Cache, Step
-from models.Kimi.kda_dense.kda import DecodeCache, KdaAttention
-from models.Kimi.megamoe.layer import MXProjection, Weights as FFNWeights, mega_moe
+from models.Kimi.kda_dense.kda import DecodeCache, KdaAttention, seed_request
+from models.Kimi.megamoe.layer import Weights as FFNWeights, mega_moe
 from models.Kimi.megamoe.ops import Experts
 from models.Kimi.tp.transport import Pair
 from models.Kimi.utils import Weights as KDAWeights
 
 
-class Prefix(NamedTuple):
-    """One KDA layer's last convolution rows and FP32 checkpoint after Prefill."""
+class Prefill(NamedTuple):
+    """Destination of one completed prompt in the gathered KDA batch."""
 
-    history: torch.Tensor
-    checkpoint: torch.Tensor
+    row: int
+    slot: int
 
 
 class Verify(NamedTuple):
-    """Per-layer state and shared TP16 controls in gathered request order."""
+    """Shared controls for all nine KDA layers, in gathered request order."""
 
-    caches: Sequence[DecodeCache]
     slots: torch.Tensor
     conv_count: torch.Tensor
     replay_count: torch.Tensor
 
 
 class Block12:
-    """Run one complete all-MoE block on a CP2 pair. Depth and layer numbers start at one."""
+    """Bind weights in layer order. Blocks and layer numbers start at one."""
 
     def __init__(
         self, pair: Pair, depth: int, queries: torch.Tensor, gammas: torch.Tensor,
         kda: Sequence[KDAWeights], dsa: Sequence[DSA], ffn: Sequence[FFNWeights],
     ):
-        if type(depth) is not int or depth not in INTERIOR_BLOCKS:
-            raise ValueError("Expected an interior block from 2 to 7")
-        if queries.shape != (SLOTS_PER_BLOCK, WIDTH) or gammas.shape != queries.shape:
-            raise ValueError("Provide 24 folded queries and receiving RMSNorm weights")
-        if len(kda) != KDA_COUNT or len(dsa) != len(DSA_LAYERS) or len(ffn) != LAYERS:
-            raise ValueError("Expected nine KDA, three DSA and twelve FFN layers in model order")
+        if type(depth) is not int or depth not in INTERIOR_BLOCKS or len(queries) != SLOTS_PER_BLOCK:
+            raise ValueError("Expected an interior block with 24 sublayers")
+        if (len(kda), len(dsa), len(ffn)) != (KDA_COUNT, len(DSA_LAYERS), LAYERS):
+            raise ValueError("Expected nine KDA, three DSA and twelve FFN layers")
         if any(op.pair is not pair for op in dsa):
-            raise ValueError("All DSA layers must use this block's pair")
-        for weights in ffn:
-            projections = (weights.latent_down, weights.latent_up, *weights.shared)
-            if not all(isinstance(w, MXProjection) for w in projections):
-                raise TypeError("Pack the four MegaMoE projections with pack_projection")
-        self.pair = pair
-        self.depth = depth
-        self.queries = queries
-        self.gammas = gammas
-        self.kda = tuple(kda)
-        self.dsa = tuple(dsa)
-        self.ffn = tuple(ffn)
+            raise ValueError("All attention layers must use the same pair")
+        self.depth, self.queries, self.gammas = depth, queries, gammas
+        self.kda, self.dsa, self.ffn = tuple(kda), tuple(dsa), tuple(ffn)
         self.attention = KdaAttention(pair)
         self.experts = Experts(pair)
         self.zero = torch.zeros(STATE, dtype=torch.float32, device=pair.device)
 
     def forward(
         self, residual: AttnRes, step: Step, pages: Sequence[Cache],
-        *, verify: Verify | None = None, append: bool = False,
-    ) -> tuple[torch.Tensor, tuple[Prefix, ...]]:
-        """Return the BF16 exit or updated FP32 history, plus the nine prefixes for a fresh prompt."""
-        if residual.device != self.pair.device or residual.stream != self.pair.stream:
-            raise ValueError("Use the same device and stream for AttnRes, attention and MegaMoE")
-        if len(pages) != len(self.dsa):
-            raise ValueError("Supply one resident page cache for each DSA layer")
-        prefill = verify is None
+        caches: Sequence[DecodeCache], request: Prefill | Verify, *, append=False,
+    ):
+        """Consume each live delta once and return the BF16 exit or updated FP32 history."""
+        pair = self.attention.pair
+        if residual.device != pair.device or residual.stream != pair.stream:
+            raise ValueError("All components must use the pair's stream and device")
+        if len(pages) != len(self.dsa) or len(caches) != len(self.kda):
+            raise ValueError("Supply separate caches for all attention layers")
+        prefill = isinstance(request, Prefill)
+        if not prefill and not isinstance(request, Verify):
+            raise TypeError("Expected a Prefill destination or Verify controls")
         if step.tokens != residual.rows * (TP if prefill else 1):
             raise ValueError("DSA metadata and local residual row count disagree")
-        if verify is not None:
-            if residual.rows % STEPS or len(verify.caches) != KDA_COUNT:
-                raise ValueError("Verify requires eight rows per request and one cache per KDA layer")
-            batch = residual.rows // STEPS * TP
-            if any(c.checkpoint.size(0) != batch for c in verify.caches):
-                raise ValueError("KDA caches must cover the gathered Verify batch")
-            for control in (verify.slots, verify.conv_count, verify.replay_count):
-                if control.shape != (batch,) or control.dtype != torch.int32 or control.device != residual.device:
-                    raise ValueError("Expected per-request INT32 controls on the block device")
 
-        prefixes = []
-        ki = di = 0
+        kda = iter(zip(self.kda, caches, strict=True))
+        dsa = iter(zip(self.dsa, pages, strict=True))
         x = residual.prepare(self.queries, self.gammas, self.depth)
         for i, weights in enumerate(self.ffn):
             if i + 1 in DSA_LAYERS:
-                op = self.dsa[di]
-                attention = op.prefill(x, step, pages[di]) if prefill else op.decode(x, step, pages[di])
-                di += 1
+                op, page = next(dsa)
+                attention = op.prefill(x, step, page) if prefill else op.decode(x, step, page)
             else:
-                if verify is None:
-                    result = self.attention.prefill(x, self.kda[ki], self.zero)
-                    prefixes.append(Prefix(result.history, result.checkpoint))
+                w, cache = next(kda)
+                if prefill:
+                    result = self.attention.prefill(x, w, self.zero)
+                    seed_request(cache, request.row, request.slot, result)
                     attention = result.delta
                 else:
-                    attention = self.attention.decode(
-                        x, self.kda[ki], verify.caches[ki],
-                        verify.slots, verify.conv_count, verify.replay_count,
-                    )
-                ki += 1
-
-            # Update takes the slot of the receiving sublayer.
+                    attention = self.attention.decode(x, w, cache, *request)
             z = residual.update(attention, 2 * i + 1)
             delta = mega_moe(self.experts, z, weights, prefill=prefill)
             if i + 1 < LAYERS:
                 x = residual.update(delta, 2 * i + 2)
-        return residual.end(delta, append=append), tuple(prefixes)
+        return residual.end(delta, append=append)

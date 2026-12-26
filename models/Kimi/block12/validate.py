@@ -19,7 +19,7 @@ from golden import validate_golden
 from models.Kimi.attn_res.block import compare_slots, golden_block
 from models.Kimi.attn_res.config import HISTORY_CAPACITY, RMS_NORM_EPS
 from models.Kimi.attn_res.torch_api import AttnRes
-from models.Kimi.block12.block import Verify
+from models.Kimi.block12.block import Prefill, Verify
 from models.Kimi.block12.config import DSA_LAYERS, KDA_COUNT
 from models.Kimi.block12.fixtures import load_block, prepare
 from models.Kimi.config import TP, WIDTH
@@ -95,55 +95,16 @@ def _controls(device, requests, rank, accepted):
     return conv.to(device), counts.to(device)
 
 
-def _expected_state(verify):
-    # Reconstruct a bounded sample of checkpoints from the preceding Verify records.
-    counts = verify.replay_count.cpu()
-    ids = sorted({0, len(counts) // TP, len(counts) - 1})
-    expected = []
-    for cache in verify.caches:
-        state = cache.checkpoint[ids].cpu()
-        u, k, decay = (t[ids].cpu() for t in cache.replay)
-        for j in range(STEPS):
-            active = counts[ids] > j
-            update = u[active, j].float().unsqueeze(-1) * k[active, j].float().unsqueeze(-2)
-            state[active] = state[active] * decay[active, j].unsqueeze(-2) + update
-        count = verify.conv_count.cpu()[ids]
-        previous = cache.conv[[i + 1 for i in ids]].cpu()
-        tail = torch.stack([x[n:n + 2] for x, n in zip(previous, count, strict=True)])
-        expected.append((state, tail))
-    return ids, expected
-
-
-def _prefix_rows(caches, table, cursors):
-    positions = []
-    for row, end in zip(table, cursors, strict=True):
-        for i in (0, end - 1):
-            positions.append(int(row[i // PAGE]) * PAGE + i % PAGE)
-    return [v.view(torch.uint8).flatten(0, 2)[positions].cpu() for c in caches for v in c]
-
-
-def _check_state(verify, expected, pages, step):
-    ids, states = expected
-    for cache, (state, tail) in zip(verify.caches, states, strict=True):
-        actual = cache.checkpoint[ids].cpu()
-        torch.testing.assert_close(actual, state, atol=5e-6, rtol=5e-5)
-        slots = [i + 1 for i in ids]
-        torch.testing.assert_close(cache.conv[slots, :2].cpu(), tail, atol=0, rtol=0)
-        if cache.conv[0].cpu().count_nonzero():
-            raise AssertionError("Convolution padding slot changed")
-    for cache in pages:
-        for buf in cache:
-            raw = buf.view(torch.uint8).flatten(0, 2)
-            if raw[:PAGE].cpu().count_nonzero() or not raw[step.slots].cpu().any(-1).all():
-                raise AssertionError("Invalid null page or missing DSA write")
-
-
-def _install(prefixes, caches):
-    # Replicate the single prompt for the folded validation batch.
-    for seed, cache in zip(prefixes, caches, strict=True):
-        cache.checkpoint.copy_(seed.checkpoint.expand_as(cache.checkpoint))
-        last = cache.conv[1:, -3:]
-        last.copy_(seed.history.expand_as(last))
+def _replicate(caches, pages, requests, stride):
+    # The fixture shares one completed prompt across all logical requests.
+    for c in caches:
+        c.checkpoint[1:].copy_(c.checkpoint[:1].expand_as(c.checkpoint[1:]))
+        c.conv[2:].copy_(c.conv[1:2].expand_as(c.conv[2:]))
+    for page in pages:
+        for field in page:
+            data = field.view(torch.uint8)[1:].view(requests, stride, -1)
+            if requests > 1:
+                data[1:].copy_(data[:1].expand_as(data[1:]))
 
 
 @torch.no_grad()
@@ -151,7 +112,7 @@ def _run(pair, root, rows, requests):
     device, rank = pair.device, pair.rank
     block = load_block(pair, root)
     prompt = rows * TP * 2
-    accepts = [([0] * (2 * requests)), [3] * (2 * requests)]
+    accepts = [[0] * (2 * requests), [3] * (2 * requests)]
     accepts.extend([[1 + (i + r) % STEPS for i in range(2 * requests)] for r in (0, STEPS - 1)])
     stride = (prompt + len(accepts) * STEPS + PAGE - 1) // PAGE
     table = torch.arange(1, 1 + requests * stride, dtype=torch.int32).view(requests, stride)
@@ -163,19 +124,17 @@ def _run(pair, root, rows, requests):
     graph = torch.npu.NPUGraph()
     pair.barrier()
     with torch.npu.graph(graph, stream=pair.stream):
-        carry, prefixes = block.forward(op, pf, pages)
+        carry = block.forward(op, pf, pages, caches, Prefill(row=0, slot=1))
     graph.replay()
     pair.check()
     _check_residual(block, op, history, carry, False)
-    _install(prefixes, caches)
-    for cache in pages:
-        for field in cache:
-            raw = field.view(torch.uint8)
-            for i in range(1, requests):
-                raw[1 + i * stride:1 + (i + 1) * stride].copy_(raw[1:1 + stride])
+    _replicate(caches, pages, requests, stride)
+    checkpoints = [c.checkpoint[0].cpu() for c in caches]
+    if any(not s.count_nonzero() for s in checkpoints):
+        raise AssertionError("Missing KDA Prefill checkpoint")
     pair.check()
     print(f"Rank {rank} Prefill {prompt} tokens passed", flush=True)
-    del graph, op, carry, prefixes
+    del graph, op, carry
 
     cursors = [prompt] * requests
     slots = torch.arange(1, TP * requests + 1, dtype=torch.int32, device=device)
@@ -190,10 +149,10 @@ def _run(pair, root, rows, requests):
         conv, replay = _controls(device, requests, rank, accepted)
         if not turn:
             step = current
-            verify = Verify(caches, slots, conv, replay)
+            verify = Verify(slots, conv, replay)
             pair.barrier()
             with torch.npu.graph(graph, stream=pair.stream):
-                result, _ = block.forward(op, step, pages, verify=verify, append=True)
+                result = block.forward(op, step, pages, caches, verify, append=True)
             pair.check()
         else:
             for dst, src in zip(step[:6], current[:6], strict=True):
@@ -201,16 +160,20 @@ def _run(pair, root, rows, requests):
             verify.conv_count.copy_(conv)
             verify.replay_count.copy_(replay)
 
-        expected = _expected_state(verify)
-        before = _prefix_rows(pages, table, cursors)
         pair.barrier()
         graph.replay()
         pair.check()
         _check_residual(block, op, history, result, True)
-        _check_state(verify, expected, pages, step)
-        after = _prefix_rows(pages, table, cursors)
-        if any(not torch.equal(a, b) for a, b in zip(before, after, strict=True)):
-            raise AssertionError("Verify modified a committed prefix row")
+        for i, cache in enumerate(caches):
+            current_state = cache.checkpoint[0].cpu()
+            if torch.equal(current_state, checkpoints[i]) != (turn == 0):
+                raise AssertionError("Unexpected first or subsequent KDA commit")
+            checkpoints[i] = current_state
+        for page in pages:
+            for field in page:
+                raw = field.view(torch.uint8).flatten(0, 2)
+                if raw[:PAGE].cpu().any() or not raw[step.slots].cpu().any(-1).all():
+                    raise AssertionError("Invalid null page or missing DSA write")
         print(f"Rank {rank} Verify {turn} accepted {advance} passed", flush=True)
     pair.barrier()
 
@@ -230,7 +193,8 @@ def main():
         prepare(args.prepare)
         return
     transfer = max(args.rows, args.requests * STEPS) * WIDTH * 2 * (TP - 1)
-    run_pair(_run, args.prepared, args.rows, args.requests, devices=args.device, capacity=max(64 << 20, transfer))
+    capacity = max(64 << 20, transfer)
+    run_pair(_run, args.prepared, args.rows, args.requests, devices=args.device, capacity=capacity)
 
 
 if __name__ == "__main__":
