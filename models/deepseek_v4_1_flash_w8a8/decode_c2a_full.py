@@ -109,7 +109,10 @@ def decode_c2a_full(
     attention_epoch: pl.Scalar[pl.INT32],
     selected: pl.Tensor[[LOCAL_T_DYN, 640, HEAD_DIM], pl.BF16],
     indices: pl.Tensor[[LOCAL_T_DYN, 640], pl.INT32],
-    local_b4: pl.Scalar[pl.BOOL] = False,
+    local_b4: pl.Scalar[pl.BOOL],
+    index_window: pld.DistributedTensor,
+    index_ready: pld.DistributedTensor,
+    split_index: pl.constexpr,
 ):
     tokens = pl.tensor.dim(x_hc, 0)
     post_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
@@ -143,6 +146,7 @@ def decode_c2a_full(
         index_weights_proj, rope_cos, rope_sin, compressed_rope_cos, compressed_rope_sin,
         compressed_slots, index_cache, index_cache_scale, index_block_table, token_to_req_indices,
         compressed_lens, topk_indices, num_tokens, cache_ready, pool_tid,
+        group_base, tp_rank, index_window, index_ready, split_index,
     )
     compressed_publish_tid = c2a_compressor_publish(
         latent, compressed_rope_cos, compressed_rope_sin, compressed_slots,

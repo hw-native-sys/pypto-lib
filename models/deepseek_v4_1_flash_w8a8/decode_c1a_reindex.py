@@ -15,7 +15,7 @@ from config import (
     B_DYN, CMP_BLOCKS_DYN, COMPRESSED_CACHE_GROUP, INDEX_BLOCKS_DYN, INDEX_CACHE_GROUP, INDEX_POOL_BLOCKS_DYN,
     LOCAL_T_DYN, ORI_BLOCKS_DYN, QA_KV_DTYPE, T_DYN, TABLE_DYN, TP_SIZE, WINDOW_CACHE_GROUP, FLASH as M,
 )
-from decode_indexer import c1a_index, score_reindex, select_pool_index_topk
+from decode_indexer import c1a_index, score_reindex, select_pool_index_topk, tp2_pack_index, tp2_merge_index
 from hc import hc_decode_mixes, hc_head_norm_qkv_decode
 from o_proj import ATTN_PARTIAL_WIDTH, decode_o_proj_nz_from_attention as o_proj, decode_tp_output_post
 from qkv_proj_rope import decode_qkv_proj_rope
@@ -97,7 +97,11 @@ def decode_c1a_reindex(
     attention_epoch: pl.Scalar[pl.INT32],
     selected: pl.Tensor[[LOCAL_T_DYN, 640, HEAD_DIM], pl.BF16],
     indices: pl.Tensor[[LOCAL_T_DYN, 640], pl.INT32],
-    local_b4: pl.Scalar[pl.BOOL] = False,
+    local_b4: pl.Scalar[pl.BOOL],
+    index_window: pld.DistributedTensor,
+    index_signal: pld.DistributedTensor,
+    index_count: pl.Scalar[pl.INT32],
+    split_index: pl.constexpr,
 ):
     tokens = pl.tensor.dim(x_hc, 0)
     post_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
@@ -122,15 +126,41 @@ def decode_c1a_reindex(
         num_tokens, score_width, x_ready,
         qb_payload, qb_scales,
     )
-    scores_tid = score_reindex(
-        index_query, index_query_scale, index_weights, index_cache, index_cache_scale,
-        index_block_table, request_ids, compressed_lens, pool_block_counts, pool_k, pool_scales, pool_valid,
-        pool_route, scores, num_tokens, query_tid, weights_tid, pool_ready[0],
-    )
-    selection_ready = select_pool_index_topk(
-        scores, pool_block_ids, pool_block_counts, index_block_table, request_ids, compressed_lens,
-        topk_indices, num_tokens, scores_tid, scores_bf16=True,
-    )
+    completed = pl.array.create(1, pl.TASK_ID)
+    if split_index:
+        if index_count < num_tokens:
+            rows = pl.cast(index_count, pl.INDEX)
+            q, qs, qw, req, lens, row_start, packed = tp2_pack_index(
+                index_query, index_query_scale, index_weights, request_ids, compressed_lens,
+                num_tokens, query_tid, weights_tid, tp_rank, rows,
+            )
+            logical = pl.create_tensor([rows, INDEX_TOPK], dtype=pl.INT32)
+            partial_scores = pl.create_tensor([rows, score_width], dtype=pl.FP32)
+            scored = score_reindex(
+                q, qs, qw, index_cache, index_cache_scale, index_block_table, req, lens, pool_block_counts,
+                pool_k, pool_scales, pool_valid, pool_route, partial_scores, index_count, packed, packed, pool_ready[0],
+            )
+            selected_tid = select_pool_index_topk(
+                partial_scores, pool_block_ids, pool_block_counts, index_block_table, req, lens,
+                logical, index_count, scored, scores_bf16=True, logical_only=True,
+            )
+            merged = tp2_merge_index(
+                logical, row_start, index_block_table, request_ids, compressed_lens, topk_indices, num_tokens,
+                selected_tid, group_base, tp_rank, index_window, index_signal, False,
+            )
+            completed[0] = merged
+    if index_count == num_tokens:
+        scores_tid = score_reindex(
+            index_query, index_query_scale, index_weights, index_cache, index_cache_scale,
+            index_block_table, request_ids, compressed_lens, pool_block_counts, pool_k, pool_scales, pool_valid,
+            pool_route, scores, num_tokens, query_tid, weights_tid, pool_ready[0],
+        )
+        local_selection = select_pool_index_topk(
+            scores, pool_block_ids, pool_block_counts, index_block_table, request_ids, compressed_lens,
+            topk_indices, num_tokens, scores_tid, scores_bf16=True, logical_only=False,
+        )
+        completed[0] = local_selection
+    selection_ready = completed[0]
     attended = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     selected_ret, indices_ret, gather_tid = gather_packed(
         window_cache, window_cache_scale, compressed_cache, compressed_cache_scale,

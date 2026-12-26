@@ -174,6 +174,9 @@ LM_HEAD_K_TILE = 256
 LM_HEAD_VOCAB_TILE = 256
 LM_HEAD_VOCAB_TAIL = VOCAB_PER_TP % LM_HEAD_VOCAB_TILE
 LM_HEAD_CORES = 24
+SPLIT_INDEX = TP_SIZE == 2 and VERIFY_ROWS == 6
+INDEX_WIN_ROWS = DECODE_CAPACITY if TP_SIZE == 2 else 1
+INDEX_WIN_COLS = M.index_topk if SPLIT_INDEX else 8
 TP_LOGITS_WIN_ROWS = DECODE_CAPACITY if TP_SIZE > 1 else 1
 TP_LOGITS_WIN_COLS = VOCAB if TP_SIZE > 1 else 16
 ARGMAX_PANELS = 32
@@ -1103,6 +1106,8 @@ def l2_decode_fwd_dspark(
     output_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     ffn_window: pld.DistributedTensor[[DECODE_CAPACITY, D], pl.BF16],
     ffn_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
+    index_window: pld.DistributedTensor[[INDEX_WIN_ROWS, INDEX_WIN_COLS], pl.INT32],
+    index_ready: pld.DistributedTensor[[1, 1], pl.INT32],
     draft_recv_meta: pld.DistributedTensor[[EP_SIZE, N_LOCAL_EXPERTS], pl.INT32],
     draft_recv_x: pld.DistributedTensor[[TARGET_ROUTED_RECV_ROWS, D], pl.INT8],
     draft_recv_weights: pld.DistributedTensor[[TARGET_ROUTED_RECV_ROWS, AUX_WIDTH], pl.FP32],
@@ -1301,7 +1306,7 @@ def l2_decode_fwd_dspark(
         wq_a_scale, wq_b_scale, wkv_scale, index_wq_b_scale,
         routed_w1_scale, routed_w2_scale, routed_w3_scale,
         shared_w1_scale, shared_w2_scale, shared_w3_scale,
-        output_window, output_arrived, ffn_window, ffn_arrived,
+        output_window, output_arrived, ffn_window, ffn_arrived, index_window, index_ready, SPLIT_INDEX,
     )
     target_result = decode_decoder(
         encoder_hidden, encoder_pre_mix,
@@ -1321,7 +1326,7 @@ def l2_decode_fwd_dspark(
         routed_w1_scale, routed_w2_scale, routed_w3_scale,
         shared_w1_scale, shared_w2_scale, shared_w3_scale,
         output_window, output_arrived, ffn_window, ffn_arrived,
-        tap_row_indices, target_hidden,
+        tap_row_indices, target_hidden, index_window, index_ready, SPLIT_INDEX,
     )
     group_base = rank // TP_SIZE * TP_SIZE
     tp_rank = rank % TP_SIZE
@@ -1565,6 +1570,9 @@ def l3_decode_fwd_dspark(
     ffn_window_buf = pld.alloc_window_buffer([DECODE_CAPACITY, D], dtype=pl.BF16)
     ffn_arrived_buf = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
 
+    index_window_buf = pld.alloc_window_buffer([INDEX_WIN_ROWS, INDEX_WIN_COLS], dtype=pl.INT32)
+    index_ready_buf = pld.alloc_window_buffer([1, 1], dtype=pl.INT32)
+
     # Drafter MoE + TP1/TP2 comm buffers (match target DistributedTensor shapes so moe.py shares one specialization).
     draft_recv_meta_buf = pld.alloc_window_buffer([EP_SIZE, N_LOCAL_EXPERTS], dtype=pl.INT32)
     draft_recv_x_buf = pld.alloc_window_buffer([TARGET_ROUTED_RECV_ROWS, D], dtype=pl.INT8)
@@ -1601,6 +1609,8 @@ def l3_decode_fwd_dspark(
         ffn_window = pld.window(ffn_window_buf, [DECODE_CAPACITY, D], dtype=pl.BF16)
         ffn_arrived = pld.window(ffn_arrived_buf, [TP_SIZE, 1], dtype=pl.INT32)
 
+        index_window = pld.window(index_window_buf, [INDEX_WIN_ROWS, INDEX_WIN_COLS], dtype=pl.INT32)
+        index_ready = pld.window(index_ready_buf, [1, 1], dtype=pl.INT32)
         draft_recv_meta = pld.window(draft_recv_meta_buf, [EP_SIZE, N_LOCAL_EXPERTS], dtype=pl.INT32)
         draft_recv_x = pld.window(draft_recv_x_buf, [TARGET_ROUTED_RECV_ROWS, D], dtype=pl.INT8)
         draft_recv_weights = pld.window(draft_recv_weights_buf, [TARGET_ROUTED_RECV_ROWS, AUX_WIDTH], dtype=pl.FP32)
@@ -1674,7 +1684,7 @@ def l3_decode_fwd_dspark(
             markov_embedding[rank], markov_head[rank, 0],
             ctx_main_proj[rank, 0], ctx_main_norm[rank], ctx_wkv[rank], ctx_kv_norm_weight[rank],
             recv_meta, recv_x, recv_weights, arrived, data_arrived, routed_output, combine_arrived,
-            output_window, output_arrived, ffn_window, ffn_arrived,
+            output_window, output_arrived, ffn_window, ffn_arrived, index_window, index_ready,
             draft_recv_meta, draft_recv_x, draft_recv_weights, draft_arrived, draft_data_arrived,
             draft_routed_output, draft_combine_arrived,
             draft_output_window, draft_output_arrived, draft_ffn_window, draft_ffn_arrived,
