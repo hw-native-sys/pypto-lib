@@ -547,73 +547,104 @@ def gather_window_batched(
     tokens = pl.tensor.dim(selected, 0)
     dst_rows = tokens * SWA_WINDOW
     dst = pl.reshape(selected, [dst_rows, HEAD_DIM])
-    workers = pl.max(1, pl.min(pl.min(num_tokens * (SWA_WINDOW // SWA_SELECTED_GATHER_TILE), SWA_WORKER_TILE), pl.system.available_aiv_count()))
+    tasks = num_tokens * (SWA_WINDOW // SWA_SELECTED_GATHER_TILE)
+    workers = pl.max(1, pl.min(pl.min(tasks, SWA_WORKER_TILE), pl.system.available_aiv_count()))
     with pl.spmd(workers, name_hint="swa_gather", allow_early_resolve=True) as gathered:
         worker = pl.tile.get_block_idx()
-        for block in pl.range(worker, num_tokens * (SWA_WINDOW // SWA_SELECTED_GATHER_TILE), workers):
+        for block in pl.range(worker, tasks, workers):
             token = block // (SWA_WINDOW // SWA_SELECTED_GATHER_TILE)
             column = block % (SWA_WINDOW // SWA_SELECTED_GATHER_TILE) * SWA_SELECTED_GATHER_TILE
             ids = pl.tile.load(indices, [token, column], [1, SWA_SELECTED_GATHER_TILE])
-            safe_ids = pl.maximum(ids, 0)
-            payload = pl.tile.create([SWA_SELECTED_GATHER_TILE, HEAD_DIM], dtype=pl.UINT8)
-            factor_tile = pl.tile.create([SWA_SELECTED_GATHER_TILE, SWA_GROUPS], dtype=pl.BF16)
-            # Check every index before coalescing the at-most-two physical page runs.
-            # Arbitrary order, duplicate rows and negative masks keep the fallback.
-            first = pl.tile.read(ids, [0, 0])
-            first_rows_i32 = pl.cast(pl.min(SWA_SELECTED_GATHER_TILE, 128 - first % 128), pl.INT32)
-            first_rows = pl.cast(first_rows_i32, pl.INDEX)
-            second = first + first_rows_i32
-            if first_rows < SWA_SELECTED_GATHER_TILE:
-                second = pl.tile.read(ids, [0, first_rows])
-            sequence_first = pl.tile.ci(first, [1, SWA_SELECTED_GATHER_TILE], dtype=pl.INT32)
-            sequence_second = pl.tile.ci(second - first_rows_i32, [1, SWA_SELECTED_GATHER_TILE], dtype=pl.INT32)
-            columns = pl.tile.ci(0, [1, SWA_SELECTED_GATHER_TILE], dtype=pl.INT32)
-            mask = pl.tile.cmps(pl.cast(columns, pl.FP32), pl.cast(first_rows_i32, pl.FP32), cmp_type=2)
-            sequence = pl.tile.select(mask, sequence_first, sequence_second)
-            delta = pl.abs(pl.cast(pl.sub(ids, sequence), pl.FP32))
-            checks = pl.tile.full([8, SWA_SELECTED_GATHER_TILE], dtype=pl.FP32, value=0.0)
-            checks = pl.tile.assemble(checks, delta, [0, 0])
-            check_tmp = pl.tile.create([8, SWA_SELECTED_GATHER_TILE], dtype=pl.FP32)
-            error = pl.tile.read(pl.row_max(checks, tmp_tile=check_tmp), [0, 0])
-            first_wide = pl.cast(first, pl.INDEX)
-            second_wide = pl.cast(second, pl.INDEX)
-            page_runs = ((first >= 0) and (second >= 0) and (first_wide + first_rows <= rows)
-                          and (second_wide + SWA_SELECTED_GATHER_TILE - first_rows <= rows) and (error == 0.0))
-            if page_runs:
-                payload = pl.tile.gather_row(
-                    payload, flat, [0, 0], [first_wide, 0], [SWA_SELECTED_GATHER_TILE, HEAD_DIM],
-                    valid_shape=[first_rows, HEAD_DIM],
-                )
-                factor_tile = pl.tile.gather_row(
-                    factor_tile, factors, [0, 0], [first_wide, 0], [SWA_SELECTED_GATHER_TILE, SWA_GROUPS],
-                    valid_shape=[first_rows, SWA_GROUPS],
-                )
+            first_id = pl.tile.read(ids, [0, 0])
+            empty = pl.cast(0, pl.INT32)
+            if first_id < 0:
+                id_rows = pl.tile.full([8, SWA_SELECTED_GATHER_TILE], dtype=pl.FP32, value=0.0)
+                id_rows = pl.tile.assemble(id_rows, pl.cast(ids, pl.FP32), [0, 0])
+                id_tmp = pl.tile.create([8, SWA_SELECTED_GATHER_TILE], dtype=pl.FP32)
+                largest = pl.tile.read(pl.row_max(id_rows, tmp_tile=id_tmp), [0, 0])
+                if largest < 0.0:
+                    empty = pl.cast(1, pl.INT32)
+            if empty == 1:
+                zeros = pl.tile.full([SWA_SELECTED_GATHER_TILE, HEAD_DIM], dtype=pl.BF16, value=0.0)
+                pl.tile.store(zeros, [token * SWA_WINDOW + column, 0], dst)
+            else:
+                safe_ids = pl.maximum(ids, 0)
+                payload = pl.tile.create([SWA_SELECTED_GATHER_TILE, HEAD_DIM], dtype=pl.UINT8)
+                factor_tile = pl.tile.create([SWA_SELECTED_GATHER_TILE, SWA_GROUPS], dtype=pl.BF16)
+                # Check every index before coalescing the at-most-two physical page runs.
+                # Arbitrary order, duplicate rows and negative masks keep the fallback.
+                last_start = 2147483647 - (SWA_SELECTED_GATHER_TILE - 1)
+                first = pl.cast(pl.min(pl.tile.read(safe_ids, [0, 0]), last_start), pl.INT32)
+                first_rows_i32 = pl.cast(pl.min(SWA_SELECTED_GATHER_TILE, 128 - first % 128), pl.INT32)
+                first_rows = pl.cast(first_rows_i32, pl.INDEX)
+                second = pl.cast(0, pl.INT32)
                 if first_rows < SWA_SELECTED_GATHER_TILE:
+                    second = pl.cast(pl.min(pl.tile.read(safe_ids, [0, first_rows]), last_start), pl.INT32)
+                sequence_first = pl.tile.ci(first, [1, SWA_SELECTED_GATHER_TILE], dtype=pl.INT32)
+                sequence_second = pl.tile.ci(second - first_rows_i32, [1, SWA_SELECTED_GATHER_TILE], dtype=pl.INT32)
+                columns = pl.tile.ci(0, [1, SWA_SELECTED_GATHER_TILE], dtype=pl.INT32)
+                mask = pl.tile.cmps(pl.cast(columns, pl.FP32), pl.cast(first_rows_i32, pl.FP32), cmp_type=2)
+                sequence = pl.tile.select(mask, sequence_first, sequence_second)
+                delta = pl.abs(pl.cast(pl.sub(pl.maximum(ids, -1), sequence), pl.FP32))
+                checks = pl.tile.full([8, SWA_SELECTED_GATHER_TILE], dtype=pl.FP32, value=0.0)
+                checks = pl.tile.assemble(checks, delta, [0, 0])
+                check_tmp = pl.tile.create([8, SWA_SELECTED_GATHER_TILE], dtype=pl.FP32)
+                error = pl.tile.read(pl.row_max(checks, tmp_tile=check_tmp), [0, 0])
+                first_wide = pl.cast(first, pl.INDEX)
+                second_wide = pl.cast(second, pl.INDEX)
+                second_rows = SWA_SELECTED_GATHER_TILE - first_rows
+                page_runs = (error == 0.0 and first_wide <= rows - first_rows
+                             and second_rows <= 128 - second_wide % 128 and second_wide <= rows - second_rows)
+                if page_runs:
                     payload = pl.tile.gather_row(
-                        payload, flat, [first_rows, 0], [second_wide, 0], [SWA_SELECTED_GATHER_TILE, HEAD_DIM],
-                        valid_shape=[SWA_SELECTED_GATHER_TILE - first_rows, HEAD_DIM],
+                        payload, flat, [0, 0], [first_wide, 0], [SWA_SELECTED_GATHER_TILE, HEAD_DIM],
+                        valid_shape=[first_rows, HEAD_DIM],
                     )
                     factor_tile = pl.tile.gather_row(
-                        factor_tile, factors, [first_rows, 0], [second_wide, 0], [SWA_SELECTED_GATHER_TILE, SWA_GROUPS],
-                        valid_shape=[SWA_SELECTED_GATHER_TILE - first_rows, SWA_GROUPS],
+                        factor_tile, factors, [0, 0], [first_wide, 0], [SWA_SELECTED_GATHER_TILE, SWA_GROUPS],
+                        valid_shape=[first_rows, SWA_GROUPS],
                     )
-            else:
-                for lane in pl.range(SWA_SELECTED_GATHER_TILE):
-                    physical = pl.cast(pl.tile.read(safe_ids, [0, lane]), pl.INDEX)
-                    payload = pl.tile.gather_row(payload, flat, [lane, 0], [physical, 0], [1, HEAD_DIM])
-                    factor_tile = pl.tile.gather_row(factor_tile, factors, [lane, 0], [physical, 0], [1, SWA_GROUPS])
-            value = pl.reshape(pl.cast(decode_fp8(payload, SWA_SELECTED_GATHER_TILE, HEAD_DIM), pl.FP32), [SWA_SELECTED_GATHER_TILE * SWA_GROUPS, 32])
-            factor = pl.reshape(pl.cast(factor_tile, pl.FP32), [SWA_SELECTED_GATHER_TILE * SWA_GROUPS, 1])
-            decoded_scaled = pl.row_expand_mul(value, factor)
-            decoded_bf16 = pl.cast(decoded_scaled, pl.BF16, mode='rint')
-            decoded = pl.reshape(decoded_bf16, [SWA_SELECTED_GATHER_TILE, HEAD_DIM])
-            pl.tile.store(decoded, [token * SWA_WINDOW + column, 0], dst)
-            # Restore zeros for masked rows.
-            if not page_runs:
-                zero = pl.tile.full([1, HEAD_DIM], dtype=pl.BF16, value=0.0)
-                for lane in pl.range(SWA_SELECTED_GATHER_TILE):
-                    if pl.tile.read(ids, [0, lane]) < 0:
-                        pl.tile.store(zero, [token * SWA_WINDOW + column + lane, 0], dst)
+                    if first_rows < SWA_SELECTED_GATHER_TILE:
+                        payload = pl.tile.gather_row(
+                            payload, flat, [first_rows, 0], [second_wide, 0], [SWA_SELECTED_GATHER_TILE, HEAD_DIM],
+                            valid_shape=[second_rows, HEAD_DIM],
+                        )
+                        factor_tile = pl.tile.gather_row(
+                            factor_tile, factors, [first_rows, 0], [second_wide, 0], [SWA_SELECTED_GATHER_TILE, SWA_GROUPS],
+                            valid_shape=[second_rows, SWA_GROUPS],
+                        )
+                else:
+                    for lane in pl.range(SWA_SELECTED_GATHER_TILE):
+                        physical = pl.cast(pl.tile.read(safe_ids, [0, lane]), pl.INDEX)
+                        payload = pl.tile.gather_row(payload, flat, [lane, 0], [physical, 0], [1, HEAD_DIM])
+                        factor_tile = pl.tile.gather_row(factor_tile, factors, [lane, 0], [physical, 0], [1, SWA_GROUPS])
+                half_fixed = pl.reshape(payload, [SWA_SELECTED_GATHER_TILE, HEAD_DIM])
+                half_raw = pl.reinterpret_view(half_fixed, pl.INT8)
+                half_code = pl.cast(pl.cast(half_raw, pl.FP16), pl.INT16, mode="rint")
+                half_magnitude = pl.ands(half_code, 127)
+                half_fields = pl.shls(half_magnitude, 7)
+                half_normal_bits = pl.add(half_fields, 8192)
+                half_normal = pl.reinterpret_view(half_normal_bits, pl.FP16)
+                half_threshold = pl.const(0.015625, pl.FP16)
+                half_correction = pl.sub(pl.minimum(half_normal, half_threshold), half_threshold)
+                half_absolute = pl.add(half_normal, half_correction)
+                half_sign = pl.shls(pl.ands(half_code, 128), 8)
+                half_bits = pl.or_(half_sign, pl.reinterpret_view(half_absolute, pl.INT16))
+                half_signed = pl.reinterpret_view(half_bits, pl.FP16)
+                half_wide = pl.cast(half_signed, pl.FP32)
+                fp8_bf16 = pl.cast(half_wide, pl.BF16, mode="rint")
+                value = pl.reshape(pl.cast(fp8_bf16, pl.FP32), [SWA_SELECTED_GATHER_TILE * SWA_GROUPS, 32])
+                factor = pl.reshape(pl.cast(factor_tile, pl.FP32), [SWA_SELECTED_GATHER_TILE * SWA_GROUPS, 1])
+                decoded_scaled = pl.row_expand_mul(value, factor)
+                decoded_bf16 = pl.cast(decoded_scaled, pl.BF16, mode="rint")
+                decoded = pl.reshape(decoded_bf16, [SWA_SELECTED_GATHER_TILE, HEAD_DIM])
+                # Restore zeros for masked rows.
+                if not page_runs:
+                    zero = pl.tile.full([1, HEAD_DIM], dtype=pl.BF16, value=0.0)
+                    for lane in pl.range(SWA_SELECTED_GATHER_TILE):
+                        if pl.tile.read(ids, [0, lane]) < 0:
+                            decoded = pl.tile.assemble(decoded, zero, [lane, 0])
+                pl.tile.store(decoded, [token * SWA_WINDOW + column, 0], dst)
     return gathered
 
 
@@ -918,6 +949,80 @@ def attention_tile(
         query, keys, indices, sink, output, query_offset, key_offset, index_row,
         head_offset, heads, key_rows, key_tile, window_only, sink, sink, False,
     )
+
+
+@pl.jit.inline(auto_scope=False)
+def _attend_vector_rows(
+    query: pl.Tensor[[T_DYN, LOCAL_H * HEAD_DIM], pl.BF16],
+    keys: pl.Tensor[[SWA_KEY_ROWS, HEAD_DIM], pl.BF16],
+    indices: pl.Tensor[[T_DYN, SWA_WINDOW], pl.INT32],
+    sink: pl.Tensor[[LOCAL_H], pl.FP32],
+    output: pl.Tensor[[T_DYN, LOCAL_H * HEAD_DIM], pl.BF16],
+    num_tokens: pl.Scalar[pl.INT32],
+    ready: pl.Scalar[pl.TASK_ID],
+):
+    """Split head rows across two AIVs per full Cube tile."""
+    query_rows = pl.tensor.dim(query, 0) * LOCAL_H
+    qflat = pl.reshape(query, [query_rows, HEAD_DIM])
+    oflat = pl.reshape(output, [query_rows, HEAD_DIM])
+    sink_row = pl.reshape(sink, [1, LOCAL_H])
+    head_blocks = LOCAL_H // SWA_HEAD_TILE
+    tasks = num_tokens * head_blocks
+    workers = pl.max(1, pl.min(pl.min(tasks, SWA_WORKER_TILE), pl.system.available_cluster_count()))
+    with pl.spmd(
+        workers, name_hint="swa_vector_rows", deps=[ready], optimizations=[pl.cross_core_slot(slot_num=SWA_CROSS_CORE_SLOT_TILE)],
+    ) as attention_done:
+        worker = pl.tile.get_block_idx()
+        for block in pl.range(worker, tasks, workers):
+            token = block // head_blocks
+            head = block % head_blocks * SWA_HEAD_TILE
+            q0 = token * LOCAL_H + head
+            k0 = token * SWA_WINDOW
+            q_low = pl.load(qflat, [q0, 0], [SWA_HEAD_TILE, 256], target_memory=pl.MemorySpace.Mat)
+            q_high = pl.load(qflat, [q0, 256], [SWA_HEAD_TILE, 256], target_memory=pl.MemorySpace.Mat)
+            k_low = pl.load(keys, [k0, 0], [SWA_WINDOW, 256], target_memory=pl.MemorySpace.Mat)
+            k_high = pl.load(keys, [k0, 256], [SWA_WINDOW, 256], target_memory=pl.MemorySpace.Mat)
+            qk = pl.create_tile([SWA_HEAD_TILE, SWA_WINDOW], dtype=pl.FP32, target_memory=pl.MemorySpace.Acc, compact=True)
+            qk = pl.matmul_acc(qk, q_low, pl.tile.transpose_view(k_low), init_cond=True)
+            qk = pl.matmul_acc(qk, q_high, pl.tile.transpose_view(k_high))
+            for lane in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
+                lane_head = head + pl.cast(lane * (SWA_HEAD_TILE // 2), pl.INDEX)
+                sinks = pl.load(sink_row, [0, lane_head], [1, SWA_HEAD_TILE // 2])
+                reduction = pl.create_tile([SWA_HEAD_TILE // 2, SWA_WINDOW], dtype=pl.FP32)
+                product = pl.aiv_shard(qk)
+                scores = pl.mul(product, SCALE)
+                ids = pl.load(indices, [token, 0], [1, SWA_WINDOW])
+                values = pl.cast(ids, pl.FP32)
+                valid = pl.add(values, 1.0)
+                valid = pl.minimum(pl.maximum(valid, 0.0), 1.0)
+                penalty = pl.mul(pl.sub(valid, 1.0), 1e30)
+                scores = pl.col_expand_add(scores, penalty)
+                score_maximum = pl.row_max(scores, tmp_tile=reduction)
+                score_maximum = pl.reshape(score_maximum, [1, SWA_HEAD_TILE // 2])
+                maximum = pl.maximum(sinks, score_maximum)
+                sink_weight = pl.exp(pl.sub(sinks, maximum))
+                maximum_column = pl.reshape(maximum, [SWA_HEAD_TILE // 2, 1])
+                centered = pl.row_expand_sub(scores, maximum_column)
+                probabilities = pl.col_expand_mul(pl.exp(centered), valid)
+                probability_sum = pl.row_sum(probabilities, tmp_tile=reduction)
+                probability_sum = pl.reshape(probability_sum, [1, SWA_HEAD_TILE // 2])
+                denominator = pl.add(sink_weight, probability_sum)
+                rounded = pl.cast(probabilities, pl.BF16, mode="rint")
+                weights = pl.aic_gather(rounded)
+                denominator_column = pl.reshape(denominator, [SWA_HEAD_TILE // 2, 1])
+            low_weighted_acc = pl.tile.matmul(weights, k_low)
+            for low_lane in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
+                low_weighted = pl.aiv_shard(low_weighted_acc)
+                low_normalized = pl.row_expand_div(low_weighted, denominator_column)
+                low_result = pl.cast(low_normalized, pl.BF16, mode="rint")
+                pl.store(low_result, [q0 + pl.cast(low_lane * (SWA_HEAD_TILE // 2), pl.INDEX), 0], oflat)
+            high_weighted_acc = pl.tile.matmul(weights, k_high)
+            for high_lane in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
+                high_weighted = pl.aiv_shard(high_weighted_acc)
+                high_normalized = pl.row_expand_div(high_weighted, denominator_column)
+                high_result = pl.cast(high_normalized, pl.BF16, mode="rint")
+                pl.store(high_result, [q0 + pl.cast(high_lane * (SWA_HEAD_TILE // 2), pl.INDEX), 256], oflat)
+    return attention_done
 
 
 @pl.jit.inline(auto_scope=False)
@@ -1263,7 +1368,14 @@ def swa_attention_partial(
         selected = pl.create_tensor([tokens, SWA_WINDOW, HEAD_DIM], dtype=pl.BF16)
         gathered = gather_window_batched(cache, scales, indices, selected, num_tokens)
         selected_flat = pl.reshape(selected, [tokens * SWA_WINDOW, HEAD_DIM])
-        attention_done = attend_window_tiled(query, selected_flat, indices, sink, output, num_tokens, gathered, indices, False)
+        tasks = num_tokens * (LOCAL_H // SWA_HEAD_TILE)
+        scheduled = pl.min(pl.min(tasks, SWA_WORKER_TILE), pl.system.available_cluster_count())
+        if scheduled > 0 and scheduled <= pl.system.available_aiv_count() // 2:
+            attention_done = _attend_vector_rows(query, selected_flat, indices, sink, output, num_tokens, gathered)
+        else:
+            attention_done = attend_window_tiled(
+                query, selected_flat, indices, sink, output, num_tokens, gathered, indices, False,
+            )
         cache_consumed = attention_done
     else:
         decoded_cache = pl.create_tensor([blocks, 128, 1, HEAD_DIM], dtype=pl.BF16)
