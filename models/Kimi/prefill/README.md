@@ -6,6 +6,10 @@ The 102400-token deployment with context parallelism of two uses 51200
 local tokens per rank. The shard already contains the gathered hidden
 rows for TP16. Each rank projects six local heads.
 
+Pass only the live rows. For a contiguous allocation with extra capacity,
+pass `x[:tokens]`. All rows in the supplied view update the convolution
+history and the recurrent state, including rows whose values are zero.
+
 ## Operator boundary
 
 1. `project_inputs` consumes BF16 `[T,7168]` and packed [weights](../utils.py).
@@ -35,9 +39,12 @@ the number of rounds of tiles and the compute and transfer cost of each
 tile. This allows short sequences and long CP shards to share a binary.
 The Q and K Vector workers form a stacked K then Q tile. Cube returns
 KK to the Q worker for triangular solve and QK to the K worker for masking.
-The solve processes four rows first, then twelve groups of five. Each
-accumulator consumes earlier rows in increasing order. The next tile
-can start while Cube writes U and W for the current tile.
+The solve starts with four rows. A full chunk adds twelve groups of
+five. A partial chunk stops at the first group boundary covering its
+live rows. For example, eight live rows need nine solved rows. The
+extra row has zero beta and the other 55 packed rows are cleared for
+Cube. Every accumulator consumes history in increasing order. The
+next tile can start while Cube writes U and W for the current tile.
 Only reuse of the first shared L1 panel waits for that write.
 
 The convolution rotates through five 92-row DMA slots. Within each

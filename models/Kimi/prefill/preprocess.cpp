@@ -246,21 +246,25 @@ __aicore__ inline void beta_sigmoid(__ubuf__ BF *beta, __ubuf__ float *weight, u
 // Each previous row feeds all Group accumulators before we advance k.
 template <uint16_t Group>
 __simd_callee__ inline void solve_group(__ubuf__ float *gram, __ubuf__ float *weight, __ubuf__ float *rows,
-                                       __ubuf__ BF *packed, int start, vector_s32 col, vector_f32 zero,
+                                       __ubuf__ BF *packed, uint16_t start, vector_s32 col, vector_f32 zero,
                                        vector_f32 one, vector_bool all, vector_bool half) {
     vector_f32 sums[Group];
 #pragma unroll
     for (uint16_t i = 0; i < Group; ++i)
         vbr(sums[i], 0.f);
     for (uint16_t k = 0; k < start; ++k) {
-        vector_f32 row;
-        vlds(row, rows, k * Chunk, NORM);
+        // Start the next broadcast before consuming the previous coefficient.
+        // The first broadcast also gets the shared history load under way.
+        vector_f32 coeff[Group], row;
 #pragma unroll
         for (uint16_t i = 0; i < Group; ++i) {
-            vector_f32 coeff;
-            vlds(coeff, gram, (start + i) * Chunk + k, BRC_B32);
-            vmula(sums[i], coeff, row, all);
+            vlds(coeff[i], gram, (start + i) * Chunk + k, BRC_B32);
+            if (i == 0)
+                vlds(row, rows, k * Chunk, NORM);
+            else
+                vmula(sums[i - 1], coeff[i - 1], row, all);
         }
+        vmula(sums[Group - 1], coeff[Group - 1], row, all);
     }
 #pragma unroll
     for (uint16_t i = 0; i < Group; ++i) {
@@ -292,7 +296,13 @@ __simd_callee__ inline void solve_group(__ubuf__ float *gram, __ubuf__ float *we
 }
 
 __aicore__ inline void solve(__ubuf__ float *gram, __ubuf__ float *weight, __ubuf__ float *rows,
-                             __ubuf__ BF *packed) {
+                             __ubuf__ BF *packed, int n) {
+    constexpr uint16_t Group = 5;
+    constexpr uint16_t First = Chunk % Group;
+    // Round the tail up to the next complete group after the first four rows.
+    // Inactive rows in that group have zero beta.
+    uint16_t groups = (n - First + Group - 1) / Group;
+    uint16_t filled = First + groups * Group;
     __VEC_SCOPE__ {
         auto all = pset_b32(PAT_ALL);
         auto half = pset_b16(PAT_VL64);
@@ -301,13 +311,24 @@ __aicore__ inline void solve(__ubuf__ float *gram, __ubuf__ float *weight, __ubu
         vci(col, 0, INC_ORDER);
         vbr(one, 1.f);
         vbr(zero, 0.f);
-        // Four rows followed by twelve groups of five reuse each history load
-        // across five sums. The 2,016 strict lower products keep their k order.
-        constexpr uint16_t Group = 5;
-        constexpr uint16_t First = Chunk % Group;
         solve_group<First>(gram, weight, rows, packed, 0, col, zero, one, all, half);
-        for (uint16_t group = 0; group < static_cast<uint16_t>(Chunk / Group); ++group) {
+        for (uint16_t group = 0; group < groups; ++group) {
             solve_group<Group>(gram, weight, rows, packed, First + group * Group, col, zero, one, all, half);
+        }
+    }
+    // Cube reads the full packed tile. Clear the remaining rows without
+    // solving them, and keep the padding loop off the full-chunk path.
+    if (filled < Chunk) {
+        auto base = packed + filled * 16;
+        uint16_t padding = Chunk - filled;
+        __VEC_SCOPE__ {
+            vector_u16 blank;
+            auto half = pset_b16(PAT_VL64);
+            vbr(blank, (uint16_t)0);
+            for (uint16_t r = 0; r < padding; ++r) {
+                auto ptr = (__ubuf__ uint16_t *)base + r * 16;
+                vsstb(blank, ptr, uint32_t((Chunk + 1) << 16), half, POST_UPDATE);
+            }
         }
     }
 }
@@ -429,7 +450,7 @@ __aicore__ inline void chunk(__gm__ BF *q, __gm__ BF *k, __gm__ BF *v, __gm__ BF
         store(decay + part * Dim, ub<float>(Factor), 1, Dim, Dim);
     wait_intra_block(PIPE_V, 2);
     if (!lane) {
-        solve(ub<float>(Fix), ub<float>(Weight), ub<float>(Rows), raw);
+        solve(ub<float>(Fix), ub<float>(Weight), ub<float>(Rows), raw, n);
         sync<PIPE_V, PIPE_MTE3>();
         to_l1(Inverse, raw, 4, Chunk, 1, 0);
         set_intra_block(PIPE_MTE3, 3);
