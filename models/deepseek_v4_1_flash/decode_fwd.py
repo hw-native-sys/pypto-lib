@@ -1099,6 +1099,7 @@ def l2_decode_fwd(
     dspark_target_hidden: pl.Out[pl.Tensor[[T_DYN, DSPARK_MAIN_IN], pl.BF16]],
 ) -> None:
     # The decode workspace uses padded residuals. The per-rank counters specify the active rows.
+    pl.system.set_outer_calendar_hash(pl.cast(local_attn_tokens, pl.INT64) * (MOE_TOKENS + 1) + local_moe_tokens)
     x_hc = pl.reshape(x_hc, [MOE_TOKENS, HC_MULT, D])
     pre_mix = pl.reshape(pre_mix, [MOE_TOKENS, HC_MULT])
     window_indices = pl.reshape(window_indices, [MOE_TOKENS, BLOCK_SIZE])
@@ -1284,7 +1285,6 @@ def l3_decode_fwd(
         # Attention and MoE can have different active prefixes, including idle ranks.
         local_attn_tokens = pl.read(attention_num_tokens, [rank])
         local_moe_tokens = pl.read(moe_num_tokens, [rank])
-        bucket = pl.cast(local_attn_tokens, pl.INT64) * (MOE_TOKENS + 1) + local_moe_tokens
         l2_decode_fwd(
             engram_ids[rank], engram_payload,
             engram_wkv[rank], engram_wkv_scale[rank], engram_weight[rank],
@@ -1315,7 +1315,7 @@ def l3_decode_fwd(
             pre_mix[rank],
             window_cache_pool[rank], compressed_cache_pool[rank], index_cache_pool[rank],
             index_cache_scale_pool[rank], state_cache_pool[rank], dspark_target_hidden[rank],
-            worker=rank, outer_calendar_hash=bucket,
+            worker=rank,
         )
 
 
@@ -1431,6 +1431,7 @@ def _validate_reuse_attention(
 ):
     """Expose both sides of the attention-to-projection boundary on the shared forward path."""
     extra.bind_dynamic(1, C.CACHE_ROWS_DYN)
+    pl.system.set_outer_calendar_hash(pl.tensor.dim(extra, 1))
     norm = pl.create_tensor([PROJECT_ROWS, D], dtype=pl.BF16)
     x = pl.create_tensor([PROJECT_ROWS, D], dtype=pl.FP8E4M3FN)
     xs = pl.create_tensor([D // 64, PROJECT_ROWS], dtype=pl.INT16)

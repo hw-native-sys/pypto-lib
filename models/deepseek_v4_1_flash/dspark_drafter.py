@@ -583,6 +583,7 @@ def _validate_draft_metadata(
     block_tables.bind_dynamic(1, B_DYN)
     block_tables.bind_dynamic(2, TABLE_DYN)
     draft_rope_table.bind_dynamic(0, ROPE_ROWS_DYN)
+    pl.system.set_outer_calendar_hash(B_DYN)
     request_rows = pl.tensor.dim(block_tables, 1)
     anchor_ids = pl.create_tensor([request_rows], dtype=pl.INT64)
     first_positions = pl.create_tensor([request_rows], dtype=pl.INT32)
