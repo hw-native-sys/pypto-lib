@@ -1552,6 +1552,8 @@ def l2_generation_head(
     rank: pl.Scalar[pl.INT32],
 ) -> None:
     sampling_temperatures.bind_dynamic(0, B_DYN)
+    sample_rows = pl.tensor.dim(sampling_temperatures, 0)
+    pl.system.set_outer_calendar_hash(sample_rows)
     normalized = pl.create_tensor([DECODE_INPUT_MAX_TOKENS, D], dtype=pl.BF16)
     hc_head_norm(x_hc, pre_mix, final_norm_weight, normalized, worker_limit=64)
     lm_head(
@@ -1559,7 +1561,6 @@ def l2_generation_head(
         head_hidden, head_hidden_done, head_logits, head_logits_done, rank, GENERATION_LOGIT_ROWS,
     )
     clear_lm_head_signals(logits, head_hidden_done, head_logits_done)
-    sample_rows = pl.tensor.dim(sampling_temperatures, 0)
     sample(
         logits[:sample_rows, :], sampling_temperatures, sampling_top_ks, sampling_top_ps,
         sampling_seeds, sampling_positions, sampled_ids,

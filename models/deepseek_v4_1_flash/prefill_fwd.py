@@ -818,6 +818,25 @@ def prefill_fwd(
 
     encoder_count = pl.read(counts, [rank, 0])
     decoder_count = pl.read(counts, [rank, 1])
+    # A partial encoder chunk can be just as short as decoder replay.
+    # Keep the workspace capacity fixed and agree on one schedule per EP group.
+    encoder_rows_ep = stage_moe_rows(counts, 0)
+    replay_rows_ep = stage_moe_rows(counts, 1)
+    # Select this rank's outer Calendar bucket from the counts and dynamic extents
+    # that determine task counts, launch widths, and graph topology.
+    bucket = pl.cast(encoder_count, pl.UINT64)
+    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(decoder_count, pl.UINT64)
+    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(encoder_rows_ep, pl.UINT64)
+    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(replay_rows_ep, pl.UINT64)
+    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(draft_count, pl.UINT64)
+    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(pl.tensor.dim(history_slots, 1), pl.UINT64)
+    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(pl.tensor.dim(main_slots, 2), pl.UINT64)
+    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(pl.tensor.dim(main_map, 2), pl.UINT64)
+    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(pl.tensor.dim(c2a_index_block_table, 1), pl.UINT64)
+    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(pl.tensor.dim(c1a_index_block_table, 1), pl.UINT64)
+    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(pl.tensor.dim(sampling_temperatures, 0), pl.UINT64)
+    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(pl.tensor.dim(query_start_loc, 1), pl.UINT64)
+    pl.system.set_outer_calendar_hash(bucket)
     compressed_cos = freqs_cos[1]
     compressed_sin = freqs_sin[1]
 
@@ -936,10 +955,6 @@ def prefill_fwd(
     c1a_keys = pl.create_tensor([index_rows, INDEX_DIM // 2], dtype=pl.UINT8)
     c1a_key_scales = pl.create_tensor([4 * index_rows, 2], dtype=pl.UINT8)
     sparse_metadata, compact_lens = allocate_reindex_metadata(local_decoder_active)
-    # A partial encoder chunk can be just as short as decoder replay.
-    # Keep the workspace capacity fixed and agree on one schedule per EP group.
-    encoder_rows_ep = stage_moe_rows(counts, 0)
-    replay_rows_ep = stage_moe_rows(counts, 1)
     for layer in pl.range(N_LAYERS):
         prev_ready = pl.system.task_invalid()
         stage = layer // 20
