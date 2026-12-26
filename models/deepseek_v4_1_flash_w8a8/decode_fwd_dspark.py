@@ -131,8 +131,12 @@ if TP_SIZE not in (1, 2):
     raise ValueError(f"decode_fwd_dspark requires TP_SIZE in (1, 2), got {TP_SIZE}")
 if not CAPTURE_DECODE_TAPS:
     raise ValueError("decode_fwd_dspark requires CAPTURE_DECODE_TAPS == True")
-if DECODE_CAPACITY not in (16, 32, 80):
-    raise ValueError(f"decode_fwd_dspark requires DECODE_CAPACITY in (16, 32, 80), got {DECODE_CAPACITY}")
+allowed_capacities = (16, 32) if TP_SIZE == 1 else (16, 32, 80)
+if DECODE_CAPACITY not in allowed_capacities:
+    raise ValueError(
+        f"decode_fwd_dspark with TP_SIZE={TP_SIZE} requires DECODE_CAPACITY in {allowed_capacities}, "
+        f"got {DECODE_CAPACITY}"
+    )
 
 D = M.hidden_size
 HC_MULT = M.hc_mult
@@ -1150,7 +1154,7 @@ def l2_decode_fwd_dspark(
     last_sampled: pl.Out[pl.Tensor[[DSPARK_MAX_REQS], pl.INT64]],
     rank: pl.Scalar[pl.INT32],
 ):
-    """Execute one full proposal-first greedy DSpark K=5 decode step on one TP1 rank."""
+    """Execute one full proposal-first greedy/stochastic DSpark K=5 decode step on one TP1/TP2 rank."""
     window_table.bind_dynamic(1, WINDOW_TABLE_DYN)
     c2a_index_block_table.bind_dynamic(1, C2A_TABLE_DYN)
     c1a_index_block_table.bind_dynamic(1, C1A_TABLE_DYN)
@@ -1321,7 +1325,7 @@ def l2_decode_fwd_dspark(
     )
     group_base = rank // TP_SIZE * TP_SIZE
     tp_rank = rank % TP_SIZE
-    if TP_SIZE == 1 or verify_active_tokens > 0:
+    if TP_SIZE > 1 and verify_active_tokens > 0:
         retire_prefill_signals(target_result, output_arrived, group_base, tp_rank)
         retire_prefill_signals(target_result, ffn_arrived, group_base, tp_rank)
 
@@ -1518,7 +1522,14 @@ def l3_decode_fwd_dspark(
     accepted_counts: pl.Out[pl.Tensor[[EP_SIZE, DSPARK_MAX_REQS], pl.INT32]],
     last_sampled: pl.Out[pl.Tensor[[EP_SIZE, DSPARK_MAX_REQS], pl.INT64]],
 ):
-    """Dispatch fused DSpark K=5 decode across all 16 TP1/DP16/EP16 ranks in one L3 launch."""
+    """Dispatch fused DSpark K=5 decode across all 16 TP1/DP16 or TP2/DP8 (EP16) ranks in one L3 launch.
+
+    Supports ``TP_SIZE == 1`` with ``DECODE_CAPACITY in (16, 32)`` (2 or 4 request slots/DP) and
+    ``TP_SIZE == 2`` with ``DECODE_CAPACITY in (16, 32, 80)`` (2, 4, or 12 request slots/DP).
+    For ``TP_SIZE == 2``, both peers in a TP2 group must receive identical request slot mappings,
+    ``propose_num_tokens``, ``moe_num_tokens``, and ``attention_num_tokens`` so every TP collective
+    is entered or skipped symmetrically.
+    """
     window_table.bind_dynamic(2, WINDOW_TABLE_DYN)
     c2a_index_block_table.bind_dynamic(2, C2A_TABLE_DYN)
     c1a_index_block_table.bind_dynamic(2, C1A_TABLE_DYN)
@@ -1541,7 +1552,7 @@ def l3_decode_fwd_dspark(
     state_cache_pool.bind_dynamic(1, FWD_STATE_BLOCKS_DYN)
     draft_cache_flat.bind_dynamic(1, DRAFT_CACHE_ROWS_DYN)
 
-    # Target MoE + local TP1 comm buffers.
+    # Target MoE + TP1/TP2 comm buffers.
     recv_meta_buf = pld.alloc_window_buffer([META_ROWS, META_COLS], dtype=pl.INT32)
     recv_x_buf = pld.alloc_window_buffer([TARGET_ROUTED_RECV_ROWS, D], dtype=pl.INT8)
     recv_weights_buf = pld.alloc_window_buffer([TARGET_ROUTED_RECV_ROWS, AUX_WIDTH], dtype=pl.FP32)
@@ -1554,7 +1565,7 @@ def l3_decode_fwd_dspark(
     ffn_window_buf = pld.alloc_window_buffer([DECODE_CAPACITY, D], dtype=pl.BF16)
     ffn_arrived_buf = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
 
-    # Drafter MoE + local TP1 comm buffers (match target DistributedTensor shapes so moe.py shares one specialization).
+    # Drafter MoE + TP1/TP2 comm buffers (match target DistributedTensor shapes so moe.py shares one specialization).
     draft_recv_meta_buf = pld.alloc_window_buffer([EP_SIZE, N_LOCAL_EXPERTS], dtype=pl.INT32)
     draft_recv_x_buf = pld.alloc_window_buffer([TARGET_ROUTED_RECV_ROWS, D], dtype=pl.INT8)
     draft_recv_weights_buf = pld.alloc_window_buffer([TARGET_ROUTED_RECV_ROWS, AUX_WIDTH], dtype=pl.FP32)

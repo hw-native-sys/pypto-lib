@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Execute three BF16/W8A8 drafter blocks with independent TP4/EP16 windows."""
+"""Execute three BF16/W8A8 drafter blocks with independent TP/EP16 windows."""
 
 import pypto.language as pl
 import pypto.language.distributed as pld

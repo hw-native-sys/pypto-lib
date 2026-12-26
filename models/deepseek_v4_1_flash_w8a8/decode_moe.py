@@ -289,14 +289,14 @@ def _fused_moe_sublayer(
     top_k: pl.constexpr = TOPK,
 ):
     """Fused Decode MoE sublayer with the same interface and mHC side outputs as moe_sublayer."""
-    # 1. Update mHC decode mixes (skip TP1 idle ranks with uninitialized attention_hidden).
+    # 1. Update mHC decode mixes (skip idle ranks whose attention_hidden tail is uninitialized).
     if not hc_precomputed:
         if num_tokens == 1:
             hc_ffn_decode_mixes(
                 x_hc, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix,
                 num_tokens, one_token=True,
             )
-        elif not ((TP_SIZE == 1 or TP_SIZE == 2) and num_tokens == 0):
+        elif num_tokens > 0:
             hc_ffn_decode_mixes(
                 x_hc, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix,
                 num_tokens, one_token=False,

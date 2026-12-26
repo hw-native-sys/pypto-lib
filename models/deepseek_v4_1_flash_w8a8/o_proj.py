@@ -883,68 +883,6 @@ def decode_tp_rows_post(
 
 
 @pl.jit.inline(auto_scope=False)
-def decode_tp_owned_rows_post(
-    output_partial: pl.Tensor,
-    output_window: pld.DistributedTensor,
-    output_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
-    group_base: pl.Scalar[pl.INT32],
-    tp_rank: pl.Scalar[pl.INT32],
-    num_tokens: pl.Scalar[pl.INT32],
-    attention_epoch: pl.Scalar[pl.INT32],
-    residual: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
-    post_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
-    residual_mix: pl.Tensor[[T_DYN, HC_MULT, HC_MULT], pl.FP32],
-    output: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
-    secondary: pl.Tensor[[T_DYN, D], pl.BF16],
-):
-    """Read the TP owner's BF16 row and run mHC Post in the same task."""
-    wait_tid = _tp_output_publish(
-        output_partial, output_window, output_arrived, group_base, tp_rank,
-        num_tokens, attention_epoch, True, 1, TP_COLUMNS,
-    )
-    tokens = pl.tensor.dim(output, 0)
-    residual_flat = pl.reshape(residual, [tokens, HC_DIM])
-    residual_mix_flat = pl.reshape(residual_mix, [tokens, HC_MULT * HC_MULT])
-    output_flat = pl.reshape(output, [tokens, HC_DIM])
-    panels = D // TP_COLUMNS
-    work = tokens * panels
-    workers = pl.min(work, pl.system.available_aiv_count())
-    with pl.spmd(workers, name_hint="decode_tp_owned_rows_post", deps=[wait_tid]) as reduce_tid:
-        worker = pl.tile.get_block_idx()
-        for tile in pl.range(worker, work, workers):
-            row = tile // panels
-            col = tile % panels * TP_COLUMNS
-            acc = pl.tile.full([1, TP_COLUMNS], dtype=pl.FP32, value=0.0)
-            if row < num_tokens:
-                owner = group_base + row % TP_SIZE
-                values = pld.tile.remote_load(
-                    output_window, peer=owner, offsets=[row, col], shape=[1, TP_COLUMNS],
-                )
-                acc = pl.add(acc, pl.cast(values, pl.FP32))
-            reduced = pl.cast(acc, pl.BF16, mode="rint")
-            pl.store(reduced, [row, col], secondary)
-            hc_post_token_tile(
-                pl.tile.cast(reduced, pl.FP32), residual_flat, post_mix, residual_mix_flat,
-                output_flat, row, col, TP_COLUMNS,
-            )
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="prefill_tp_release", deps=[reduce_tid]) as release_tid:
-        for peer in pl.range(TP_SIZE):
-            pld.system.notify(
-                output_arrived,
-                peer=group_base + peer, offsets=[tp_rank, 0], value=1, op=pld.NotifyOp.AtomicAdd,
-            )
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="prefill_tp_consumed", deps=[release_tid],
-               allow_early_resolve=False):
-        for peer in pl.range(TP_SIZE):
-            pld.system.wait(output_arrived, offsets=[peer, 0], expected=attention_epoch * 2, cmp=pld.WaitCmp.Ge)
-        output_anchor = pl.read(output, [0, 0, 0])
-        pl.write(output, [0, 0, 0], output_anchor)
-        secondary_anchor = pl.read(secondary, [0, 0])
-        pl.write(secondary, [0, 0], secondary_anchor)
-    return output
-
-
-@pl.jit.inline(auto_scope=False)
 def decode_local_output_post_token(
     output_partial: pl.Tensor,
     residual: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],

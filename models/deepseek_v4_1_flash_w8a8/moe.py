@@ -962,7 +962,7 @@ def moe_sublayer(
                 x_hc, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix,
                 num_tokens, one_token=True,
             )
-        elif not ((TP_SIZE == 1 or TP_SIZE == 2) and num_tokens == 0):
+        elif num_tokens > 0:
             hc_ffn_decode_mixes(
                 x_hc, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix,
                 num_tokens, one_token=False,
