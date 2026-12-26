@@ -308,6 +308,85 @@ jobs:
           PERF_DIR: ${{ runner.temp }}/operator-perf-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
         run: rm -rf -- "$PERF_DIR/work"
 
+  v41-a3-ep16:
+    name: V4.1 A3 EP16 numerical validation
+    # Avoid competing with the A3 performance suite for all 16 devices.
+    needs: operator-performance
+    if: ${{ !cancelled() && !inputs.performance_only && !inputs.qwen_kernel_performance && github.event.schedule != '17 18 * * *' }}
+    runs-on: [self-hosted, linux, npu, a3]
+    concurrency:
+      group: v41-a3-ep16
+      cancel-in-progress: false
+    timeout-minutes: 720
+    env:
+      MODEL: models/deepseek_v4_1_flash_w8a8
+      PTOAS_ROOT: ${{ github.workspace }}/checkout/ptoas-bin
+      CMAKE_BUILD_PARALLEL_LEVEL: 16
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/actions
+          clean: false
+          persist-credentials: false
+      - name: Check host capacity before preparing graphs
+        shell: bash
+        run: |
+          # Budget for file-backed weights and 16 Host Engram windows.
+          check_space() {
+            if [[ $2 -lt $3 ]]; then
+              echo "::error::$1 has $2 GiB available, need at least $3 GiB"
+              return 1
+            fi
+          }
+          check_space RAM "$(awk '/^MemAvailable:/ {print int($2/1048576)}' /proc/meminfo)" 400
+          check_space /tmp "$(df -Pk /tmp | awk 'END {print int($4/1048576)}')" 400
+          check_space /dev/shm "$(df -Pk /dev/shm | awk 'END {print int($4/1048576)}')" 189
+      - uses: ./.github/actions/setup-ci-job
+        with:
+          checkout-path: checkout
+          needs-device: 'true'
+          runtime-platform: a2a3
+          build-namespace: a3-v41-ep16
+          pip-cache-name: pip-a2a3
+          toolchain: bundle
+          torch-version: torch==2.10.0
+      - name: Check distributed MoE and replay model graphs
+        working-directory: checkout
+        shell: bash
+        run: |
+          set -eo pipefail
+          source activate.sh
+          export PYTHONPATH="$PWD:$PWD/.github/scripts" PLATFORM=a2a3 PYPTO_BENCH=0
+          # The MoE harness reserves the devices only at its dispatch boundary.
+          work=$(mktemp -d /tmp/v41-ep16.XXXXXXXX)
+          echo "EP16_WORK=$work" >> "$GITHUB_ENV"
+          export PYPTO_CI_PREPARE_SLOTS="$work/slots"
+          mkdir -p "$work"/slots/{compile,golden,inflight}
+          touch "$work"/slots/{compile,golden,inflight}/0
+          logical=$(seq -s, 0 15)
+          for mode in --fused --no-fused; do
+            PYPTO_CI_DEVICE_COUNT=16 python "$MODEL/decode_moe.py" -d "$logical" "$mode"
+          done
+          for stage in prefill decode step drafter dspark; do
+            python "$MODEL/graph_replay.py" --prepare --case "$stage" --work-dir "$work"
+          done
+          for stage in chain drafter dspark; do
+            bash .github/scripts/run_device_tests.sh --submit 16 \
+              "$MODEL/graph_replay.py" --case "$stage" --work-dir "$work"
+          done
+      - name: Kill orphaned task-submit tasks
+        if: always()
+        uses: ./.github/actions/kill-orphaned-tasks
+        with:
+          checkout-path: checkout
+      - name: Remove local graph and reference files
+        if: always()
+        shell: bash
+        run: |
+          if [[ ${EP16_WORK:-} =~ ^/tmp/v41-ep16\.[a-zA-Z0-9]{8}$ ]]; then
+            rm -rf -- "$EP16_WORK"
+          fi
+
   qwen-kernel-performance:
     name: Qwen Kernel performance guard
     needs: [model-tests-device, operator-performance]
@@ -347,7 +426,7 @@ jobs:
     name: Aggregate results summary
     # Wait for all model and performance jobs to finish before summarizing.
     # `always()` keeps the summary running when any sweep fails.
-    needs: [model-tests-sim, model-tests-device, operator-performance]
+    needs: [model-tests-sim, model-tests-device, operator-performance, v41-a3-ep16]
     if: ${{ always() && !inputs.performance_only && !inputs.qwen_kernel_performance && github.event.schedule != '17 18 * * *' }}
     runs-on: ubuntu-latest
     steps:
@@ -358,6 +437,8 @@ jobs:
 
       - name: Build combined summary table
         run: |
+          echo "V4.1 A3 EP16 numerical validation: **${{ needs.v41-a3-ep16.result }}**" >> "$GITHUB_STEP_SUMMARY"
+          echo >> "$GITHUB_STEP_SUMMARY"
           python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
           import pathlib
 
