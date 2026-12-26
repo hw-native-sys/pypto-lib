@@ -80,33 +80,64 @@ def _fp4(raw, codes):
     return table[index.long()] * torch.exp2(codes.float() - 127).repeat_interleave(32, dim=-1)
 
 
-def _mx(x):
+def quantize_mx(x):
+    """CPU group-32 E4M3 values and one biased exponent byte per group."""
     groups = x.float().view(x.size(0), -1, 32)
     peak = groups.abs().amax(dim=-1, keepdim=True)
     exponent = (peak.log2().floor() - 8).clamp(-127, 127)
-    scale = exponent.exp2()
-    quantized = (groups / scale).clamp(-448, 448).to(torch.float8_e4m3fn)
-    return (quantized.float() * scale).view_as(x)
+    data = (groups / exponent.exp2()).clamp(-448, 448).to(torch.float8_e4m3fn)
+    return data.view_as(x), (exponent.squeeze(-1) + 127).to(torch.uint8)
+
+
+def _mx(x):
+    data, codes = quantize_mx(x)
+    groups = data.float().view(x.size(0), -1, 32)
+    return (groups * (codes.float() - 127).exp2().unsqueeze(-1)).view_as(x)
+
+
+def mx_linear(x, weight):
+    """CPU linear with independent input and weight quantization."""
+    return (_mx(x) @ _mx(weight).t()).bfloat16()
+
+
+def shared_mx(x, w):
+    gate_up = mx_linear(x, w.gate_up)
+    return mx_linear(situ(gate_up), w.down)
+
+
+def physical_owners(ids, rank, world):
+    """Independent lookup from logical owners to this input rank's peers."""
+    if world not in (2, 4, 8) or not 0 <= rank < world:
+        raise ValueError("Expected a valid source in a two, four or eight rank group")
+    if ((ids < 0) | (ids >= 32 * LOCAL_EXPERTS)).any():
+        raise ValueError("Logical expert IDs must be in [0, 896)")
+    remote = [(rank + offset) % world for offset in range(1, world)]
+    owners = list(range(world))
+    while len(owners) < 32:
+        owners.extend(remote)
+    return torch.tensor(owners[:32], device=ids.device)[ids // LOCAL_EXPERTS]
 
 
 def owned_routes(ids, rank):
-    """Reference ordering by expert, then local slots, then peer slots."""
-    slots = torch.cat([ids[rank].flatten(), ids[1 - rank].flatten()])
-    owner = slots // LOCAL_EXPERTS
-    local = torch.arange(slots.numel()) < slots.numel() // 2
-    used = torch.where(local, owner == rank, owner != 1 - rank)
-    expert = slots % LOCAL_EXPERTS
+    """Stable order by expert, then source in cyclic rank order, then top-k position."""
+    world = ids.size(0)
+    if world not in (2, 4, 8) or not 0 <= rank < world:
+        raise ValueError("Expected a valid destination in a two, four or eight rank group")
+    sources = [(rank + i) % world for i in range(world)]
+    owner = torch.cat([physical_owners(ids[r], r, world).flatten() for r in sources])
+    expert = ids[sources].flatten() % LOCAL_EXPERTS
+    used = owner == rank
     counts = expert[used].bincount(minlength=LOCAL_EXPERTS)
     order = torch.where(used, expert, LOCAL_EXPERTS).argsort(stable=True)
     return counts, order[:int(used.sum())].int()
 
 
-def routed_golden(x, ids, probability, rank, *, prefill):
+def routed_golden(x, ids, probability, rank, *, prefill, world=2):
     """Follow each source slot to its physical owner and expand only at the end."""
     receive = torch.zeros(x.size(0), TOP_K, CHANNELS, dtype=BF)
     xq = _mx(x)
-    physical = torch.where(ids // LOCAL_EXPERTS == rank, rank, 1 - rank)
-    for r in range(2):
+    physical = physical_owners(ids, rank, world)
+    for r in range(world):
         w = prototypes(r)
         for e in range(LOCAL_EXPERTS):
             token, slot = torch.where((physical == r) & (ids % LOCAL_EXPERTS == e))
