@@ -978,21 +978,11 @@ def hc_sinkhorn_prefill_joint(
         for block in pl.range(worker, blocks, workers):
             token = block * token_tile
             rows = pl.min(token_tile, tokens - token)
-            inverse_group = pl.load(
-                inv_rms,
-                [token, 0],
-                [token_tile, PREFILL_RMS_T_TILE],
-                valid_shape=[rows, PREFILL_RMS_T_TILE],
-            )
-            inverse_tmp = pl.create_tile(
-                [token_tile, PREFILL_RMS_T_TILE], dtype=pl.FP32
-            )
+            inverse_group = pl.load(inv_rms, [token, 0], [token_tile, PREFILL_RMS_T_TILE], valid_shape=[rows, PREFILL_RMS_T_TILE])
+            inverse_tmp = pl.create_tile([token_tile, PREFILL_RMS_T_TILE], dtype=pl.FP32)
             inverse = pl.row_min(inverse_group, tmp_tile=inverse_tmp)
 
-            raw = pl.load(
-                projected, [token, 0], [token_tile, MIX_HC],
-                valid_shape=[rows, MIX_HC],
-            )
+            raw = pl.load(projected, [token, 0], [token_tile, MIX_HC], valid_shape=[rows, MIX_HC])
             mix_bias = pl.load(bias, [0, 0], [1, MIX_HC])
             normalized = pl.row_expand_mul(raw, inverse)
 
