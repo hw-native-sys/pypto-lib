@@ -655,3 +655,99 @@ def test_smoke_rejects_overwriting_the_reference(tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as exc:
         _arguments()
     assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("alias", ["direct", "symlink", "hardlink"])
+def test_output_cannot_replace_any_prompt(tmp_path, monkeypatch, alias):
+    import sys
+
+    from smoke_v41 import _arguments
+
+    first, second = tmp_path / "first", tmp_path / "second"
+    for path in (first, second):
+        path.write_text("[1, 2, 3]")
+    output = tmp_path / "out"
+    if alias == "direct":
+        output = second
+    elif alias == "symlink":
+        output.symlink_to(second)
+    else:
+        output.hardlink_to(second)
+    monkeypatch.setattr(sys, "argv", [
+        "smoke_v41.py", "--native", "--model", str(tmp_path), "--prompt", str(first),
+        "--prompt", str(second), "--output", str(output),
+    ])
+    with pytest.raises(SystemExit) as exc:
+        _arguments()
+    assert exc.value.code == 2
+    assert second.read_text() == "[1, 2, 3]"
+
+
+@pytest.mark.parametrize("error", ["prompt", "initialization", "generation", "shutdown"])
+def test_failed_rerun_invalidates_success_and_preserves_first_error(tmp_path, monkeypatch, caplog, error):
+    import json
+    import sys
+
+    import smoke_v41 as smoke
+
+    output = tmp_path / "mixed.json"
+    output.write_text('{"native_match":true, "results":[{}]}')
+    prompt = tmp_path / "prompt.json"
+    prompt.write_text("{}" if error == "prompt" else "[1,2,3]")
+    args = SimpleNamespace(
+        output=output, reference=tmp_path / "ref.json", model=tmp_path, prompt=[prompt], max_tokens=2, repeat=1,
+    )
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setattr(smoke, "_arguments", lambda: args)
+    monkeypatch.setitem(sys.modules, "vllm.distributed", SimpleNamespace(get_dp_group=Mock()))
+    monkeypatch.setattr(smoke.dist, "get_world_size", lambda group: 8)
+    monkeypatch.setattr(smoke.dist, "get_rank", lambda group: 0)
+    model = Mock()
+    shutdown = model.llm_engine.engine_core.shutdown
+    shutdown.side_effect = RuntimeError("shutdown")
+    factory = Mock(return_value=model)
+    generate = Mock()
+    if error == "initialization":
+        factory.side_effect = RuntimeError(error)
+    if error == "generation":
+        generate.side_effect = RuntimeError(error)
+    monkeypatch.setattr(smoke, "_model", factory)
+    monkeypatch.setattr(smoke, "_generate", generate)
+    if error == "prompt":
+        with pytest.raises(ValueError, match="JSON array"):
+            smoke.main()
+        factory.assert_not_called()
+    else:
+        with pytest.raises(RuntimeError, match=error):
+            smoke.main()
+    assert json.loads(output.read_text()) == {"results": [], "native_match": False}
+    assert shutdown.call_count == int(error in ("generation", "shutdown"))
+    if error == "generation":
+        assert "RuntimeError: shutdown" in caplog.text
+
+
+def test_only_leader_publishes_and_failed_write_keeps_marker(tmp_path, monkeypatch):
+    from smoke_v41 import _publish, _start_report
+
+    output = tmp_path / "out.json"
+    args = SimpleNamespace(output=output, reference=None)
+    monkeypatch.setenv("RANK", "7")
+    _start_report(args)
+    assert not output.exists()
+    monkeypatch.setenv("RANK", "0")
+    _start_report(args)
+    marker = output.read_bytes()
+    def interrupt(path, data):
+        path.write_bytes(data[:5].encode())
+        raise OSError("interrupted")
+
+    with monkeypatch.context() as context:
+        context.setattr(type(output), "write_text", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            _publish(output, {"native_match": True})
+    assert output.read_bytes() == marker
+    assert list(tmp_path.iterdir()) == [output]
+    output.write_text('{"model_type":"deepseek_v41"}')
+    with pytest.raises(ValueError, match="unrelated"):
+        _start_report(args)
+    assert output.read_text() == '{"model_type":"deepseek_v41"}'

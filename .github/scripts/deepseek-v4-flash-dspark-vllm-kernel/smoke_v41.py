@@ -11,10 +11,13 @@
 
 import argparse
 import json
+import logging
 import os
 import re
+from contextlib import contextmanager
 from importlib import metadata
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import perf_counter
 
 import torch.distributed as dist
@@ -40,11 +43,14 @@ def _arguments():
     args = parser.parse_args()
     if args.repeat < 1 or args.kv_bytes <= 0:
         parser.error("Expected positive --repeat and --kv-bytes")
-    if args.reference and (
-        args.output.resolve() == args.reference.resolve()
-        or (args.output.exists() and args.reference.exists() and args.output.samefile(args.reference))
-    ):
-        parser.error("--output must not overwrite --reference")
+    inputs = [*args.prompt]
+    if args.reference:
+        inputs.append(args.reference)
+    for path in inputs:
+        if args.output.resolve() == path.resolve() or (
+            args.output.exists() and path.exists() and args.output.samefile(path)
+        ):
+            parser.error(f"--output must not overwrite input {path}")
     if args.native:
         if args.eager or args.allow_requantize or args.sha256:
             parser.error("PyPTO graph options require --decode")
@@ -57,13 +63,8 @@ def _arguments():
             DSPARK_V41_MODE="eager" if args.eager else "capture",
             DSPARK_V41_REQUANTIZE=str(int(args.allow_requantize)),
         )
-    prompts = [json.loads(path.read_text()) for path in args.prompt]
-    for ids in prompts:
-        if not isinstance(ids, list):
-            parser.error("Expected a JSON array of token IDs")
-        check_request(ids, args.max_tokens)
     args.worker = "auto" if args.native else args.worker_class
-    return args, prompts * args.repeat
+    return args
 
 
 def _model(args):
@@ -214,33 +215,72 @@ def _versions():
     return versions
 
 
+def _publish(path, report):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=path.parent) as directory:
+        staged = Path(directory) / "report.json"
+        staged.write_text(json.dumps(report, indent=2) + "\n")
+        staged.replace(path)
+
+
+def _start_report(args):
+    # torchrun sets RANK before the engine creates its DP group.
+    if int(os.environ["RANK"]) != 0:
+        return
+    path = args.output
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError("Expected a regular output file")
+    if path.exists():
+        previous = json.loads(path.read_text())
+        if not isinstance(previous, dict) or "native_match" not in previous:
+            raise ValueError("Refusing to replace an unrelated output file")
+    _publish(path, {"results": [], "native_match": False if args.reference else None})
+
+
+@contextmanager
+def _finalize(action):
+    try:
+        yield
+    except BaseException:
+        try:
+            action()
+        except Exception:
+            logging.exception("V4.1 finalization also failed")
+        raise
+    else:
+        action()
+
+
 def _save_report(report, args):
     # Keep failed runs for diagnosis without treating them as timing controls.
     report["native_match"] = False if args.reference else None
-    try:
+    with _finalize(lambda: _publish(args.output, report)):
         _check(report["results"], args)
         if args.reference:
             report["native_match"] = True
-    finally:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(report, indent=2) + "\n")
 
 
 def main():
-    args, prompts = _arguments()
+    args = _arguments()
+    _start_report(args)
+    prompts = [json.loads(path.read_text()) for path in args.prompt]
+    for ids in prompts:
+        if not isinstance(ids, list):
+            raise ValueError("Expected a JSON array of token IDs")
+        check_request(ids, args.max_tokens)
+    prompts *= args.repeat
+
     from vllm.distributed import get_dp_group
 
     started = perf_counter()
     model = _model(args)
-    ready = perf_counter() - started
-    try:
+    with _finalize(model.llm_engine.engine_core.shutdown):
+        ready = perf_counter() - started
         group = get_dp_group().cpu_group
         if dist.get_world_size(group) != RANKS:
             raise RuntimeError("Run with one process per A5 device and eight DP ranks")
         owner = dist.get_rank(group) == 0
         results = [_generate(model, group, prompt, args, i, started) for i, prompt in enumerate(prompts)]
-    finally:
-        model.llm_engine.engine_core.shutdown()
     if owner:
         args.checkpoint = _fingerprint(args.model)
         report = {
