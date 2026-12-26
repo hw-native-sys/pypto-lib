@@ -2394,6 +2394,8 @@ def qkv_test(
 ):
     payload.bind_dynamic(0, QA_INPUT_ROWS)
     scales.bind_dynamic(1, QA_SCALE_COLS)
+    bucket = pl.cast(pl.tensor.dim(payload, 0), pl.UINT64) * pl.cast(1315423911, pl.UINT64) + pl.cast(num_tokens, pl.UINT64)
+    pl.system.set_outer_calendar_hash(bucket)
     _, qb_scales = q_proj(
         payload, scales, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
         query_latent, query, num_tokens,
@@ -4300,6 +4302,7 @@ def packed_q_window_test(projected: pl.Tensor, q_weight: pl.Tensor, kv_weight: p
                          cos: pl.Tensor, sin: pl.Tensor, slots: pl.Tensor[[T_DYN], pl.INT64],
                          latent: pl.InOut[pl.Tensor], cache: pl.InOut[pl.Tensor],
                          payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor], active: pl.Scalar[pl.INT32]):
+    pl.system.set_outer_calendar_hash(active)
     _q_norm_with_outputs(projected, q_weight, latent, payload, scales, active, False)
     workspace = pl.create_tensor([pl.tensor.dim(projected, 0), HEAD_DIM], dtype=pl.BF16)
     positions = rope_row_ids(pl.tensor.dim(projected, 0))
@@ -4373,6 +4376,7 @@ def compare_packed_bytes(actual, expected, **kwargs):
 
 @pl.jit
 def main_cache_read_test(cache: pl.Tensor, slots: pl.Tensor, kv: pl.InOut[pl.Tensor]):
+    pl.system.set_outer_calendar_hash(0)
     _main = prepare_prefill_main(cache, slots, pl.tensor.dim(slots, 0), kv, 1)
     return kv
 

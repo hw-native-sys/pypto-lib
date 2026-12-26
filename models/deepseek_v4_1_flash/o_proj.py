@@ -2719,8 +2719,7 @@ def _mixed(
     """Bind Wv and O-B to one full-cluster launch and share the intermediate storage."""
     padded = passes * ROW_TILE
     ms = pl.create_tensor([padded // 16, LOCAL_O_WIDTH // 2], dtype=pl.FP8E8M0)
-    tail_rows = pl.cast(0, pl.INDEX)
-    use_prefill_panel = False
+    # Keep the 256-row prefill stores out of fixed-size decode graphs.
     if prefill:
         # Compare the aligned N256 and N160 projection grids.
         panels = D // PREFILL_N_TILE
@@ -2730,17 +2729,18 @@ def _mixed(
         longest = pl.max(full_waves * ROW_TILE, last_wave * ROW_TILE + tail_rows)
         packed_rows = passes * ((per_pass + 15) // 16 * 16)
         use_prefill_panel = WORKERS * longest <= packed_rows * panels or (WORKERS - 1) * longest <= active * panels
-    if use_prefill_panel:
-        mid = pl.create_tensor([padded, LOCAL_O_WIDTH], dtype=pl.FP8E4M3FN)
-        # Preserve the caller's scale pitch, including any inactive rows.
-        storage = pl.reshape(xs, [512 * pl.tensor.dim(xs, 1)])
-        ready = _prefill_pass(x, storage, wv, wvs, wo, wos, mid, ms, active, y, tail_rows)
+        if use_prefill_panel:
+            mid = pl.create_tensor([padded, LOCAL_O_WIDTH], dtype=pl.FP8E4M3FN)
+            # Preserve the caller's scale pitch, including any inactive rows.
+            storage = pl.reshape(xs, [512 * pl.tensor.dim(xs, 1)])
+            ready = _prefill_pass(x, storage, wv, wvs, wo, wos, mid, ms, active, y, tail_rows)
+        else:
+            packed = pl.create_tensor([padded, LOCAL_O_WIDTH], dtype=pl.FP8E8M0)
+            ready = _ordered_pass(x, xs, wv, wvs, wo, wos, packed, ms, active, y, per_pass)
     else:
         # An E8M0 carrier preserves the packed FP8 bytes for the MX_A_ZZ load.
         packed = pl.create_tensor([padded, LOCAL_O_WIDTH], dtype=pl.FP8E8M0)
-        if prefill:
-            ready = _ordered_pass(x, xs, wv, wvs, wo, wos, packed, ms, active, y, per_pass)
-        elif passes == 1:
+        if passes == 1:
             ready = _single_pass(x, xs, wv, wvs, wo, wos, packed, ms, active, y, per_pass)
         else:
             ready = _multi_pass(x, xs, wv, wvs, wo, wos, packed, ms, active, y, per_pass)
@@ -2896,6 +2896,8 @@ def o_proj_validation(
     payload.bind_dynamic(0, O_PAD_ROWS)
     scales.bind_dynamic(1, O_SCALE_ROWS)
     output.bind_dynamic(0, T_DYN)
+    bucket = pl.cast(pl.tensor.dim(output, 0), pl.UINT64) * pl.cast(1315423911, pl.UINT64) + pl.cast(num_tokens, pl.UINT64)
+    pl.system.set_outer_calendar_hash(bucket)
     projected, _done = o_proj(
         payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale, output, num_tokens, prefill,
     )

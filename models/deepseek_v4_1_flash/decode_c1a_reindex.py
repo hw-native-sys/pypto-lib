@@ -222,6 +222,10 @@ def l2_decode_c1a_reindex(
     index_block_table.bind_dynamic(0, B_DYN)
     index_block_table.bind_dynamic(1, TABLE_DYN)
     mhc_rows = pl.tensor.dim(previous, 0)
+    bucket = pl.cast(mhc_rows, pl.UINT64) * pl.cast(1315423911, pl.UINT64) + pl.cast(num_tokens, pl.UINT64)
+    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(pl.tensor.dim(index_block_table, 0), pl.UINT64)
+    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(pl.tensor.dim(index_block_table, 1), pl.UINT64)
+    pl.system.set_outer_calendar_hash(bucket)
     x_norm = pl.create_tensor([mhc_rows, D], dtype=pl.BF16)
     payload = pl.create_tensor([mhc_rows, D], dtype=pl.FP8E4M3FN)
     mhc_scale_pitch = (mhc_rows + 3) // 4 * 4

@@ -921,6 +921,7 @@ def markov_proposal_test(
     index_pool: pl.InOut[pl.Tensor[[COMPACT_POOL_ROWS, COMPACT_TOPK], pl.INT32]],
     prob_pool: pl.InOut[pl.Tensor[[COMPACT_POOL_ROWS, COMPACT_TOPK], pl.FP32]],
 ):
+    pl.system.set_outer_calendar_hash(0)
     markov_propose(logits, hidden, initial, positions, w1, w2, confidence_weight, temperatures,
                    top_ps, seeds, offsets, slots, stopped, draft_ids, confidence,
                    token_pool, confidence_pool, index_pool, prob_pool)

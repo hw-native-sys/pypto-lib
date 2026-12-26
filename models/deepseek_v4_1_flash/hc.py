@@ -2141,6 +2141,8 @@ def l2_mega_mhc(
     """Validate MegaMHC including its native MXFP8 outputs and active-row clamping."""
     previous.bind_dynamic(0, T_DYN)
     scales.bind_dynamic(1, HC_SCALE_PITCH_DYN)
+    bucket = pl.cast(pl.tensor.dim(previous, 0), pl.UINT64) * pl.cast(1315423911, pl.UINT64) + pl.cast(num_tokens, pl.UINT64)
+    pl.system.set_outer_calendar_hash(bucket)
     if num_tokens < 0:
         mega_mhc(
             previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
@@ -2276,6 +2278,9 @@ def _validate_mhc_replay(
     """Check all encoder KV inputs and the compact decoder HC state."""
     previous.bind_dynamic(0, T_DYN)
     scales.bind_dynamic(1, HC_SCALE_PITCH_DYN)
+    bucket = pl.cast(pl.tensor.dim(previous, 0), pl.UINT64) * pl.cast(1315423911, pl.UINT64) + pl.cast(num_tokens, pl.UINT64)
+    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(decoder_tokens, pl.UINT64)
+    pl.system.set_outer_calendar_hash(bucket)
     mega_mhc_replay(
         previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
         hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
@@ -2365,6 +2370,8 @@ def l2_mega_mhc_moe(
 ):
     """Validate MoE-window MegaMHC row-major outputs and active-row clamping."""
     previous.bind_dynamic(0, T_DYN)
+    bucket = pl.cast(pl.tensor.dim(previous, 0), pl.UINT64) * pl.cast(1315423911, pl.UINT64) + pl.cast(num_tokens, pl.UINT64)
+    pl.system.set_outer_calendar_hash(bucket)
     if num_tokens < 0:
         mega_mhc_moe(
             previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
@@ -2488,6 +2495,7 @@ def _validate_mhc_project(
     """Check the linked projection and the HC state used by the next FFN."""
     previous.bind_dynamic(0, T_DYN)
     rows = pl.tensor.dim(previous, 0)
+    pl.system.set_outer_calendar_hash(rows)
     norm = pl.create_tensor([rows, D], dtype=pl.BF16)
     payload = pl.create_tensor([rows, D], dtype=pl.FP8E4M3FN)
     scales = pl.create_tensor([D // 64, rows], dtype=pl.INT16)
@@ -2586,6 +2594,7 @@ def _validate_mhc_gate(
     num_tokens: pl.Scalar[pl.INT32],
 ):
     """Check that the gate reads freshly normalized rows and clears its route tail."""
+    pl.system.set_outer_calendar_hash(num_tokens)
     mhc_gate(
         previous[:num_tokens, :], residual, pre_mix, prev_post_mix, prev_residual_mix,
         hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
@@ -2658,6 +2667,7 @@ def l2_hc_pre(
     residual_mix.bind_dynamic(0, T_DYN)
     payload.bind_dynamic(0, T_DYN)
     scales.bind_dynamic(1, HC_SCALE_PITCH_DYN)
+    pl.system.set_outer_calendar_hash(pl.tensor.dim(x_hc, 0))
     if pl.tensor.dim(x_hc, 0) <= 128:
         hc_pre(
             x_hc, incoming_pre_mix, function, scale, base, norm_weight, pre_mix, post_mix, residual_mix,
@@ -2711,6 +2721,7 @@ def l2_hc_post(
     post_mix.bind_dynamic(0, T_DYN)
     residual_mix.bind_dynamic(0, T_DYN)
     output.bind_dynamic(0, T_DYN)
+    pl.system.set_outer_calendar_hash(pl.tensor.dim(sublayer, 0))
     hc_post(sublayer, residual, post_mix, residual_mix, output, D // 2, None, 0)
     return output
 
@@ -2758,6 +2769,7 @@ def l2_hc_head_norm(
     x_hc.bind_dynamic(0, T_DYN)
     pre_mix.bind_dynamic(0, T_DYN)
     output.bind_dynamic(0, T_DYN)
+    pl.system.set_outer_calendar_hash(pl.tensor.dim(x_hc, 0))
     hc_head_norm(x_hc, pre_mix, norm_weight, output, worker_limit=64)
     return output
 
@@ -2789,6 +2801,7 @@ def l2_hc_capture_indexed(
     indices: pl.Tensor[[3], pl.INT32],
     captured: pl.InOut[pl.Tensor[[4, 3 * D], pl.BF16]],
 ):
+    pl.system.set_outer_calendar_hash(0)
     for tap in pl.unroll(3):
         hc_capture_indexed(residual[tap], captured, indices, 3, tap * D)
     return captured
