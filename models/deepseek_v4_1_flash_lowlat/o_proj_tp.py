@@ -34,6 +34,7 @@ from .config import (
 from .config import (
     COMPRESSED_CACHE_BYTES,
     DSPARK_INCLUDE_DIR,
+    HAS_OUTER_CALENDAR_HASH,
     DSPARK_SPEC_TOKENS,
     LOCAL_H,
     LOCAL_O_GROUPS,
@@ -809,6 +810,8 @@ def projection_rank(
     num_tokens: pl.Scalar[pl.INT32],
     rank: pl.Scalar[pl.INT32],
 ):
+    if HAS_OUTER_CALENDAR_HASH:
+        pl.system.set_outer_calendar_hash(num_tokens)
     attended = pl.create_tensor([T_PAD, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     output, scales, use_split, partials = mega_sparse_attn_o_proj_hc_post(
         query, window_ids, window, compressed_ids, compressed, sink, attended,

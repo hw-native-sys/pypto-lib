@@ -21,7 +21,19 @@ if __name__ == "__main__" and not __package__:
 import pypto.language as pl
 import pypto.language.distributed as pld
 
-from .config import D, DECODE_BATCH, DRAFT_T, FLASH, N_EXPERTS, ROUTED_NZ, STATE_CAPACITY, T, T_PAD, TP_SIZE
+from .config import (
+    D,
+    DECODE_BATCH,
+    DRAFT_T,
+    FLASH,
+    HAS_OUTER_CALENDAR_HASH,
+    N_EXPERTS,
+    ROUTED_NZ,
+    STATE_CAPACITY,
+    T,
+    T_PAD,
+    TP_SIZE,
+)
 from .hc import (
     HC_COL_TILE, HC_PARTIAL_STRIDE, NORM_EPS, ZERO_INV_RMS, golden_hc_head_norm, golden_hc_post,
     hc_norm_quant_from_collapsed, hc_post_tile_collapse,
@@ -310,6 +322,8 @@ def comm_rank(
     states: pl.Out[pl.Tensor[[4, T_PAD, HC_MULT, D], pl.FP32]],
     rank: pl.Scalar[pl.INT32],
 ):
+    if HAS_OUTER_CALENDAR_HASH:
+        pl.system.set_outer_calendar_hash(0)
     collapsed = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
     squares = pl.create_tensor([T_PAD, D // HC_COL_TILE, HC_PARTIAL_STRIDE], dtype=pl.FP32)
     for step in pl.unroll(4):

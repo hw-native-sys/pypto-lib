@@ -23,7 +23,16 @@ import pypto.language.distributed as pld
 from pypto.runtime import pto_isa_include_dir
 
 from .comm_mesh import MESH_SIGNAL_ROWS, clear_mesh_signals, mesh_local_buffers
-from .config import D, DSPARK_INCLUDE_DIR, DSPARK_QUERY_WIDTH, FLASH, T_PAD, TP_SIZE, VOCAB_PER_TP
+from .config import (
+    D,
+    DSPARK_INCLUDE_DIR,
+    DSPARK_QUERY_WIDTH,
+    FLASH,
+    HAS_OUTER_CALENDAR_HASH,
+    T_PAD,
+    TP_SIZE,
+    VOCAB_PER_TP,
+)
 from .markov import MARKOV_RANK, _markov_scores
 from .vocab_argmax import WINNER_WORDS, exchange_winners, fold_winner_records, vocab_panel_winner
 
@@ -491,6 +500,8 @@ def logits_rank(
     winners: pl.Out[pl.Tensor[[VALIDATION_ROWS, WINNER_WORDS], pl.INT32]],
     rank: pl.Scalar[pl.INT32],
 ):
+    if HAS_OUTER_CALENDAR_HASH:
+        pl.system.set_outer_calendar_hash(0)
     local: pl.Tensor[[D, VOCAB_PER_TP], pl.BF16, pl.NZ] = weight[:, :]
     lm_head(hidden, local, indices, target, target_window, target_signal, rank, 6)
     lm_head(hidden, local, indices, draft, draft_window, draft_signal, rank, 5)

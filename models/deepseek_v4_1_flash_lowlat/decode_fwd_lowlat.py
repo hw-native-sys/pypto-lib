@@ -39,6 +39,7 @@ from .config import (
     DSPARK_QUERY_WIDTH,
     FIXED_ACCEPT,
     FLASH,
+    HAS_OUTER_CALENDAR_HASH,
     GREEDY_DECODE,
     INDEX_CACHE_GROUP,
     LM_HEAD_TP_SIZE,
@@ -372,6 +373,8 @@ def decode_fwd_rank(
     draft_head_hidden.bind_dynamic(0, B_DYN)
     draft_ids.bind_dynamic(0, B_DYN)
     confidences.bind_dynamic(0, B_DYN)
+    if HAS_OUTER_CALENDAR_HASH:
+        pl.system.set_outer_calendar_hash(0)
     sample_row_indices = pl.create_tensor([PADDED_ROWS], dtype=pl.INT32)
     _embedded, _prepared_mix, _widths, target_ids = decode_prepare(
         slot_ids, generations, state_tokens, state_meta,

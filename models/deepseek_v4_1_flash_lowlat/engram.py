@@ -29,7 +29,7 @@ import torch
 
 from .comm_mesh import clear_mesh_signals, mesh_local_buffers
 from .config import FLASH as M
-from .config import DECODE_BATCH, DECODE_SEQ, T_DYN, T_PAD, TP_SIZE
+from .config import DECODE_BATCH, DECODE_SEQ, HAS_OUTER_CALENDAR_HASH, T_DYN, T_PAD, TP_SIZE
 from .quant import pack_mx_b_scale, unpack_mx_b_scale
 
 # Dynamic shape variables.
@@ -185,6 +185,8 @@ def copy_engram_rank(
     total_rows: pl.constexpr,
 ):
     """Populate one device shard, including a partial final row tile."""
+    if HAS_OUTER_CALENDAR_HASH:
+        pl.system.set_outer_calendar_hash(0)
     tiles = (total_rows + COPY_ROWS_TILE - 1) // COPY_ROWS_TILE
     workers = pl.min(tiles, pl.system.available_aiv_count())
     with pl.spmd(workers, name_hint="copy_engram_table"):
@@ -1236,6 +1238,8 @@ def hash_test(
     offsets: pl.Tensor[[2, N_HASH_COLS], pl.INT32],
     output: pl.Out[pl.Tensor[[2 * T_PAD, N_HASH_COLS], pl.INT32]],
 ):
+    if HAS_OUTER_CALENDAR_HASH:
+        pl.system.set_outer_calendar_hash(0)
     ids = engram_hash(tokens, history, slots, widths, token_map, multipliers, primes, offsets, 0)
     rows = pl.reshape(ids, [2 * T_PAD, N_HASH_COLS])
     with pl.spmd(2, name_hint="publish_hash"):
@@ -1257,6 +1261,8 @@ def engram_rank(
     output: pl.Out[pl.Tensor[[2, T_PAD, HC_MULT, D], pl.FP32]],
     rank: pl.Scalar[pl.INT32],
 ):
+    if HAS_OUTER_CALENDAR_HASH:
+        pl.system.set_outer_calendar_hash(0)
     ready = pl.system.task_invalid()
     for bank in pl.unroll(2):
         ready = engram(
@@ -1280,6 +1286,8 @@ def engram_rank_fused(
     output: pl.Out[pl.Tensor[[2, T_PAD, HC_MULT, D], pl.FP32]],
     rank: pl.Scalar[pl.INT32],
 ):
+    if HAS_OUTER_CALENDAR_HASH:
+        pl.system.set_outer_calendar_hash(0)
     hidden_rows = pl.reshape(hidden, [T_PAD * HC_MULT, D])
     ready = pl.system.task_invalid()
     for bank in pl.unroll(2):

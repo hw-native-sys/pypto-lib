@@ -18,7 +18,7 @@ if __name__ == "__main__" and not __package__:
 
 import pypto.language as pl
 
-from .config import BLOCK_SIZE, FLASH, T_PAD
+from .config import BLOCK_SIZE, FLASH, HAS_OUTER_CALENDAR_HASH, T_PAD
 
 INDEX_TOPK = FLASH.index_topk
 PAGE = 2048
@@ -363,6 +363,8 @@ if __name__ == "__main__":
         out: pl.Out[pl.Tensor[[16, INDEX_TOPK], pl.INT32]], reference: pl.Out[pl.Tensor[[16, INDEX_TOPK], pl.INT32]],
         query: pl.Out[pl.Tensor[[16, QUERY_WIDTH], pl.BF16]],
     ):
+        if HAS_OUTER_CALENDAR_HASH:
+            pl.system.set_outer_calendar_hash(0)
         active = pl.cast(15, pl.INT32)
         query_topk(payload, scales, weight, scale, cos, sin, scores, lengths, table, requests, 7, active, out, query)
         deepseek_select_attention(scores, lengths, table, requests, reference, active, 128, False)

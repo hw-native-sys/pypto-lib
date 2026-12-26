@@ -22,7 +22,7 @@ import pypto.language.distributed as pld
 from pypto.runtime import pto_isa_include_dir
 
 from .comm_mesh import mesh_local_buffers
-from .config import DSPARK_INCLUDE_DIR
+from .config import DSPARK_INCLUDE_DIR, HAS_OUTER_CALENDAR_HASH
 from .config import FLASH as M
 
 # model config
@@ -1031,6 +1031,8 @@ def sampling_test(
     weights: pl.Out[pl.Tensor[[SAMPLING_TEST_ROWS, VOCAB], pl.FP32]],
     totals: pl.Out[pl.Tensor[[SAMPLING_TEST_ROWS, 8], pl.FP32]],
 ):
+    if HAS_OUTER_CALENDAR_HASH:
+        pl.system.set_outer_calendar_hash(0)
     dspark_rejection_sample(logits, widths, proposals, state, temperatures, top_ks, top_ps, seeds, positions, decisions)
     filtered = pl.create_tensor([SAMPLING_TEST_ROWS, VOCAB], dtype=pl.FP32)
     scratch = pl.create_tensor([SAMPLING_TEST_ROWS, VOCAB], dtype=pl.FP32)

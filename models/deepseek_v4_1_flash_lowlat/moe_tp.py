@@ -29,6 +29,7 @@ from .comm_mesh import (
 from .config import (
     D,
     FLASH,
+    HAS_OUTER_CALENDAR_HASH,
     MOE_INTER_LOCAL,
     ROUTED_INTER_TILE,
     ROUTED_NZ,
@@ -323,6 +324,8 @@ def moe_rank(
     next_sq: pl.Out[pl.Tensor[[1, D // HC_COL_TILE, HC_PARTIAL_STRIDE], pl.FP32]],
     rank: pl.Scalar[pl.INT32],
 ):
+    if HAS_OUTER_CALENDAR_HASH:
+        pl.system.set_outer_calendar_hash(0)
     collapsed = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
     squares = pl.create_tensor([T_PAD, D // HC_COL_TILE, HC_PARTIAL_STRIDE], dtype=pl.FP32)
     output, ids, coeff, count, shared_scales, routed_scales, _ = moe_tp(
