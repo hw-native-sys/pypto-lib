@@ -263,21 +263,25 @@ def prefill_sparse_metadata_bytes(
 
 
 @pl.jit.inline(auto_scope=False)
+def allocate_prefill_index_q(active: pl.Scalar[pl.INT32]):
+    rows = (active + 127) // 128 * 128
+    return pl.create_tensor([rows, INDEX_H * INDEX_DIM], dtype=pl.BF16)
+
+
+@pl.jit.inline(auto_scope=False)
 def project_prefill_index_q(
     qb_payload: pl.Tensor,
     qb_scales: pl.Tensor,
     w_index_q: pl.Tensor,
     w_index_q_scale: pl.Tensor,
+    projected: pl.Tensor,
     active: pl.Scalar[pl.INT32],
 ):
     """Project the shared Q latent once for all query rows."""
-    rows = (active + 127) // 128 * 128
-    projected = pl.create_tensor([rows, INDEX_H * INDEX_DIM], dtype=pl.BF16)
     qb_proj(
         qb_payload, w_index_q, qb_scales, w_index_q_scale, projected, active, INDEX_H * INDEX_DIM, 0,
         128, 256, 128, 32, pl.system.task_invalid(),
     )
-    return projected
 
 
 @pl.jit.inline(auto_scope=False)
@@ -295,7 +299,8 @@ def prefill_index_query(
     positions: pl.Tensor,
 ):
     """Project the shared Q latent and unscaled head weights. The caller chooses the scale layout."""
-    projected = project_prefill_index_q(qb_payload, qb_scales, w_index_q, w_index_q_scale, active)
+    projected = allocate_prefill_index_q(active)
+    project_prefill_index_q(qb_payload, qb_scales, w_index_q, w_index_q_scale, projected, active)
     return pack_prefill_index_q(
         projected, hidden, cosine, sine, w_index_score, query_scale, active, positions,
     )

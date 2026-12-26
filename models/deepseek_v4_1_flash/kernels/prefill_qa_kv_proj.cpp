@@ -8,32 +8,10 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
-#include <pto/pto-inst.hpp>
-#include "intrinsic.h"
-#include "tensor.h"
+#include "prefill_qb.hpp"
 
 namespace qa_prefill {
-using namespace pto;
-using Fp = float8_e4m3_t;
-using Sf = float8_e8m0_t;
-constexpr int D = 5120, QA = 1280, N = QA + 512;
-
-template<int R, int C, TileType Location = TileType::Mat>
-using Nz = Tile<Location, Fp, R, C, BLayout::ColMajor, R, C, SLayout::RowMajor, 512>;
-template<int R, int C, TileType Location, bool Left>
-using Scale = Tile<Location, Sf, R, C, Left ? BLayout::RowMajor : BLayout::ColMajor,
-                   R, C, Left ? SLayout::RowMajor : SLayout::ColMajor, 32>;
-
-template<typename T>
-AICORE inline __gm__ T* tensor_data(__gm__ int64_t* args, int index) {
-    auto* desc = reinterpret_cast<__gm__ Tensor*>(args[index]);
-    return reinterpret_cast<__gm__ T*>(desc->buffer.addr) + desc->start_offset;
-}
-
-struct Weight {
-    __gm__ Fp* values;
-    __gm__ Sf* scales;
-};
+constexpr int D = 5120, N = QA + 512;
 
 template<int M, int TileN, int K, int Preloaded = 0, int Pitch = N, int Spacing = TileN>
 struct Projection {

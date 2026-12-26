@@ -26,10 +26,10 @@ from qkv_proj_rope import (
     PREFILL_QKV_M_TILE, prefill_cp_window_kv, prepare_prefill_main,
 )
 from quant import MX_GROUP
-from input_pack import prepare_window_writers
+from input_pack import standalone_window_writers
 from o_proj import o_proj, retire_prefill_signals
 from hc import MHC_INCLUDES, MHC_SOURCE, golden_prefill_attention_hc, mega_mhc, zero_bf16_padding
-from utils import materialize_kernel_source
+from kernel_source import materialize_kernel_source
 
 
 # model config
@@ -74,7 +74,7 @@ def _bind_mhc_project(layout: str):
     source = materialize_kernel_source(
         f'#define MHC_QKV\n#define MHC_PREFILL_REUSE\n{layout}#include "mhc.cpp"\n',
         *(MHC_SOURCE.parent / name for name in (
-            "mhc.cpp", "qkv.cpp", "prefill_qa_kv_proj.cpp", "prefill_reuse_qkv.hpp",
+            "mhc.cpp", "qkv.cpp", "prefill_qa_kv_proj.cpp", "prefill_qb.hpp", "prefill_reuse_qkv.hpp",
         )),
     )
     return pl.jit.extern(
@@ -237,11 +237,7 @@ def l2_prefill_c1a_reuse(
         )
     positions = rope_row_ids(pl.tensor.dim(kv_rope_cos, 0))
     if USE_STAGE_WRITERS:
-        cache_rows = pl.tensor.dim(window_cache, 0) * pl.tensor.dim(window_cache, 1)
-        writers = pl.create_tensor([1, mhc_rows], dtype=pl.INT32)
-        if active > 0:
-            _writers = prepare_window_writers(kv_write_slots, active, active, cache_rows, writers)
-        reuse_slots = writers[0]
+        reuse_slots = standalone_window_writers(kv_write_slots, active, window_cache)
     else:
         reuse_slots = kv_write_slots
     prefill_c1a_reuse(
@@ -624,16 +620,15 @@ def reuse_projection_bytes(capacity, hc_rows, active):
 
 def prefill_reuse_bytes(specs, args):
     """C1A and C2A Reuse share this kernel and its standalone workspace."""
-    from utils import PrefillAttentionInputs, heap_align, prefill_attention_peak
+    from utils import PrefillAttentionInputs, prefill_attention_peak
 
-    inputs = PrefillAttentionInputs(specs, args, "main_slots", "window_cache")
+    inputs = PrefillAttentionInputs(specs, args, "main_slots")
     writers = 0
     peak = 0
     if CP_SIZE == 1 and USE_STAGE_WRITERS:
-        pages, rows = inputs.by_name["window_cache"].shape[-4:-2]
-        writers = heap_align(inputs.local * 4)
+        writers = inputs.writers
         # The owner table retires before projection. Only the final write slots stay live.
-        peak = writers + heap_align(pages * rows * 4)
+        peak = writers + inputs.owners
     for count, active in inputs.workloads:
         projected = active if CP_SIZE == 1 else inputs.local
         work = prefill_attention_peak(inputs.local, projected, count, full_rows=active)

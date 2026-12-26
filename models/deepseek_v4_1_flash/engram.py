@@ -1894,28 +1894,27 @@ def engram_gather_activations(
     scale_blocks = padded_rows * (N_HASH_COLS // HEADS_PER_TILE)
     activation_scales = pl.create_tensor([scale_blocks, GROUPS_PER_TILE], dtype=pl.FP8E8M0)
     workers = pl.min(scale_blocks // scale_rows, pl.system.available_aiv_count())
-    with pl.spmd(workers, name_hint="engram_lookup_quant") as ready:
+    with pl.spmd(workers, name_hint="engram_lookup_quant"):
         worker = pl.tile.get_block_idx()
         worker_count = pl.tile.get_block_num()
         payload, activation_scales = engram_vector_panels(
             ids, table, payload, activation_scales, panel_sums, mask_zero_rows,
             layer, shard_rows, input_row, tokens, padded_rows, worker, worker_count, scale_rows,
         )
-    return payload, activation_scales, ready
+    return payload, activation_scales
 
 
 @pl.jit.inline(auto_scope=False)
 def _project_gathered_large(
     payload: pl.Tensor,
     activation_scales: pl.Tensor,
-    ready: pl.Scalar[pl.TASK_ID],
     wkv_weight: pl.Tensor,
     wkv_scale: pl.Tensor,
     kv: pl.Tensor,
     tokens: pl.Scalar[pl.INDEX],
 ):
     """Submit the large projection after its lookup completes."""
-    with pl.spmd(pl.system.available_cluster_count(), deps=[ready]) as done:
+    with pl.spmd(pl.system.available_cluster_count()) as done:
         kv = engram_mxfp8_project_large(
             payload, wkv_weight, activation_scales, wkv_scale, kv, tokens, PROJ_M_TILE, 3,
         )
@@ -1937,11 +1936,11 @@ def engram_project_large(
     tokens: pl.Scalar[pl.INDEX],
 ):
     """Project the gathered rows of a single Engram layer in one grid."""
-    payload, activation_scales, ready = engram_gather_activations(
+    payload, activation_scales = engram_gather_activations(
         ids, table, layer, shard_rows, panel_sums, mask_zero_rows,
         input_row, tokens, PROJ_M_TILE, MX_ZZ_ROWS,
     )
-    return _project_gathered_large(payload, activation_scales, ready, wkv_weight, wkv_scale, kv, tokens)
+    return _project_gathered_large(payload, activation_scales, wkv_weight, wkv_scale, kv, tokens)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -1960,10 +1959,10 @@ def engram_project_small(
     stages: pl.constexpr,
 ):
     """Use row-major scales for a short prefill fitting in one M tile."""
-    payload, activation_scales, ready = engram_gather_activations(
+    payload, activation_scales = engram_gather_activations(
         ids, table, layer, shard_rows, panel_sums, True, input_row, tokens, row_tile, 1,
     )
-    with pl.spmd(pl.system.available_cluster_count(), deps=[ready]):
+    with pl.spmd(pl.system.available_cluster_count()):
         kv = engram_mxfp8_project(
             payload, wkv_weight, activation_scales, wkv_scale, kv, 0, tokens, row_tile, stages,
         )
@@ -2066,6 +2065,139 @@ def engram_dual_project(
 
 
 @pl.jit.inline(auto_scope=False)
+def _gather_native_panels(
+    ids: pl.Tensor, table: pl.Tensor, table_scales: pl.Tensor, payload: pl.Tensor, scales: pl.Tensor,
+    layer: pl.constexpr, tokens: pl.Scalar[pl.INDEX], m: pl.constexpr,
+    chunks: pl.constexpr, chunk: pl.Scalar[pl.INDEX],
+    worker: pl.Scalar[pl.INDEX], workers: pl.Scalar[pl.INDEX],
+):
+    """Gather one K chunk from a single layer. Invalid and padded heads stay zero."""
+    first_id = layer * (pl.tensor.dim(ids, 0) // 2)
+    chunk_heads = N_HASH_COLS // chunks
+    tiles_per_row = chunk_heads // HEADS_PER_TILE
+    for work in pl.range(worker, m * tiles_per_row, workers):
+        row = work // tiles_per_row
+        tile = work % tiles_per_row
+        first_head = chunk * chunk_heads + tile * HEADS_PER_TILE
+        raw = pl.tile.full([HEADS_PER_TILE, HEAD_DIM], dtype=pl.UINT8, value=0)
+        codes = pl.tile.full([HEADS_PER_TILE, MX_GROUP], dtype=pl.UINT8, value=0)
+        if row < tokens:
+            base = first_id + row * N_HASH_COLS + first_head
+            for head in pl.unroll(HEADS_PER_TILE):
+                idx = pl.read(ids, [base + head, 0])
+                if idx >= 0:
+                    table_row = pl.cast(idx, pl.INDEX)
+                    values = pl.load(table, [table_row, 0], [1, HEAD_DIM])
+                    exponents = pl.load(table_scales, [table_row, 0], [1, MX_GROUP], valid_shape=[1, HEAD_DIM // MX_GROUP])
+                    raw = pl.tile.assemble(raw, values, [head, 0])
+                    codes = pl.tile.assemble(codes, exponents, [head, 0])
+        packed, scale_row = _pack_table_panel(raw, codes)
+        payload = pl.store(packed, [layer * m + row, first_head * HEAD_DIM], payload)
+        scales = pl.store(scale_row, [chunk * m + row, tile * GROUPS_PER_TILE], scales)
+    return payload, scales
+
+
+@pl.jit.incore(level=pl.Level.AIV)
+def _native_lookup_aiv(
+    ids: pl.Tensor,
+    table: pl.Tensor,
+    table_scales: pl.Tensor,
+    table_layer14: pl.Tensor, table_scales_layer14: pl.Tensor,
+    payload_both: pl.InOut[pl.Tensor],
+    scales_l0: pl.InOut[pl.Tensor],
+    scales_l1: pl.InOut[pl.Tensor],
+    tokens: pl.Scalar[pl.INDEX],
+    m: pl.constexpr,
+    k_chunks_l0: pl.constexpr,
+    k_chunks_l1: pl.constexpr,
+):
+    """Publish the two native table panels in the order expected by the shared projection."""
+    pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
+    worker = pl.tile.get_block_idx()
+    workers = pl.tile.get_block_num()
+    lane = pl.tile.get_subblock_idx()
+    vector_worker = worker * 2 + lane
+    vector_workers = workers * 2
+    for chunk in pl.unroll(k_chunks_l0):
+        payload_both, scales_l0 = _gather_native_panels(
+            ids, table, table_scales, payload_both, scales_l0,
+            0, tokens, m, k_chunks_l0, chunk, vector_worker, vector_workers,
+        )
+        pl.system.syncall(core_type=pl.KernelType.AIV)
+        pl.system.set_intra_block(pl.cast(chunk, pl.INT32), pipe=pl.PipeType.MTE3)
+    for chunk in pl.unroll(k_chunks_l1):
+        payload_both, scales_l1 = _gather_native_panels(
+            ids, table_layer14, table_scales_layer14, payload_both, scales_l1,
+            1, tokens, m, k_chunks_l1, chunk, vector_worker, vector_workers,
+        )
+        pl.system.syncall(core_type=pl.KernelType.AIV)
+        pl.system.set_intra_block(pl.cast(k_chunks_l0 + chunk, pl.INT32), pipe=pl.PipeType.MTE3)
+    return payload_both, scales_l0, scales_l1
+
+
+@pl.jit.incore(level=pl.Level.CORE_GROUP)
+def _native_mix_group(
+    ids: pl.Tensor,
+    table: pl.Tensor,
+    table_scales: pl.Tensor,
+    table_layer14: pl.Tensor, table_scales_layer14: pl.Tensor,
+    wkv: pl.Tensor,
+    wkv_scale: pl.Tensor,
+    payload_both: pl.InOut[pl.Tensor],
+    scales_l0: pl.InOut[pl.Tensor],
+    scales_l1: pl.InOut[pl.Tensor],
+    kv0: pl.InOut[pl.Tensor],
+    kv1: pl.InOut[pl.Tensor],
+    rows: pl.Scalar[pl.INDEX],
+    m: pl.constexpr,
+    k_chunks_l0: pl.constexpr,
+    k_chunks_l1: pl.constexpr,
+):
+    payload_both, scales_l0, scales_l1 = _native_lookup_aiv(
+        ids, table, table_scales, table_layer14, table_scales_layer14,
+        payload_both, scales_l0, scales_l1,
+        rows, m, k_chunks_l0, k_chunks_l1,
+    )
+    kv0, kv1 = engram_mxfp8_project_dual_chunk_outer_aic(
+        payload_both, scales_l0, scales_l1, wkv, wkv_scale, kv0, kv1,
+        0, rows, m, 4, k_chunks_l0, k_chunks_l1, 2,
+    )
+    return payload_both, scales_l0, scales_l1, kv0, kv1
+
+
+@pl.jit.inline(auto_scope=False)
+def _native_project_tile(
+    ids: pl.Tensor, payload: pl.Tensor, scales: pl.Tensor, payload14: pl.Tensor, scales14: pl.Tensor,
+    wkv: pl.Tensor, wkv_scale: pl.Tensor, kv0: pl.Tensor, kv1: pl.Tensor,
+    tokens: pl.Scalar[pl.INDEX], m: pl.constexpr, chunks0: pl.constexpr, chunks1: pl.constexpr,
+):
+    workers = pl.system.available_cluster_count()
+    values = pl.create_tensor([2 * m, ENGRAM_K], dtype=pl.FP8E4M3FN)
+    codes0 = pl.create_tensor([chunks0 * m, ENGRAM_K // MX_GROUP // chunks0], dtype=pl.FP8E8M0)
+    codes1 = pl.create_tensor([chunks1 * m, ENGRAM_K // MX_GROUP // chunks1], dtype=pl.FP8E8M0)
+    with pl.spmd(workers, sync_start=True, name_hint="engram_native") as done:
+        _native_mix_group(
+            ids, payload, scales, payload14, scales14, wkv, wkv_scale, values, codes0, codes1,
+            kv0, kv1, tokens, m, chunks0, chunks1,
+        )
+    return done
+
+
+@pl.jit.inline(auto_scope=False)
+def engram_native_project(
+    ids: pl.Tensor, payload: pl.Tensor, scales: pl.Tensor, payload14: pl.Tensor, scales14: pl.Tensor,
+    wkv: pl.Tensor, wkv_scale: pl.Tensor, kv0: pl.Tensor, kv1: pl.Tensor, tokens: pl.Scalar[pl.INDEX],
+):
+    """Project both native tables for the 16 x 4 rank kernel using the shared AIC implementation."""
+    weights = pl.reshape(wkv, [ENGRAM_K, 2 * ENGRAM_WEIGHT_N])
+    codes = pl.reshape(wkv_scale, [ENGRAM_K // 32, 2 * ENGRAM_WEIGHT_N])
+    done = _native_project_tile(
+        ids, payload, scales, payload14, scales14, weights, codes, kv0, kv1, tokens, 64, 3, 3,
+    )
+    return done
+
+
+@pl.jit.inline(auto_scope=False)
 def engram_gate_apply(
     kv: pl.Tensor,
     weight: pl.Tensor[[HC_MULT, D], pl.FP32],
@@ -2091,10 +2223,10 @@ def _lookup_prime_tile(
     rows: pl.Scalar[pl.INDEX],
 ):
     sums = pl.create_tensor([rows, ROW_SUMS], dtype=pl.FP32)
-    payload, scales, ready = engram_gather_activations(
+    payload, scales = engram_gather_activations(
         ids, table, layer, shard_rows, sums, True, start, rows, PROJ_M_TILE, MX_ZZ_ROWS,
     )
-    return payload, scales, sums, ready
+    return payload, scales, sums
 
 
 @pl.jit.inline(auto_scope=False)
@@ -2125,28 +2257,28 @@ def _prime_engram_tiles(
     start3, rows3 = _prefill_block_bounds(3, active_rows)
     start4, rows4 = _prefill_block_bounds(4, active_rows)
 
-    payload0, scales0, sums0, ready0 = _lookup_prime_tile(ids, table, layer, shard_rows, start0, rows0)
+    payload0, scales0, sums0 = _lookup_prime_tile(ids, table, layer, shard_rows, start0, rows0)
     kv0 = pl.create_tensor([rows0, KV_OUT], dtype=pl.BF16)
-    kv0, _ = _project_gathered_large(payload0, scales0, ready0, wkv_weight, wkv_scale, kv0, rows0)
-    payload1, scales1, sums1, ready1 = _lookup_prime_tile(ids, table, layer, shard_rows, start1, rows1)
+    kv0, _ = _project_gathered_large(payload0, scales0, wkv_weight, wkv_scale, kv0, rows0)
+    payload1, scales1, sums1 = _lookup_prime_tile(ids, table, layer, shard_rows, start1, rows1)
     kv1 = pl.create_tensor([rows1, KV_OUT], dtype=pl.BF16)
-    kv1, _ = _project_gathered_large(payload1, scales1, ready1, wkv_weight, wkv_scale, kv1, rows1)
+    kv1, _ = _project_gathered_large(payload1, scales1, wkv_weight, wkv_scale, kv1, rows1)
 
     # Give the AIVs the remaining lookups before submitting the first gates.
-    payload2, scales2, sums2, ready2 = _lookup_prime_tile(ids, table, layer, shard_rows, start2, rows2)
-    payload3, scales3, sums3, ready3 = _lookup_prime_tile(ids, table, layer, shard_rows, start3, rows3)
-    payload4, scales4, sums4, ready4 = _lookup_prime_tile(ids, table, layer, shard_rows, start4, rows4)
+    payload2, scales2, sums2 = _lookup_prime_tile(ids, table, layer, shard_rows, start2, rows2)
+    payload3, scales3, sums3 = _lookup_prime_tile(ids, table, layer, shard_rows, start3, rows3)
+    payload4, scales4, sums4 = _lookup_prime_tile(ids, table, layer, shard_rows, start4, rows4)
 
     out = _engram_gate_masked(kv0, weight, x, out, sums0, start0, rows0)
     out = _engram_gate_masked(kv1, weight, x, out, sums1, start1, rows1)
     kv2 = pl.create_tensor([rows2, KV_OUT], dtype=pl.BF16)
-    kv2, _ = _project_gathered_large(payload2, scales2, ready2, wkv_weight, wkv_scale, kv2, rows2)
+    kv2, _ = _project_gathered_large(payload2, scales2, wkv_weight, wkv_scale, kv2, rows2)
     out = _engram_gate_masked(kv2, weight, x, out, sums2, start2, rows2)
     kv3 = pl.create_tensor([rows3, KV_OUT], dtype=pl.BF16)
-    kv3, _ = _project_gathered_large(payload3, scales3, ready3, wkv_weight, wkv_scale, kv3, rows3)
+    kv3, _ = _project_gathered_large(payload3, scales3, wkv_weight, wkv_scale, kv3, rows3)
     out = _engram_gate_masked(kv3, weight, x, out, sums3, start3, rows3)
     kv4 = pl.create_tensor([rows4, KV_OUT], dtype=pl.BF16)
-    kv4, _ = _project_gathered_large(payload4, scales4, ready4, wkv_weight, wkv_scale, kv4, rows4)
+    kv4, _ = _project_gathered_large(payload4, scales4, wkv_weight, wkv_scale, kv4, rows4)
     return _engram_gate_masked(kv4, weight, x, out, sums4, start4, rows4)
 
 

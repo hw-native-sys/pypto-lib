@@ -551,7 +551,7 @@ def dspark_query(
                     moe_indices, ffn_input, moe_weights, moe_output,
                     layer_routed_w1, layer_routed_w1_scale, layer_routed_w3, layer_routed_w3_scale, layer_routed_w2, layer_routed_w2_scale,
                     layer_shared_w1, layer_shared_w1_scale, layer_shared_w3, layer_shared_w3_scale, layer_shared_w2, layer_shared_w2_scale,
-                    moe_workspace, DRAFT_TOKEN, prepared_input=True,
+                    moe_workspace, DRAFT_TOKEN, prepared_input=True, native_w13_layer=0,
                 )
     if DRAFT_TOKEN > 0:
         hc_post(

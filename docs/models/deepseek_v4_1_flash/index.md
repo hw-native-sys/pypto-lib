@@ -208,6 +208,49 @@ Recompile when changing lookup backing, `--engram-parallel-size`, or
 (`engram_scales` + `engram_payload`) Engram ABI.
 Lookup IDs are relative to each contiguous Engram group when grouping is enabled.
 
+### DSpark rank kernel on A5
+
+The `l2_decode_fwd_dspark_kernel` entry shares decoding and sampling with
+`l2_decode_fwd_dspark`. It accepts scalar counts for the local rank and the two
+complete Engram tables for layers 1 and 14. Its configuration is EP8, CP1,
+LM-head TP1, 16 request slots, four rows per slot and three draft layers.
+PROGRAM reads the count vectors on the host and passes each rank's live
+attention and MoE token counts to L2. The TP1 KERNEL accepts these counts
+directly. Both use fixed launch capacities. PROGRAM retains its sharded
+Engram windows. Both L2 entries disable EPLB and forced acceptance.
+
+Prepare the HBG kernel on the host in an environment with PyPTO, Simpler,
+PTOAS and the A5 toolchain. Run each specialization in a fresh process from
+the repository root.
+
+```bash
+recipe=.github/scripts/deepseek-v4-flash-dspark-vllm-kernel
+export PYTHONPATH="$PWD/models/deepseek_v4_1_flash:$PWD${PYTHONPATH:+:$PYTHONPATH}"
+python "$recipe/prepare_v41.py" --output build/banked
+python "$recipe/prepare_v41.py" --output build/native --routed-w13-layout native_w13
+```
+
+The default `banked` layout passes W1 and W3 as matrices.
+Use it for compilation and reference loading through PyPTO only. The A5
+vLLM worker requires `--routed-w13-layout native_w13` and the pinned
+manifest digest. Only
+`native_w13` accepts two local read-only UINT8 descriptor tables of shape
+`[1920, 1, 128]`. The first row in each 48-row layer stores four 64-bit
+words. They hold the projection address, the tag `0x4453504b57313300`
+plus the projection number (1 or 3), the layer extent in bytes, and the
+zero-based layer number. The two addresses refer to a single contiguous
+MXFP4 format-50 allocation with 48 local experts. W3 starts 36,864 bytes
+after W1. Bind these tables in the owning process and keep the allocations
+alive through the last replay. W2, scales, shared experts and draft experts
+keep their matrix layouts.
+
+The command writes `decode/kernel.json` below the output directory and
+prints the manifest SHA-256. Keep this digest separately and verify it
+before loading a graph. Device addresses are never part of the artifact.
+
+For layer-local Engram projections, a negative head ID contributes zero
+without reading either table.
+
 ## Vision
 
 The [vision encoder](../../../models/deepseek_v4_1_flash/vision.py) is a BF16 ViT

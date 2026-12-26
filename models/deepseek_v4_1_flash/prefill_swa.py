@@ -20,6 +20,7 @@ from config import (
     CP_SIZE, PREFILL_ATTN_RANKS, PREFILL_MAX_TOKENS, WINDOW_CACHE_BYTES,
 )
 from flashmla import prefill_mla
+from input_pack import standalone_window_writers
 from rope_tables import rope_row_ids
 from qkv_proj_rope import (
     NATIVE_CORES,
@@ -75,7 +76,7 @@ def prefill_swa(
     # Token metadata and cache.
     kv_rope_cos: pl.Tensor,
     kv_rope_sin: pl.Tensor,
-    kv_write_slots: pl.Tensor[[T_DYN], pl.INT64],
+    kv_write_slots: pl.Tensor[[T_DYN], pl.INT32],
     kv_token_count: pl.Scalar[pl.INT32],
     window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
     # Outputs.
@@ -194,12 +195,13 @@ def l2_prefill_swa(
         mhc_payload, mhc_scales,
     )
     rope_positions = rope_row_ids(pl.tensor.dim(kv_rope_cos, 0))
+    writers = standalone_window_writers(kv_write_slots, active_tokens, window_cache)
     prefill_swa(
         wq_a, wq_a_scale, wq_norm, wq_b, wq_b_scale,
         wkv, wkv_scale, wkv_norm, attn_sink,
         wo_a, wo_a_scale, wo_b, wo_b_scale,
         history_slots, kv_work, q_window_indices,
-        kv_rope_cos, kv_rope_sin, kv_write_slots, active_tokens, window_cache,
+        kv_rope_cos, kv_rope_sin, writers, active_tokens, window_cache,
         kv_hidden, output,
         mhc_payload=mhc_payload, mhc_scales=mhc_scales,
         rope_positions=rope_positions,
@@ -796,7 +798,7 @@ def prefill_swa_ring_heap(specs, args):
     peak = 0
     for count, active in inputs.workloads:
         work = prefill_attention_peak(inputs.local, inputs.local, count, full_rows=active)
-        peak = max(peak, inputs.entry + work)
+        peak = max(peak, inputs.entry + inputs.writers + inputs.owners + work)
     return prefill_ring_heap(peak)
 
 
@@ -809,7 +811,7 @@ if __name__ == "__main__":
     from quant import packed_cache_compare
     from pypto.ir import DistributedConfig
 
-    from utils import parse_prefill_groups
+    from utils import check_prefill_heaps, parse_prefill_groups
 
     parser = argparse.ArgumentParser(description="DeepSeek V4.1 prefill SWA")
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a5"], default="a5")
@@ -840,7 +842,22 @@ if __name__ == "__main__":
             parser.error("dp-tokens must contain one count per DP group, each in [0, tokens]")
     torch.set_num_threads(8)
     entry = l3_prefill_swa if CP_SIZE == 1 else l3_prefill_swa_cp
-    specs = build_swa_specs(args, entry)
+    config = dict(
+        backend_type=args.backend_type,
+        execution_mode=args.execution_mode,
+        distributed_config=DistributedConfig(device_ids=devices, num_sub_workers=0),
+        enable_chip_swimlane=args.enable_chip_swimlane,
+        enable_dep_gen=args.enable_dep_gen,
+    )
+
+    def launch(case):
+        specs = build_swa_specs(case, entry)
+        return specs, dict(config, ring_heap=prefill_swa_ring_heap(specs, case))
+
+    check_prefill_heaps(args, launch, (
+        (10496, [10463], 0, (1,) * 4), (10496, [10464], 0, (2,) * 4),
+    ))
+    specs, config = launch(args)
     result = run(
         a5_default_runtime="host_build_graph",
         fn=entry,
@@ -849,14 +866,7 @@ if __name__ == "__main__":
         compile_only=args.compile_only,
         save_data=args.save_data,
         golden_data=args.golden_data,
-        config=dict(
-            backend_type=args.backend_type,
-            execution_mode=args.execution_mode,
-            distributed_config=DistributedConfig(device_ids=devices, num_sub_workers=0),
-            enable_chip_swimlane=args.enable_chip_swimlane,
-            enable_dep_gen=args.enable_dep_gen,
-            ring_heap=prefill_swa_ring_heap(specs, args),
-        ),
+        config=config,
         compare_fn={
             "next_pre_mix": ratio_allclose(atol=2.5e-5, rtol=5e-3),
             "next_post_mix": ratio_allclose(atol=2.5e-5, rtol=5e-3),

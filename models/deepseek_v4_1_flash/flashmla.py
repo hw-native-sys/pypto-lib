@@ -22,7 +22,7 @@ from config import (
     WINDOW_CACHE_BYTES,
 )
 from quant import MX_GROUP
-from utils import materialize_kernel_source
+from kernel_source import materialize_kernel_source
 
 LOCAL_H, HEAD_DIM = FLASH.num_attention_heads, FLASH.head_dim
 WIDTH = LOCAL_H * HEAD_DIM
