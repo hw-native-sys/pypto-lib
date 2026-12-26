@@ -85,6 +85,9 @@ FDM_CLUSTERS = 24
 FDM_MAX_OWNED = min(64, (DECODE_CAPACITY + TP_SIZE - 1) // TP_SIZE)
 FDM_GATE_CAP = 16 if FDM_MAX_OWNED <= 16 else (32 if FDM_MAX_OWNED <= 32 else 64)
 
+# Gate clears the full padded route panel. The EP kernel consumes only the compact owner prefix.
+FDM_ROUTE_ROWS = FDM_GATE_CAP if TP_SIZE == 2 else FDM_MAX_OWNED
+
 # Reuse recv_meta as the symmetric FusedDeepMoE workspace (32 KiB rows; layout owned by kernels/fuseddeepmoe.cpp).
 _FDM_ROW_KIB = 32
 _FDM_WORDS_PER_KIB = 1024 // 4
@@ -148,17 +151,19 @@ FDM_SEND_DONE_WORDS = (N_LOCAL_EXPERTS + 1) * N_LOCAL_EXPERTS * 8
 
 @pl.jit.inline(auto_scope=False)
 def _prepare_fdm_gate(
-    source: pl.Tensor, norm_weight: pl.Tensor, x: pl.Tensor, gate_x: pl.Tensor, local_tokens: pl.Scalar[pl.INDEX],
+    source: pl.Tensor, norm_weight: pl.Tensor, x: pl.Tensor, gate_x: pl.Tensor,
+    local_tokens: pl.Scalar[pl.INDEX], tp_rank: pl.Scalar[pl.INT32],
 ):
-    """TP1 owns every row. Feed the same rounded BF16 values to FusedMoE and the FP32 gate."""
+    """Normalize TP1 and TP2 owner rows and share the rounded BF16 input with the FP32 gate."""
     weight = pl.reshape(norm_weight, [1, D])
     workers = pl.min(FDM_GATE_CAP, pl.system.available_aiv_count())
     with pl.spmd(workers, name_hint="fdm_gate_cast", allow_early_resolve=True):
         worker = pl.tile.get_block_idx()
         for row in pl.range(worker, FDM_GATE_CAP, workers):
             if row < local_tokens:
-                if TP_SIZE == 1:
-                    value = _decode_rms_norm_owner_tile(source, weight, pl.cast(row, pl.INT32))
+                if TP_SIZE <= 2:
+                    owner = pl.cast(row, pl.INT32) * TP_SIZE + tp_rank
+                    value = _decode_rms_norm_owner_tile(source, weight, owner)
                     pl.tile.store(value, [row, 0], x)
                 else:
                     value = pl.tile.load(x, [row, 0], [1, D])
@@ -306,14 +311,14 @@ def _fused_moe_sublayer(
     # Bound local_tokens <= FDM_MAX_OWNED before route packing; fuseddeepmoe traps on out-of-range counts.
     # Idle ranks (local_tokens == 0) still enter fuseddeepmoe so EP parity and barriers stay in lockstep.
     local_tokens = _local_token_count(num_tokens, tp_rank)
-    route_ids = pl.create_tensor([FDM_MAX_OWNED, TOPK], dtype=pl.INT32)
-    route_weights = pl.create_tensor([FDM_MAX_OWNED, TOPK], dtype=pl.FP32)
+    route_ids = pl.create_tensor([FDM_ROUTE_ROWS, TOPK], dtype=pl.INT32)
+    route_weights = pl.create_tensor([FDM_ROUTE_ROWS, TOPK], dtype=pl.FP32)
     if local_tokens > 0 and local_tokens <= FDM_MAX_OWNED:
-        if TP_SIZE != 1:
+        if TP_SIZE > 2:
             _decode_ffn_owner_norm(ffn_input, ffn_norm_weight, local_ffn_normed, num_tokens, tp_rank, local_tokens)
         gate_x = pl.create_tensor([FDM_GATE_CAP, D], dtype=pl.FP32)
-        _prepare_fdm_gate(ffn_input, ffn_norm_weight, local_ffn_normed, gate_x, local_tokens)
-        if TP_SIZE == 1 and FDM_MAX_OWNED == FDM_GATE_CAP:
+        _prepare_fdm_gate(ffn_input, ffn_norm_weight, local_ffn_normed, gate_x, local_tokens, tp_rank)
+        if TP_SIZE <= 2 and FDM_ROUTE_ROWS == FDM_GATE_CAP:
             gate_from_fp32(gate_x, gate_weight, correction_bias, local_tokens, route_ids, route_weights,
                            FDM_GATE_CAP, decode=True, n_experts=N_EXPERTS, top_k=TOPK)
         else:
