@@ -543,3 +543,42 @@ def test_cumulative_delivery_marks_all_tokens_in_a_step(monkeypatch):
         [1, 2, 3, 4], [4, 5, 5, 9], "length", 10, 10,
     )
     assert requests == [("9", {"prompt_token_ids": [2, 3, 4]}, None)]
+
+
+def test_smoke_records_native_match_only_after_validation(tmp_path):
+    import json
+
+    from smoke_v41 import _save_report
+
+    ranks = [dict(rank=i, generation=1, accepted_counts=[1], delivered_ids=[2]) for i in range(8)]
+    result = dict(token_ids=[1, 2], prompt_token_ids=[3], finish_reason="length", ranks=ranks)
+    report = dict(results=[result])
+    args = SimpleNamespace(output=tmp_path / "run.json", reference=None, native=False, max_tokens=2, checkpoint="same")
+    _save_report(report, args)
+    assert json.loads(args.output.read_text())["native_match"] is None
+    args.reference = tmp_path / "native.json"
+    control = dict(worker="auto", mode="native", checkpoint="same", results=[result])
+    args.reference.write_text(json.dumps(control))
+    _save_report(report, args)
+    assert json.loads(args.output.read_text())["native_match"] is True
+    result["token_ids"][0] = 9
+    with pytest.raises(ValueError, match="token 0 differs"):
+        _save_report(report, args)
+    saved = json.loads(args.output.read_text())
+    assert saved["native_match"] is False
+    assert saved["results"][0]["token_ids"] == [9, 2]
+
+
+def test_smoke_rejects_overwriting_the_reference(tmp_path, monkeypatch):
+    import sys
+
+    from smoke_v41 import _arguments
+
+    path = str(tmp_path / "native.json")
+    monkeypatch.setattr(sys, "argv", [
+        "smoke_v41.py", "--model", str(tmp_path), "--prompt", "unused", "--decode", str(tmp_path),
+        "--sha256", "a" * 64, "--reference", path, "--output", path,
+    ])
+    with pytest.raises(SystemExit) as exc:
+        _arguments()
+    assert exc.value.code == 2

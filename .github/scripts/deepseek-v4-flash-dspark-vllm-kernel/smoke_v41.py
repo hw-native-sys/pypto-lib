@@ -40,6 +40,11 @@ def _arguments():
     args = parser.parse_args()
     if args.repeat < 1 or args.kv_bytes <= 0:
         parser.error("Expected positive --repeat and --kv-bytes")
+    if args.reference and (
+        args.output.resolve() == args.reference.resolve()
+        or (args.output.exists() and args.reference.exists() and args.output.samefile(args.reference))
+    ):
+        parser.error("--output must not overwrite --reference")
     if args.native:
         if args.eager or args.allow_requantize or args.sha256:
             parser.error("PyPTO graph options require --decode")
@@ -191,6 +196,18 @@ def _versions():
     return versions
 
 
+def _save_report(report, args):
+    # Keep failed runs for diagnosis without treating them as timing controls.
+    report["native_match"] = False if args.reference else None
+    try:
+        _check(report["results"], args)
+        if args.reference:
+            report["native_match"] = True
+    finally:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(report, indent=2) + "\n")
+
+
 def main():
     args, prompts = _arguments()
     from vllm.distributed import get_dp_group
@@ -214,9 +231,7 @@ def main():
             "mode": "native" if args.native else os.environ["DSPARK_V41_MODE"],
             "results": results, "versions": _versions(), "init_seconds": ready, "kv_bytes": args.kv_bytes,
         }
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(report, indent=2) + "\n")
-        _check(results, args)
+        _save_report(report, args)
 
 
 if __name__ == "__main__":
