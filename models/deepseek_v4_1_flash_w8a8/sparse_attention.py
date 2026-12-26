@@ -619,19 +619,7 @@ def gather_window_batched(
                         payload = pl.tile.gather_row(payload, flat, [lane, 0], [physical, 0], [1, HEAD_DIM])
                         factor_tile = pl.tile.gather_row(factor_tile, factors, [lane, 0], [physical, 0], [1, SWA_GROUPS])
                 half_fixed = pl.reshape(payload, [SWA_SELECTED_GATHER_TILE, HEAD_DIM])
-                half_raw = pl.reinterpret_view(half_fixed, pl.INT8)
-                half_code = pl.cast(pl.cast(half_raw, pl.FP16), pl.INT16, mode="rint")
-                half_magnitude = pl.ands(half_code, 127)
-                half_fields = pl.shls(half_magnitude, 7)
-                half_normal_bits = pl.add(half_fields, 8192)
-                half_normal = pl.reinterpret_view(half_normal_bits, pl.FP16)
-                half_threshold = pl.const(0.015625, pl.FP16)
-                half_correction = pl.sub(pl.minimum(half_normal, half_threshold), half_threshold)
-                half_absolute = pl.add(half_normal, half_correction)
-                half_sign = pl.shls(pl.ands(half_code, 128), 8)
-                half_bits = pl.or_(half_sign, pl.reinterpret_view(half_absolute, pl.INT16))
-                half_signed = pl.reinterpret_view(half_bits, pl.FP16)
-                half_wide = pl.cast(half_signed, pl.FP32)
+                half_wide = pl.cast(_decode_window_fp8(half_fixed), pl.FP32)
                 fp8_bf16 = pl.cast(half_wide, pl.BF16, mode="rint")
                 value = pl.reshape(pl.cast(fp8_bf16, pl.FP32), [SWA_SELECTED_GATHER_TILE * SWA_GROUPS, 32])
                 factor = pl.reshape(pl.cast(factor_tile, pl.FP32), [SWA_SELECTED_GATHER_TILE * SWA_GROUPS, 1])
@@ -954,7 +942,7 @@ def attention_tile(
 @pl.jit.inline(auto_scope=False)
 def _attend_vector_rows(
     query: pl.Tensor[[T_DYN, LOCAL_H * HEAD_DIM], pl.BF16],
-    keys: pl.Tensor[[SWA_KEY_ROWS, HEAD_DIM], pl.BF16],
+    selected: pl.Tensor[[T_DYN, SWA_WINDOW, HEAD_DIM], pl.BF16],
     indices: pl.Tensor[[T_DYN, SWA_WINDOW], pl.INT32],
     sink: pl.Tensor[[LOCAL_H], pl.FP32],
     output: pl.Tensor[[T_DYN, LOCAL_H * HEAD_DIM], pl.BF16],
@@ -962,7 +950,9 @@ def _attend_vector_rows(
     ready: pl.Scalar[pl.TASK_ID],
 ):
     """Split head rows across two AIVs per full Cube tile."""
-    query_rows = pl.tensor.dim(query, 0) * LOCAL_H
+    tokens = pl.tensor.dim(query, 0)
+    keys = pl.reshape(selected, [tokens * SWA_WINDOW, HEAD_DIM])
+    query_rows = tokens * LOCAL_H
     qflat = pl.reshape(query, [query_rows, HEAD_DIM])
     oflat = pl.reshape(output, [query_rows, HEAD_DIM])
     sink_row = pl.reshape(sink, [1, LOCAL_H])
@@ -997,15 +987,15 @@ def _attend_vector_rows(
                 valid = pl.minimum(pl.maximum(valid, 0.0), 1.0)
                 penalty = pl.mul(pl.sub(valid, 1.0), 1e30)
                 scores = pl.col_expand_add(scores, penalty)
-                score_maximum = pl.row_max(scores, tmp_tile=reduction)
-                score_maximum = pl.reshape(score_maximum, [1, SWA_HEAD_TILE // 2])
+                score_maximum_column = pl.row_max(scores, tmp_tile=reduction)
+                score_maximum = pl.reshape(score_maximum_column, [1, SWA_HEAD_TILE // 2])
                 maximum = pl.maximum(sinks, score_maximum)
                 sink_weight = pl.exp(pl.sub(sinks, maximum))
                 maximum_column = pl.reshape(maximum, [SWA_HEAD_TILE // 2, 1])
                 centered = pl.row_expand_sub(scores, maximum_column)
                 probabilities = pl.col_expand_mul(pl.exp(centered), valid)
-                probability_sum = pl.row_sum(probabilities, tmp_tile=reduction)
-                probability_sum = pl.reshape(probability_sum, [1, SWA_HEAD_TILE // 2])
+                probability_sum_column = pl.row_sum(probabilities, tmp_tile=reduction)
+                probability_sum = pl.reshape(probability_sum_column, [1, SWA_HEAD_TILE // 2])
                 denominator = pl.add(sink_weight, probability_sum)
                 rounded = pl.cast(probabilities, pl.BF16, mode="rint")
                 weights = pl.aic_gather(rounded)
@@ -1028,7 +1018,7 @@ def _attend_vector_rows(
 @pl.jit.inline(auto_scope=False)
 def attend_window_tiled(
     query: pl.Tensor[[T_DYN, LOCAL_H * HEAD_DIM], pl.BF16],
-    keys: pl.Tensor[[SWA_KEY_ROWS, HEAD_DIM], pl.BF16],
+    source: pl.Tensor,
     indices: pl.Tensor[[T_DYN, SWA_WINDOW], pl.INT32],
     sink: pl.Tensor[[LOCAL_H], pl.FP32],
     output: pl.Tensor[[T_DYN, LOCAL_H * HEAD_DIM], pl.BF16],
@@ -1039,6 +1029,10 @@ def attend_window_tiled(
 ):
     """Attend SWA keys in logical order with FP32 score accumulation."""
     tokens = pl.tensor.dim(query, 0)
+    if use_offsets:
+        keys = source
+    else:
+        keys = pl.reshape(source, [tokens * SWA_WINDOW, HEAD_DIM])
     qflat = pl.reshape(query, [tokens * LOCAL_H, HEAD_DIM])
     oflat = pl.reshape(output, [tokens * LOCAL_H, HEAD_DIM])
     sink_row = pl.reshape(sink, [1, LOCAL_H])
@@ -1255,6 +1249,26 @@ def _load_swa_run(
 
 
 @pl.jit.inline(auto_scope=False)
+def _attend_gathered_window(
+    query: pl.Tensor[[T_DYN, LOCAL_H * HEAD_DIM], pl.BF16],
+    selected: pl.Tensor[[T_DYN, SWA_WINDOW, HEAD_DIM], pl.BF16],
+    indices: pl.Tensor[[T_DYN, SWA_WINDOW], pl.INT32],
+    sink: pl.Tensor[[LOCAL_H], pl.FP32],
+    output: pl.Tensor[[T_DYN, LOCAL_H * HEAD_DIM], pl.BF16],
+    num_tokens: pl.Scalar[pl.INT32],
+    ready: pl.Scalar[pl.TASK_ID],
+):
+    """Split gathered head rows when each scheduled cluster has two AIVs."""
+    tasks = num_tokens * (LOCAL_H // SWA_HEAD_TILE)
+    scheduled = pl.min(pl.min(tasks, SWA_WORKER_TILE), pl.system.available_cluster_count())
+    if scheduled > 0 and scheduled <= pl.system.available_aiv_count() // 2:
+        attention_done = _attend_vector_rows(query, selected, indices, sink, output, num_tokens, ready)
+    else:
+        attention_done = attend_window_tiled(query, selected, indices, sink, output, num_tokens, ready, indices, False)
+    return attention_done
+
+
+@pl.jit.inline(auto_scope=False)
 def attend_shared_cache(
     query: pl.Tensor[[T_DYN, LOCAL_H * HEAD_DIM], pl.BF16],
     decoded_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, HEAD_DIM], pl.BF16],
@@ -1285,7 +1299,7 @@ def attend_shared_cache(
             values = _load_swa_run(decoded, zero_row, indices, token, column, run)
             destination = token * SWA_WINDOW + column
             pl.store(values, [destination, 0], selected_flat)
-    return attend_window_tiled(query, selected_flat, indices, sink, output, num_tokens, gathered, indices, False)
+    return _attend_gathered_window(query, selected, indices, sink, output, num_tokens, gathered)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -1367,15 +1381,7 @@ def swa_attention_partial(
     if use_shared == 0:
         selected = pl.create_tensor([tokens, SWA_WINDOW, HEAD_DIM], dtype=pl.BF16)
         gathered = gather_window_batched(cache, scales, indices, selected, num_tokens)
-        selected_flat = pl.reshape(selected, [tokens * SWA_WINDOW, HEAD_DIM])
-        tasks = num_tokens * (LOCAL_H // SWA_HEAD_TILE)
-        scheduled = pl.min(pl.min(tasks, SWA_WORKER_TILE), pl.system.available_cluster_count())
-        if scheduled > 0 and scheduled <= pl.system.available_aiv_count() // 2:
-            attention_done = _attend_vector_rows(query, selected_flat, indices, sink, output, num_tokens, gathered)
-        else:
-            attention_done = attend_window_tiled(
-                query, selected_flat, indices, sink, output, num_tokens, gathered, indices, False,
-            )
+        attention_done = _attend_gathered_window(query, selected, indices, sink, output, num_tokens, gathered)
         cache_consumed = attention_done
     else:
         decoded_cache = pl.create_tensor([blocks, 128, 1, HEAD_DIM], dtype=pl.BF16)
@@ -1467,8 +1473,7 @@ def _swa_attention_packed_partial(
     if use_shared == 0:
         selected = pl.create_tensor([tokens, SWA_WINDOW, HEAD_DIM], dtype=pl.BF16)
         gathered = gather_window_packed544(cache, indices, selected, num_tokens)
-        selected_flat = pl.reshape(selected, [tokens * SWA_WINDOW, HEAD_DIM])
-        attention_done = attend_window_tiled(query, selected_flat, indices, sink, output, num_tokens, gathered, indices, False)
+        attention_done = _attend_gathered_window(query, selected, indices, sink, output, num_tokens, gathered)
         cache_consumed = attention_done
     else:
         decoded_cache = pl.create_tensor([blocks, 128, 1, HEAD_DIM], dtype=pl.BF16)
@@ -1898,11 +1903,9 @@ def _decode_window_fp8(payload: pl.Tile[[GATHER_KEY_TILE, HEAD_DIM], pl.UINT8]):
     normal_exponent_and_significand = pl.shls(magnitude, 7)
     normal_bits = pl.add(normal_exponent_and_significand, 8192)
     normal = pl.reinterpret_view(normal_bits, pl.FP16)
-    magnitude_half = pl.cast(magnitude, pl.FP16)
-    subnormal = pl.mul(magnitude_half, 0.001953125)
-    is_subnormal = pl.tile.cmps(magnitude_half, pl.const(8.0, pl.FP16), cmp_type=2)
-    select_tmp = pl.create_tile([1, 16], dtype=pl.UINT32)
-    absolute = pl.tile.sel(is_subnormal, subnormal, normal, select_tmp)
+    threshold = pl.const(0.015625, pl.FP16)
+    correction = pl.sub(pl.minimum(normal, threshold), threshold)
+    absolute = pl.add(normal, correction)
     sign_bit = pl.shls(pl.ands(code, 128), 8)
     bits = pl.or_(sign_bit, pl.reinterpret_view(absolute, pl.INT16))
     return pl.reinterpret_view(bits, pl.FP16)
