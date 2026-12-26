@@ -12,6 +12,11 @@ namespace cp {
 constexpr int Tile = 128;
 constexpr int Channels = 3 * Width;
 constexpr int Tail = 3;
+// Keep the next DMA read independent of the current VF and the preceding write.
+constexpr int ConvTile = 92;
+constexpr int ConvSlots = 5;
+constexpr int ConvSlotBytes = (2 * ConvTile + Tail + 4) * Dim * sizeof(BF);
+static_assert(ConvSlots * ConvSlotBytes <= 248 * 1024);
 constexpr int GateSlotBytes = 3 * Tile * Dim * sizeof(BF);
 constexpr int GateScales = 2 * GateSlotBytes;
 constexpr int GateWeights = 204800;
@@ -183,18 +188,18 @@ extern "C" __global__ __vector__ void kimi_short_conv(__gm__ BF *x, __gm__ BF *t
                                                       __gm__ BF *q, __gm__ BF *k, __gm__ BF *v, __gm__ BF *next,
                                                       int tokens) {
     using namespace cp;
-    int tasks = ((tokens + Tile - 1) / Tile) * 3 * Heads;
+    int tasks = ((tokens + ConvTile - 1) / ConvTile) * 3 * Heads;
     for (int i = get_block_idx(); i < tasks; i += get_block_num()) {
-        int start = i / (3 * Heads) * Tile;
+        int start = i / (3 * Heads) * ConvTile;
         int channel = i % (3 * Heads);
         int h = channel % Heads;
-        int n = tokens - start < Tile ? tokens - start : Tile;
-        int slot = (i / get_block_num()) & 1;
+        int n = tokens - start < ConvTile ? tokens - start : ConvTile;
+        int slot = (i / get_block_num()) % ConvSlots;
         auto ev = static_cast<event_t>(slot);
-        auto raw = ub<BF>(slot * 81920);
-        auto weights = raw + (Tile + Tail) * Dim;
+        auto raw = ub<BF>(slot * ConvSlotBytes);
+        auto weights = raw + (ConvTile + Tail) * Dim;
         auto output = weights + 4 * Dim;
-        if (i >= 2 * get_block_num())
+        if (i >= ConvSlots * get_block_num())
             wait_flag(PIPE_MTE3, PIPE_MTE2, ev);
         load(weights, taps + channel * 4 * Dim, 1, 4 * Dim, 4 * Dim);
         if (start)
@@ -212,7 +217,7 @@ extern "C" __global__ __vector__ void kimi_short_conv(__gm__ BF *x, __gm__ BF *t
         store(dst + start * Width + h * Dim, output, n, Dim, Width);
         if (start + n == tokens)
             store(next + channel * Dim, raw + n * Dim, Tail, Dim, Channels);
-        if (i + 2 * get_block_num() < tasks)
+        if (i + ConvSlots * get_block_num() < tasks)
             set_flag(PIPE_MTE3, PIPE_MTE2, ev);
     }
     pipe_barrier(PIPE_ALL);
@@ -250,7 +255,7 @@ extern "C" __global__ __vector__ void kimi_gate(__gm__ BF *x, __gm__ BF *gate, _
 
 extern "C" void run_conv(void *stream, BF *x, BF *taps, BF *previous, BF *q, BF *k, BF *v, BF *next, int tokens,
                          int workers) {
-    int tasks = (tokens + cp::Tile - 1) / cp::Tile * 3 * cp::Heads;
+    int tasks = (tokens + cp::ConvTile - 1) / cp::ConvTile * 3 * cp::Heads;
     int blocks = tasks < workers * 2 ? tasks : workers * 2;
     kimi_short_conv<<<blocks, nullptr, stream>>>(x, taps, previous, q, k, v, next, tokens);
 }

@@ -220,9 +220,6 @@ __aicore__ inline void mask_query(__ubuf__ float *gram, __ubuf__ BF *mqk) {
     }
 }
 
-// Solve (I + diag(beta) tril(KK,-1)) A = diag(beta). Each VF register
-// holds an entire row. Only strictly lower entries of KK are consumed.
-constexpr uint16_t Group = 4;
 __aicore__ inline void beta_sigmoid(__ubuf__ BF *beta, __ubuf__ float *weight, uint16_t n) {
     __VEC_SCOPE__ {
         auto all = pset_b32(PAT_ALL);
@@ -244,6 +241,56 @@ __aicore__ inline void beta_sigmoid(__ubuf__ BF *beta, __ubuf__ float *weight, u
         vsts(b, weight, 0, NORM_B32, all);
     }
 }
+
+// Solve (I + diag(beta) tril(KK,-1)) A = diag(beta) in row order.
+// Each previous row feeds all Group accumulators before we advance k.
+template <uint16_t Group>
+__simd_callee__ inline void solve_group(__ubuf__ float *gram, __ubuf__ float *weight, __ubuf__ float *rows,
+                                       __ubuf__ BF *packed, int start, vector_s32 col, vector_f32 zero,
+                                       vector_f32 one, vector_bool all, vector_bool half) {
+    vector_f32 sums[Group];
+#pragma unroll
+    for (uint16_t i = 0; i < Group; ++i)
+        vbr(sums[i], 0.f);
+    for (uint16_t k = 0; k < start; ++k) {
+        vector_f32 row;
+        vlds(row, rows, k * Chunk, NORM);
+#pragma unroll
+        for (uint16_t i = 0; i < Group; ++i) {
+            vector_f32 coeff;
+            vlds(coeff, gram, (start + i) * Chunk + k, BRC_B32);
+            vmula(sums[i], coeff, row, all);
+        }
+    }
+#pragma unroll
+    for (uint16_t i = 0; i < Group; ++i) {
+        vector_f32 b, d;
+        vector_bf16 part, out, tmp;
+        vector_bool diag;
+        int idx = start + i;
+        vlds(b, weight, idx, BRC_B32);
+        vcmps_eq(diag, col, (int32_t)idx, all);
+        vsel(d, one, zero, diag);
+        vsub(d, d, sums[i], all, MODE_ZEROING);
+        vmul(d, d, b, all, MODE_ZEROING);
+#pragma unroll
+        for (uint16_t j = 0; j < Group; ++j) {
+            if (j > i) {
+                vector_f32 coeff;
+                vlds(coeff, gram, (start + j) * Chunk + idx, BRC_B32);
+                vmula(sums[j], coeff, d, all);
+            }
+        }
+        vsts(d, rows, idx * Chunk, NORM_B32, all);
+        vcvt(part, d, all, ROUND_R, RS_DISABLE, PART_EVEN);
+        vdintlv(out, tmp, part, part);
+        auto ptr = (__ubuf__ uint16_t *)packed + idx * 16;
+        vsstb((vector_u16 &)out, ptr, uint32_t((Chunk + 1) << 16), half, POST_UPDATE);
+    }
+    // Later groups reload these FP32 rows from UB.
+    mem_bar(VST_VLD);
+}
+
 __aicore__ inline void solve(__ubuf__ float *gram, __ubuf__ float *weight, __ubuf__ float *rows,
                              __ubuf__ BF *packed) {
     __VEC_SCOPE__ {
@@ -254,47 +301,13 @@ __aicore__ inline void solve(__ubuf__ float *gram, __ubuf__ float *weight, __ubu
         vci(col, 0, INC_ORDER);
         vbr(one, 1.f);
         vbr(zero, 0.f);
+        // Four rows followed by twelve groups of five reuse each history load
+        // across five sums. The 2,016 strict lower products keep their k order.
+        constexpr uint16_t Group = 5;
+        constexpr uint16_t First = Chunk % Group;
+        solve_group<First>(gram, weight, rows, packed, 0, col, zero, one, all, half);
         for (uint16_t group = 0; group < static_cast<uint16_t>(Chunk / Group); ++group) {
-            vector_f32 sums[Group];
-#pragma unroll
-            for (uint16_t i = 0; i < Group; ++i)
-                vbr(sums[i], 0.f);
-            for (uint16_t k = 0; k < static_cast<uint16_t>(group * Group); ++k) {
-                vector_f32 row;
-                vlds(row, rows, k * Chunk, NORM);
-#pragma unroll
-                for (uint16_t i = 0; i < Group; ++i) {
-                    vector_f32 coeff;
-                    vlds(coeff, gram, (group * Group + i) * Chunk + k, BRC_B32);
-                    vmula(sums[i], coeff, row, all);
-                }
-            }
-#pragma unroll
-            for (uint16_t i = 0; i < Group; ++i) {
-                vector_f32 b, d;
-                vector_bf16 part, out, tmp;
-                vector_bool diag;
-                int idx = group * Group + i;
-                vlds(b, weight, idx, BRC_B32);
-                vcmps_eq(diag, col, (int32_t)idx, all);
-                vsel(d, one, zero, diag);
-                vsub(d, d, sums[i], all, MODE_ZEROING);
-                vmul(d, d, b, all, MODE_ZEROING);
-#pragma unroll
-                for (uint16_t j = 0; j < Group; ++j) {
-                    if (j > i) {
-                        vector_f32 coeff;
-                        vlds(coeff, gram, (group * Group + j) * Chunk + idx, BRC_B32);
-                        vmula(sums[j], coeff, d, all);
-                    }
-                }
-                vsts(d, rows, idx * Chunk, NORM_B32, all);
-                vcvt(part, d, all, ROUND_R, RS_DISABLE, PART_EVEN);
-                vdintlv(out, tmp, part, part);
-                auto ptr = (__ubuf__ uint16_t *)packed + idx * 16;
-                vsstb((vector_u16 &)out, ptr, uint32_t((Chunk + 1) << 16), half, POST_UPDATE);
-            }
-            mem_bar(VST_VLD);
+            solve_group<Group>(gram, weight, rows, packed, First + group * Group, col, zero, one, all, half);
         }
     }
 }
