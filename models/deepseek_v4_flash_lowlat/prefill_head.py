@@ -51,16 +51,13 @@ def l2_prefill_tap(
 
 @pl.jit.host
 def l3_prefill_tap(
-    x_hc: pl.Tensor[[TP_SIZE, PREFILL_ROWS, HC_MULT, D], pl.FP32],
-    target_hidden: pl.InOut[pl.Tensor[[TP_SIZE, LOCAL_ROWS, 3 * D], pl.BF16]],
+    x_hc: pl.Array[TP_SIZE, pl.Tensor[[PREFILL_ROWS, HC_MULT, D], pl.FP32]],
+    target_hidden: pl.InOut[pl.Array[TP_SIZE, pl.Tensor[[LOCAL_ROWS, 3 * D], pl.BF16]]],
     tap_index: pl.Scalar[pl.INT32],
     group_tokens: pl.Scalar[pl.INT32],
 ):
-    x_hc.bind_dynamic(1, PREFILL_ROWS)
-    target_hidden.bind_dynamic(1, LOCAL_ROWS)
     for rank in pl.range(pld.world_size()):
         l2_prefill_tap(x_hc[rank], target_hidden[rank], tap_index, group_tokens, rank, device=rank)
-    return target_hidden
 
 
 @pl.jit(auto_scope=False)
@@ -97,20 +94,18 @@ def l2_prefill_head(
 
 @pl.jit.host
 def l3_prefill_head(
-    x_hc: pl.Tensor[[TP_SIZE, PREFILL_ROWS, HC_MULT, D], pl.FP32],
-    hc_head_fn: pl.Tensor[[TP_SIZE, HC_MULT, HC_DIM], pl.FP32],
-    hc_head_scale: pl.Tensor[[TP_SIZE, 1], pl.FP32],
-    hc_head_base: pl.Tensor[[TP_SIZE, HC_MULT], pl.FP32],
-    final_norm_w: pl.Tensor[[TP_SIZE, D], pl.BF16],
-    lm_head_weight: pl.Tensor[[TP_SIZE, VOCAB_PER_TP, D], pl.BF16],
-    logit_row_indices: pl.Tensor[[TP_SIZE, MAX_LOGIT_ROWS], pl.INT32],
-    grammar_mask: pl.Tensor[[TP_SIZE, MAX_LOGIT_ROWS, GREEDY_GRID_ROWS, GRAMMAR_SEGMENT_WORDS], pl.INT16],
-    x_out: pl.Out[pl.Tensor[[TP_SIZE, PREFILL_ROWS, D], pl.BF16]],
-    logits: pl.Out[pl.Tensor[[TP_SIZE, MAX_LOGIT_ROWS, VOCAB], pl.FP32]],
-    sampled_ids: pl.Out[pl.Tensor[[TP_SIZE, MAX_LOGIT_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
+    x_hc: pl.Array[TP_SIZE, pl.Tensor[[PREFILL_ROWS, HC_MULT, D], pl.FP32]],
+    hc_head_fn: pl.Array[TP_SIZE, pl.Tensor[[HC_MULT, HC_DIM], pl.FP32]],
+    hc_head_scale: pl.Array[TP_SIZE, pl.Tensor[[1], pl.FP32]],
+    hc_head_base: pl.Array[TP_SIZE, pl.Tensor[[HC_MULT], pl.FP32]],
+    final_norm_w: pl.Array[TP_SIZE, pl.Tensor[[D], pl.BF16]],
+    lm_head_weight: pl.Array[TP_SIZE, pl.Tensor[[VOCAB_PER_TP, D], pl.BF16]],
+    logit_row_indices: pl.Array[TP_SIZE, pl.Tensor[[MAX_LOGIT_ROWS], pl.INT32]],
+    grammar_mask: pl.Array[TP_SIZE, pl.Tensor[[MAX_LOGIT_ROWS, GREEDY_GRID_ROWS, GRAMMAR_SEGMENT_WORDS], pl.INT16]],
+    x_out: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[PREFILL_ROWS, D], pl.BF16]]],
+    logits: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32]]],
+    sampled_ids: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[MAX_LOGIT_ROWS, SAMPLED_IDS_PAD], pl.INT32]]],
 ):
-    x_hc.bind_dynamic(1, PREFILL_ROWS)
-    x_out.bind_dynamic(1, PREFILL_ROWS)
     hidden_window_buf = pld.alloc_window_buffer([GROUP_LOGIT_ROWS, D], dtype=pl.BF16)
     hidden_done_buf = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
     logits_window_buf = pld.alloc_window_buffer([MAX_LOGIT_ROWS, VOCAB], dtype=pl.FP32)
@@ -124,4 +119,3 @@ def l3_prefill_head(
                         final_norm_w[rank], lm_head_weight[rank], logit_row_indices[rank], grammar_mask[rank],
                         hidden_window, hidden_done, logits_window, logits_done, x_out[rank],
                         logits[rank], sampled_ids[rank], rank, device=rank)
-    return x_out, logits, sampled_ids

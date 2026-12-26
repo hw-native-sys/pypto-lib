@@ -6,232 +6,104 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Qwen3.8-27B text-model dimensions, layer schedule and checkpoint quantization."""
+"""Qwen3.8-27B TP2 BF16 model dimensions, dynamic symbols, and tiling constants."""
 
-from dataclasses import dataclass
+import pypto.language as pl
 
+HIDDEN = 5120
+VOCAB = 248320
+TP_VOCAB = 124160
+DRAFT_TOP1_PANELS = TP_VOCAB // 128
+CHUNK = 16
+GDN_PREFILL_CHUNK = 128
+GDN_PREFILL_WINDOW = 4096
+GDN_PREFILL_MAX_CHUNKS = GDN_PREFILL_WINDOW // GDN_PREFILL_CHUNK
+GDN_PREFILL_GROUP_SIZE = 4
+GDN_PREFILL_SHORT_GROUP_SIZE = 8
+GDN_PREFILL_HEADS = 24
+GDN_HEAD_DIM = 128
+GDN_PREFILL_WORKERS = 48
+GDN_PREFILL_VALUE_TILE = 64
+GDN_SNAP_ROWS = 3504  # 3072 rows for pre-step S_{-1} + 48*3*3=432 rows for 3 tokens of (decay, key, delta)
+GQA_PREFILL_QUERY_ROWS = 96
+GQA_PREFILL_AIV_ROWS = GQA_PREFILL_QUERY_ROWS // 2
+GQA_SCORE_READY = 0
+GQA_PROBABILITY_READY = 1
+GQA_PV_READY = 2
+BLOCK_SIZE = 128
+SLOTS = 32
+DECISION_ROWS = 4 * SLOTS
+FUSED_TEACHER_ROWS = 1 + DECISION_ROWS + SLOTS
+MAX_LAUNCH_BLOCKS = 32767
+MAX_MIXED_LAUNCH_BLOCKS = 64
+MIXED_ROW_BAND_MIN_ROWS = 2048
+MIXED_WIDE_RMS_MIN_ROWS = 12288
+MIXED_MLP_DOWN_PIPELINE_MIN_ROWS = 12288
+PROJECTION_WINDOW_ROWS = 16384
+B = pl.dynamic('QWEN_BATCH')
+R = pl.dynamic('QWEN_ROWS')
+L = pl.dynamic('QWEN_LOGIT_ROWS')
+PROJECTION_ROWS = pl.dynamic('QWEN_LM_PROJECTION_ROWS')
+TEACHER_RETURN_R = pl.dynamic('QWEN_TEACHER_RETURN_ROWS')
+SOURCE_ROWS = pl.dynamic('QWEN_RESIDENT_SOURCE_ROWS')
+POOL = pl.dynamic('QWEN_POOL_BLOCKS')
+TABLE = pl.dynamic('QWEN_TABLE_BLOCKS')
+N_COPY = pl.dynamic('QWEN_COPY_PAGES')
+SIG_ROWS = pl.dynamic('QWEN_SIG_ROWS')
+SIG_COLS = pl.dynamic('QWEN_SIG_COLS')
+STATE_SLOTS = pl.dynamic('QWEN_STATE_SLOTS')
+GQA_STREAM_QK_READY = 0
+GQA_STREAM_PROBABILITY_READY = 1
+GQA_STREAM_PV_READY = 2
+GQA_STREAM_SLOT_RELEASED = 3
+GQA_STREAM_RING_SIZE = 2
+GQA_STREAM_STACK_PAGES = 2
+GQA_STREAM_STACK_TOKENS = 256
+GQA_STREAM_SPLITS = 12
 
-LINEAR_ATTENTION = "linear_attention"
-FULL_ATTENTION = "full_attention"
+LAYERS = 64
+GDN_LAYERS = 48
+FULL_LAYERS = 16
+INTERMEDIATE = 17408
+TP_INTERMEDIATE = INTERMEDIATE // 2
+FULL_HEAD_DIM = 256
+CONV_SHAPE = (GDN_LAYERS, 4, HIDDEN)
+RECURRENT_SHAPE = (GDN_LAYERS, GDN_PREFILL_HEADS, GDN_HEAD_DIM, GDN_HEAD_DIM)
 
-# The KV cache's page, in tokens. The serving layer's choice rather than a kernel tile,
-# and a boundary width like the ones `Qwen38Dimensions` carries: the prefill write, the
-# decode append and the decode attention all address the pool with it, and a
-# disagreement between them writes rows the reader skips with nothing in either
-# signature to notice.
-KV_PAGE_SIZE = 128
-
-# Serving capacities: the extents a caller sizes its tensors and its schedule against,
-# not tiling the owning operator picks for itself. `serving_contract.py` republishes them.
-PREFILL_TILE_TOKENS = 2048      # packed token extent one fused prefill launch takes
-PREFILL_REQUEST_ALIGN = 256     # token alignment of each request within that extent
-MAX_PREFILL_TOKENS = 32768      # longest single prefill request
-DECODE_BATCH_TILE = 16          # decode batch granularity the projections pad up to
-MAX_DECODE_BATCH = 128          # most decode rows per rank
-
-
-@dataclass(frozen=True)
-class Qwen38Config:
-    """Follows HuggingFace config.json."""
-
-    name: str
-
-    # ---- shared ----
-    hidden_size: int
-    intermediate_size: int
-    num_hidden_layers: int
-    vocab_size: int
-    max_position_embeddings: int
-    rms_norm_eps: float
-
-    # ---- linear attention (Gated DeltaNet) ----
-    linear_num_value_heads: int
-    linear_num_key_heads: int
-    linear_key_head_dim: int
-    linear_value_head_dim: int
-    linear_conv_kernel_dim: int
-
-    # ---- full attention, every `full_attention_interval`-th layer ----
-    full_attention_interval: int
-    num_attention_heads: int
-    num_key_value_heads: int
-    head_dim: int
-    partial_rotary_factor: float
-    rope_theta: float
-    attention_bias: bool
-
-    @property
-    def num_linear_layers(self) -> int:
-        """Layers running Gated DeltaNet rather than full attention."""
-        return self.num_hidden_layers - self.num_full_attention_layers
-
-    @property
-    def num_full_attention_layers(self) -> int:
-        return self.num_hidden_layers // self.full_attention_interval
-
-    @property
-    def head_groups(self) -> int:
-        """Value heads sharing one QK head. Value head h reads key head h // this."""
-        return self.linear_num_value_heads // self.linear_num_key_heads
-
-    @property
-    def qkv_width(self) -> int:
-        """Output width of `in_proj_qkv`: q and k at Hg heads, v at H."""
-        return (2 * self.linear_num_key_heads * self.linear_key_head_dim
-                + self.linear_num_value_heads * self.linear_value_head_dim)
-
-    @property
-    def value_width(self) -> int:
-        """Output width of `in_proj_z`, and the input width of `out_proj`."""
-        return self.linear_num_value_heads * self.linear_value_head_dim
-
-    @property
-    def attention_q_width(self) -> int:
-        return self.num_attention_heads * self.head_dim
-
-    @property
-    def attention_kv_width(self) -> int:
-        return self.num_key_value_heads * self.head_dim
-
-    @property
-    def rotary_dim(self) -> int:
-        return int(self.head_dim * self.partial_rotary_factor)
-
-    @property
-    def layer_types(self) -> tuple[str, ...]:
-        """The checkpoint's repeated `LLLA` token-mixer schedule."""
-        return tuple(
-            LINEAR_ATTENTION if (i + 1) % self.full_attention_interval else FULL_ATTENTION
-            for i in range(self.num_hidden_layers)
-        )
-
-    def layer_index(self, layer: int) -> tuple[str, int]:
-        """One layer's mixer type and its index **within that type**.
-
-        Mixer weights stack over the type-local index and not the global one, because only
-        48 of the 64 layers have an `in_proj_qkv` and only 16 have a `qkv_proj`; the MLP and
-        the two layer norms stack over the global index, since every layer has them. The
-        `LLLA` schedule is periodic, so both are closed form -- three integer operations --
-        which is what lets a kernel compute a stacked weight's row offset from a
-        `layer_idx` scalar instead of reading an index table out of GM on every layer.
-        """
-        if not 0 <= layer < self.num_hidden_layers:
-            raise IndexError(f"layer {layer} outside [0, {self.num_hidden_layers})")
-        interval = self.full_attention_interval
-        if (layer + 1) % interval == 0:
-            return FULL_ATTENTION, layer // interval
-        return LINEAR_ATTENTION, layer - (layer + 1) // interval
-
-    def layers_of_type(self, mixer: str) -> tuple[int, ...]:
-        """The global layer indices of one mixer type, in order."""
-        return tuple(i for i, t in enumerate(self.layer_types) if t == mixer)
-
-
-@dataclass(frozen=True)
-class Qwen38Dimensions:
-    """The widths the whole-model kernels pass across their boundaries."""
-
-    hidden: int
-    intermediate: int
-    vocab: int
-    layers: int
-    linear_layers: int
-    attention_layers: int
-    linear_qk_heads: int
-    linear_value_heads: int
-    linear_head_dim: int
-    linear_qkv_width: int
-    linear_value_width: int
-    attention_q_heads: int
-    attention_kv_heads: int
-    attention_head_dim: int
-    attention_q_width: int
-    attention_q_gate_width: int
-    attention_kv_width: int
-    rotary_dim: int
-
-
-@dataclass(frozen=True)
-class GdnQuant:
-    """The symmetric W8A8 arithmetic the GDN projection kernels use.
-
-    The `Eco-Tech/Qwen3.8-27B-w8a8` checkpoint uses the same per-output-channel weight
-    and per-token activation min/max recipe, and stores zero `weight_offset` tensors
-    because the scheme is symmetric. Its GDN `out_proj` stays BF16 and so does ours,
-    so the two names below are both this tree's kernel path and the checkpoint's
-    quantized set for the block.
-    """
-
-    scale_max: float
-    amax_eps: float
-    # Which projections are int8. `out_proj` is not among them: the checkpoint publishes
-    # it in BF16 (`contract.py`) and both mixers match it. `in_proj_a` and `in_proj_b` stay
-    # BF16 for a different reason: at 0.5 MB and
-    # 0.1% of the FLOPs int8 there moves the block output by 3e-5, so BF16 costs nothing
-    # (`gdn_block.py --quant`). The convolution's 80 KB of taps likewise.
-    weights: tuple[str, ...]
-
-
-QWEN3_8_27B = Qwen38Config(
-    name="Qwen3.8-27B",
-    hidden_size=5120,
-    intermediate_size=17408,
-    num_hidden_layers=64,
-    vocab_size=248320,
-    max_position_embeddings=262144,
-    rms_norm_eps=1e-06,
-    linear_num_value_heads=48,
-    linear_num_key_heads=16,
-    linear_key_head_dim=128,
-    linear_value_head_dim=128,
-    linear_conv_kernel_dim=4,
-    full_attention_interval=4,
-    num_attention_heads=24,
-    num_key_value_heads=4,
-    head_dim=256,
-    partial_rotary_factor=0.25,
-    rope_theta=10_000_000.0,
-    attention_bias=False,
+TP_BANK_SPECS = (
+    ("embedding", (VOCAB, HIDDEN), "bfloat16"),
+    ("final_gamma", (1, HIDDEN), "float32"),
+    ("lm_head", (TP_VOCAB, HIDDEN), "bfloat16"),
+    ("input_gamma", (LAYERS, HIDDEN), "float32"),
+    ("post_gamma", (LAYERS, HIDDEN), "float32"),
+    ("mlp_gate_up", (LAYERS, INTERMEDIATE, HIDDEN), "bfloat16"),
+    ("mlp_down", (LAYERS * HIDDEN, TP_INTERMEDIATE), "bfloat16"),
+    ("delta_qkv", (GDN_LAYERS * HIDDEN, HIDDEN), "bfloat16"),
+    ("delta_z", (GDN_LAYERS * 3072, HIDDEN), "bfloat16"),
+    ("delta_a", (GDN_LAYERS * 128, HIDDEN), "bfloat16"),
+    ("delta_b", (GDN_LAYERS * 128, HIDDEN), "bfloat16"),
+    ("delta_conv", (GDN_LAYERS * 4, HIDDEN), "bfloat16"),
+    ("delta_a_log", (GDN_LAYERS, 32), "bfloat16"),
+    ("delta_dt_bias", (GDN_LAYERS, 32), "bfloat16"),
+    ("delta_norm", (GDN_LAYERS, 128), "bfloat16"),
+    ("delta_out", (GDN_LAYERS * HIDDEN, 3072), "bfloat16"),
+    ("full_qkv", (FULL_LAYERS * 7168, HIDDEN), "bfloat16"),
+    ("full_q_gamma", (FULL_LAYERS, FULL_HEAD_DIM), "float32"),
+    ("full_k_gamma", (FULL_LAYERS, FULL_HEAD_DIM), "float32"),
+    ("full_out", (FULL_LAYERS * HIDDEN, 3072), "bfloat16"),
+    ("mtp_fc", (HIDDEN, HIDDEN), "bfloat16"),
+    ("mtp_embedding_gamma", (1, HIDDEN), "float32"),
+    ("mtp_hidden_gamma", (1, HIDDEN), "float32"),
+    ("mtp_final_gamma", (1, HIDDEN), "float32"),
+    ("mtp_input_gamma", (1, HIDDEN), "float32"),
+    ("mtp_post_gamma", (1, HIDDEN), "float32"),
+    ("mtp_q_gamma", (1, FULL_HEAD_DIM), "float32"),
+    ("mtp_k_gamma", (1, FULL_HEAD_DIM), "float32"),
+    ("mtp_q", (6144, HIDDEN), "bfloat16"),
+    ("mtp_k", (512, HIDDEN), "bfloat16"),
+    ("mtp_v", (512, HIDDEN), "bfloat16"),
+    ("mtp_out", (HIDDEN, 3072), "bfloat16"),
+    ("mtp_mlp_gate", (TP_INTERMEDIATE, HIDDEN), "bfloat16"),
+    ("mtp_mlp_up", (TP_INTERMEDIATE, HIDDEN), "bfloat16"),
+    ("mtp_mlp_down", (HIDDEN, TP_INTERMEDIATE), "bfloat16"),
 )
-
-
-GDN_QUANT = GdnQuant(
-    scale_max=127.0,
-    amax_eps=1e-4,
-    weights=("in_proj_qkv.weight", "in_proj_z.weight"),
-)
-
-
-def dimensions(config: Qwen38Config) -> Qwen38Dimensions:
-    """The dimensions table of one config, production or a reduced test config."""
-    return Qwen38Dimensions(
-        hidden=config.hidden_size,
-        intermediate=config.intermediate_size,
-        vocab=config.vocab_size,
-        layers=config.num_hidden_layers,
-        linear_layers=config.num_linear_layers,
-        attention_layers=config.num_full_attention_layers,
-        linear_qk_heads=config.linear_num_key_heads,
-        linear_value_heads=config.linear_num_value_heads,
-        linear_head_dim=config.linear_value_head_dim,
-        linear_qkv_width=config.qkv_width,
-        linear_value_width=config.value_width,
-        attention_q_heads=config.num_attention_heads,
-        attention_kv_heads=config.num_key_value_heads,
-        attention_head_dim=config.head_dim,
-        attention_q_width=config.attention_q_width,
-        attention_q_gate_width=2 * config.attention_q_width,
-        attention_kv_width=config.attention_kv_width,
-        rotary_dim=config.rotary_dim,
-    )
-
-
-QWEN3_8_27B_DIMS = dimensions(QWEN3_8_27B)
-QWEN3_8_27B_LAYER_TYPES = QWEN3_8_27B.layer_types
-
-# The closed-form `layer_index` computes a stacked weight's row offset from a layer
-# scalar; a wrong schedule here is a silently wrong weight row, so it is checked against
-# the enumeration at import.
-assert QWEN3_8_27B_LAYER_TYPES == (
-    LINEAR_ATTENTION, LINEAR_ATTENTION, LINEAR_ATTENTION, FULL_ATTENTION) * 16
-assert QWEN3_8_27B_DIMS.rotary_dim == 64

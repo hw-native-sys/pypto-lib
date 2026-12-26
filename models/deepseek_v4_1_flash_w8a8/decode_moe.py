@@ -72,6 +72,7 @@ if __name__ == "__main__":
 from config import DECODE_CAPACITY, FUSED_MOE, ROUTE_T_DYN, SLAB_T_DYN, T_DYN
 from gate import gate_from_fp32
 from hc import hc_ffn_decode_mixes
+from rmsnorm import _decode_rms_norm_owner_tile
 from moe import (
     AUX_WIDTH, D, EP_SIZE, HC_DIM, HC_MULT, MIX_HC, MOE_INTER, N_EXPERTS, N_LOCAL_EXPERTS,
     ROUTE_WIDTH, SIGNAL_PAD, TOPK, TP_SIZE, _decode_ffn_owner_norm, _local_token_count,
@@ -146,14 +147,21 @@ FDM_SEND_DONE_WORDS = (N_LOCAL_EXPERTS + 1) * N_LOCAL_EXPERTS * 8
 
 
 @pl.jit.inline(auto_scope=False)
-def _prepare_fdm_gate(x: pl.Tensor, gate_x: pl.Tensor, local_tokens: pl.Scalar[pl.INDEX]):
-    """Cast active owned rows to FP32 and zero-pad to FDM_GATE_CAP for gate_from_fp32."""
+def _prepare_fdm_gate(
+    source: pl.Tensor, norm_weight: pl.Tensor, x: pl.Tensor, gate_x: pl.Tensor, local_tokens: pl.Scalar[pl.INDEX],
+):
+    """TP1 owns every row. Feed the same rounded BF16 values to FusedMoE and the FP32 gate."""
+    weight = pl.reshape(norm_weight, [1, D])
     workers = pl.min(FDM_GATE_CAP, pl.system.available_aiv_count())
     with pl.spmd(workers, name_hint="fdm_gate_cast"):
         worker = pl.tile.get_block_idx()
         for row in pl.range(worker, FDM_GATE_CAP, workers):
             if row < local_tokens:
-                value = pl.tile.load(x, [row, 0], [1, D])
+                if TP_SIZE == 1:
+                    value = _decode_rms_norm_owner_tile(source, weight, pl.cast(row, pl.INT32))
+                    pl.tile.store(value, [row, 0], x)
+                else:
+                    value = pl.tile.load(x, [row, 0], [1, D])
                 pl.tile.store(pl.cast(value, pl.FP32), [row, 0], gate_x)
             else:
                 zero = pl.tile.full([1, D], dtype=pl.FP32, value=0.0)
@@ -292,23 +300,28 @@ def _fused_moe_sublayer(
                 x_hc, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix, one_token=False,
             )
 
-    # 2. Normalize owned rows, run top-k routing, and pack routes from ROUTE_WIDTH to TOPK.
+    # 2. Normalize owner rows and write compact top-k routes for the fused kernel.
     # Bound local_tokens <= FDM_MAX_OWNED before route packing; fuseddeepmoe traps on out-of-range counts.
     # Idle ranks (local_tokens == 0) still enter fuseddeepmoe so EP parity and barriers stay in lockstep.
     local_tokens = _local_token_count(num_tokens, tp_rank)
     route_ids = pl.create_tensor([FDM_MAX_OWNED, TOPK], dtype=pl.INT32)
     route_weights = pl.create_tensor([FDM_MAX_OWNED, TOPK], dtype=pl.FP32)
     if local_tokens > 0 and local_tokens <= FDM_MAX_OWNED:
-        _decode_ffn_owner_norm(ffn_input, ffn_norm_weight, local_ffn_normed, num_tokens, tp_rank, local_tokens)
+        if TP_SIZE != 1:
+            _decode_ffn_owner_norm(ffn_input, ffn_norm_weight, local_ffn_normed, num_tokens, tp_rank, local_tokens)
         gate_x = pl.create_tensor([FDM_GATE_CAP, D], dtype=pl.FP32)
-        _prepare_fdm_gate(local_ffn_normed, gate_x, local_tokens)
-        gate_from_fp32(gate_x, gate_weight, correction_bias, local_tokens, indices, weights, FDM_GATE_CAP,
-                       decode=True, n_experts=N_EXPERTS, top_k=TOPK)
-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="fdm_pack_routes"):
-            for row in pl.range(local_tokens):
-                for k in pl.range(TOPK):
-                    pl.write(route_ids, [row, k], pl.read(indices, [row, k]))
-                    pl.write(route_weights, [row, k], pl.read(weights, [row, k]))
+        _prepare_fdm_gate(ffn_input, ffn_norm_weight, local_ffn_normed, gate_x, local_tokens)
+        if TP_SIZE == 1 and FDM_MAX_OWNED == FDM_GATE_CAP:
+            gate_from_fp32(gate_x, gate_weight, correction_bias, local_tokens, route_ids, route_weights,
+                           FDM_GATE_CAP, decode=True, n_experts=N_EXPERTS, top_k=TOPK)
+        else:
+            gate_from_fp32(gate_x, gate_weight, correction_bias, local_tokens, indices, weights, FDM_GATE_CAP,
+                           decode=True, n_experts=N_EXPERTS, top_k=TOPK)
+            with pl.at(level=pl.Level.CORE_GROUP, name_hint="fdm_pack_routes"):
+                for row in pl.range(local_tokens):
+                    for k in pl.range(TOPK):
+                        pl.write(route_ids, [row, k], pl.read(indices, [row, k]))
+                        pl.write(route_weights, [row, k], pl.read(weights, [row, k]))
 
     # 3. Concatenate gate/up dequant scales into [gate, up] halves; weights stay in native NZ layout.
     s13 = pl.create_tensor([N_LOCAL_EXPERTS, 2 * MOE_INTER], dtype=pl.FP32)
@@ -460,22 +473,22 @@ def l2_decode_moe(
 
 @pl.jit.host
 def l3_decode_moe(
-    source: pl.Tensor[[E, T, D], pl.BF16],
-    norm: pl.Tensor[[E, D], pl.BF16],
-    gate_w: pl.Tensor[[E, N_EXPERTS, D], pl.FP32],
-    bias: pl.Tensor[[E, N_EXPERTS], pl.FP32],
+    source: pl.Array[E, pl.Tensor[[T, D], pl.BF16]],
+    norm: pl.Array[E, pl.Tensor[[D], pl.BF16]],
+    gate_w: pl.Array[E, pl.Tensor[[N_EXPERTS, D], pl.FP32]],
+    bias: pl.Array[E, pl.Tensor[[N_EXPERTS], pl.FP32]],
     # Routed weights upload as [K, N] when NZ-packed and [N, K] otherwise.
-    w1: pl.Tensor[[E, L, C.ROUTED_UP_K, C.ROUTED_UP_N], pl.INT8],
-    w2: pl.Tensor[[E, L, C.ROUTED_DOWN_K, C.ROUTED_DOWN_N], pl.INT8],
-    w3: pl.Tensor[[E, L, C.ROUTED_UP_K, C.ROUTED_UP_N], pl.INT8],
-    s1: pl.Tensor[[E, L, I], pl.FP32],
-    s2: pl.Tensor[[E, L, D], pl.FP32],
-    s3: pl.Tensor[[E, L, I], pl.FP32],
-    shared13: pl.Tensor[[E, 1, D, 2 * I], pl.INT8, pl.NZ],
-    shared2: pl.Tensor[[E, 1, I, D], pl.INT8, pl.NZ],
-    ss1: pl.Tensor[[E, 1, I], pl.FP32],
-    ss2: pl.Tensor[[E, 1, D], pl.FP32],
-    ss3: pl.Tensor[[E, 1, I], pl.FP32],
+    w1: pl.Array[E, pl.Tensor[[L, C.ROUTED_UP_K, C.ROUTED_UP_N], pl.INT8]],
+    w2: pl.Array[E, pl.Tensor[[L, C.ROUTED_DOWN_K, C.ROUTED_DOWN_N], pl.INT8]],
+    w3: pl.Array[E, pl.Tensor[[L, C.ROUTED_UP_K, C.ROUTED_UP_N], pl.INT8]],
+    s1: pl.Array[E, pl.Tensor[[L, I], pl.FP32]],
+    s2: pl.Array[E, pl.Tensor[[L, D], pl.FP32]],
+    s3: pl.Array[E, pl.Tensor[[L, I], pl.FP32]],
+    shared13: pl.Array[E, pl.Tensor[[1, D, 2 * I], pl.INT8, pl.NZ]],
+    shared2: pl.Array[E, pl.Tensor[[1, I, D], pl.INT8, pl.NZ]],
+    ss1: pl.Array[E, pl.Tensor[[1, I], pl.FP32]],
+    ss2: pl.Array[E, pl.Tensor[[1, D], pl.FP32]],
+    ss3: pl.Array[E, pl.Tensor[[1, I], pl.FP32]],
     ids: pl.Out[pl.Tensor[[E, T, ROUTE_WIDTH], pl.INT32]],
     output: pl.Out[pl.Tensor[[E, T, D], pl.BF16]],
     num_tokens: pl.Scalar[pl.INT32],
@@ -608,8 +621,8 @@ def fixture(expected, repeat_experts=False, wait=False):
         w1=expert_bank(MOE_INTER, D), w2=expert_bank(D, MOE_INTER), w3=expert_bank(MOE_INTER, D),
         s1=torch.full((EP_SIZE, N_LOCAL_EXPERTS, MOE_INTER), 1 / 128),
         s2=factor / 64, s3=torch.full((EP_SIZE, N_LOCAL_EXPERTS, MOE_INTER), 1 / 128),
-        shared13=pack_shared_gate_up(shared1.t(), shared3.t()).expand(EP_SIZE, -1, -1, -1, -1),
-        shared2=pack_projection_int8_nz(shared2).expand(EP_SIZE, -1, -1, -1, -1),
+        shared13=pack_shared_gate_up(shared1.t(), shared3.t()).expand(EP_SIZE, 1, -1, -1, -1, -1),
+        shared2=pack_projection_int8_nz(shared2).expand(EP_SIZE, 1, -1, -1, -1, -1),
         ss1=torch.full((EP_SIZE, 1, MOE_INTER), 1 / 128), ss2=torch.full((EP_SIZE, 1, D), 1 / 64),
         ss3=torch.full((EP_SIZE, 1, MOE_INTER), 1 / 128),
     )
@@ -692,9 +705,9 @@ def build_specs(data, rounds=2):
         resident("bias", [E, N_EXPERTS]),
         routed("w1", D, I), routed("w2", I, D), routed("w3", D, I),
         resident("s1", [E, L, I]), resident("s2", [E, L, D]), resident("s3", [E, L, I]),
-        # Shared NZ weights use 16x32 INT8 fractal tiles: [E, N//32, K//16, 16, 32].
-        resident("shared13", [E, 2 * I // 32, D // 16, 16, 32], torch.int8),
-        resident("shared2", [E, D // 32, I // 16, 16, 32], torch.int8),
+        # Each rank owns a complete NZ descriptor, including its singleton batch axis.
+        resident("shared13", [E, 1, 2 * I // 32, D // 16, 16, 32], torch.int8),
+        resident("shared2", [E, 1, D // 32, I // 16, 16, 32], torch.int8),
         resident("ss1", [E, 1, I]), resident("ss2", [E, 1, D]), resident("ss3", [E, 1, I]),
         TensorSpec("ids", [E, T, ROUTE_WIDTH], torch.int32),
         TensorSpec("output", [E, T, D], torch.bfloat16),

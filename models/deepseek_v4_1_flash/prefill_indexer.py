@@ -315,8 +315,7 @@ def pack_prefill_index_q(
     """Pack one score chunk with its own scale planes and head weights."""
     query = pl.create_tensor([active, INDEX_H * INDEX_DIM // 2], dtype=pl.UINT8)
     active_q = pl.slice(projected, [active, INDEX_H * INDEX_DIM], [0, 0])
-    index_q_postprocess(active_q, cosine, sine, query, query_scale, active, INDEX_H * INDEX_DIM,
-                        positions)
+    index_q_postprocess(active_q, cosine, sine, query, query_scale, active, INDEX_H * INDEX_DIM, positions)
     weights = pl.create_tensor([active, INDEX_H], dtype=pl.BF16)
     # Create the view before entering the projection's SPMD scope.
     active_hidden = pl.slice(hidden, [active, D], [0, 0])

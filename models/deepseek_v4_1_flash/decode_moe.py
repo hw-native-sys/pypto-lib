@@ -255,8 +255,27 @@ def decode_megamoe(
         indices, normalized, weights, output,
         w1, w1_scale, w3, w3_scale, w2, w2_scale,
         shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
-        workspace, num_tokens, prepared_input=True,
+        workspace, num_tokens, prepared_input=True, native_w13_layer=0,
     )
+
+
+# Check every rank-local weight bank during graph specialization, before any expert exchange.
+@pl.jit.inline(auto_scope=False)
+def validate_eplb_tables(
+    l2p: pl.Tensor,
+    counts: pl.Tensor,
+    bank_layers: pl.constexpr,
+    n_logical: pl.constexpr,
+    use_eplb: pl.constexpr,
+):
+    if use_eplb:
+        pl.static_assert(len(l2p.shape) == 2, "EPLB mapping must be a matrix")
+        pl.static_assert(len(counts.shape) == 1, "EPLB replica counts must be a vector")
+        mapping_rows, replicas = l2p.shape
+        (count_rows,) = counts.shape
+        pl.static_assert(replicas == EPLB_MAX_REPLICAS, "EPLB mapping width must match the replica limit")
+        pl.static_assert(mapping_rows >= bank_layers * n_logical, "EPLB mapping is missing a weight bank")
+        pl.static_assert(count_rows >= bank_layers * n_logical, "EPLB replica counts are missing a weight bank")
 
 
 @pl.jit.inline(auto_scope=False)
@@ -313,6 +332,7 @@ def route_decode_megamoe(
     x_norm: pl.Tensor, gate_weight: pl.Tensor, correction_bias: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32], force_topk: pl.Tensor,
     local_experts: pl.constexpr, topk: pl.constexpr, n_logical: pl.constexpr,
+    max_token: pl.Scalar[pl.INDEX],
 ):
     """Select the routes and weights for the native MegaMoE launch."""
     pl.static_assert(
@@ -323,7 +343,7 @@ def route_decode_megamoe(
     weights = pl.create_tensor([MOE_TOKENS, topk], dtype=pl.FP32)
     mega_gate(
         x_norm, gate_weight, correction_bias, num_tokens, indices, weights,
-        n_experts=n_logical, topk=topk, capacity=MOE_TOKENS, fused_prefill=False,
+        n_experts=n_logical, topk=topk, capacity=MOE_TOKENS, fused_prefill=False, max_token=max_token,
     )
     if BALANCED_ROUTING:
         dispatch_indices = force_topk
@@ -340,6 +360,7 @@ def route_decode_megamoe_eplb(
     rank: pl.Scalar[pl.INT32], layer_id: pl.Scalar[pl.INT32],
     local_experts: pl.constexpr, topk: pl.constexpr,
     n_logical: pl.constexpr, bank_layers: pl.constexpr,
+    max_token: pl.Scalar[pl.INDEX],
 ):
     """Route over logical experts and map selected IDs to physical EP slots via EPLB."""
     indices = pl.create_tensor([MOE_TOKENS, topk], dtype=pl.INT32)
@@ -362,7 +383,7 @@ def route_decode_megamoe_eplb(
     else:
         mega_gate(
             x_norm, gate_weight, correction_bias, num_tokens, indices, weights,
-            n_experts=n_logical, topk=topk, capacity=MOE_TOKENS, fused_prefill=False,
+            n_experts=n_logical, topk=topk, capacity=MOE_TOKENS, fused_prefill=False, max_token=max_token,
         )
         mapped_indices = pl.create_tensor([MOE_TOKENS, topk], dtype=pl.INT32)
         dispatch_indices = eplb_map_routes(
@@ -400,18 +421,17 @@ def l2_megamoe(
     shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN],
     moe_workspace: pld.DistributedTensor,
-    num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
+    local_num_tokens: pl.Scalar[pl.INT32],
     force_topk: pl.Tensor[[MOE_TOKENS, TOPK], pl.INT32],
     output: pl.InOut[pl.Tensor[[T_DYN, D], pl.BF16]],
     next_residual: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.BF16]],
     next_post_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32]],
     next_residual_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, HC_MULT], pl.FP32]],
-    ep_rank: pl.Scalar[pl.INT32],
     next_pre_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32]],
 ):
     """Apply the previous attention post and run the current FFN."""
     previous.bind_dynamic(0, T_DYN)
-    local_num_tokens = pl.read(num_tokens, [ep_rank])
+    pl.system.set_outer_calendar_hash(local_num_tokens)
     mhc_rows = pl.tensor.dim(previous, 0)
     x_norm = pl.create_tensor([mhc_rows, D], dtype=pl.BF16)
     mega_mhc_moe(
@@ -422,7 +442,7 @@ def l2_megamoe(
     )
     moe_indices, moe_weights = route_decode_megamoe(
         x_norm, gate_weight, correction_bias, local_num_tokens, force_topk,
-        N_LOCAL_EXPERTS, TOPK, N_EXPERTS,
+        N_LOCAL_EXPERTS, TOPK, N_EXPERTS, MOE_TOKENS,
     )
     decode_megamoe(
         moe_indices, x_norm, moe_weights, output,
@@ -439,26 +459,26 @@ def l3_megamoe(
     prev_post_mix: pl.Tensor[[EP_SIZE, MOE_TOKENS, HC_MULT, 1], pl.FP32],
     prev_residual_mix: pl.Tensor[[EP_SIZE, MOE_TOKENS, HC_MULT, HC_MULT], pl.FP32],
     pre_mix: pl.Tensor[[EP_SIZE, MOE_TOKENS, HC_MULT, 1], pl.FP32],
-    hc_ffn_fn: pl.Tensor[[EP_SIZE, MIX_HC, HC_DIM], pl.FP32],
-    hc_ffn_scale: pl.Tensor[[EP_SIZE, 3], pl.FP32],
-    hc_ffn_base: pl.Tensor[[EP_SIZE, MIX_HC], pl.FP32],
-    norm_weight: pl.Tensor[[EP_SIZE, D], pl.BF16],
-    gate_weight: pl.Tensor[[EP_SIZE, N_EXPERTS, D], pl.BF16],
-    correction_bias: pl.Tensor[[EP_SIZE, N_EXPERTS], pl.FP32],
-    routed_w1: pl.Tensor[[EP_SIZE, N_LOCAL_EXPERTS, W1_DEVICE_ROWS, WEIGHT_PANEL_BYTES], pl.UINT8],
-    routed_w1_scale: pl.Tensor[[EP_SIZE, N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
-    routed_w2: pl.Tensor[[EP_SIZE, N_LOCAL_EXPERTS, W2_DEVICE_ROWS, WEIGHT_PANEL_BYTES], pl.UINT8],
-    routed_w2_scale: pl.Tensor[[EP_SIZE, N_LOCAL_EXPERTS * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0],
-    routed_w3: pl.Tensor[[EP_SIZE, N_LOCAL_EXPERTS, W3_DEVICE_ROWS, WEIGHT_PANEL_BYTES], pl.UINT8],
-    routed_w3_scale: pl.Tensor[[EP_SIZE, N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
-    shared_w1: pl.Tensor[[EP_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
-    shared_w1_scale: pl.Tensor[[EP_SIZE, D // MX_GROUP, MOE_INTER], pl.FP8E8M0],
-    shared_w2: pl.Tensor[[EP_SIZE, MOE_INTER, D], pl.FP8E4M3FN],
-    shared_w2_scale: pl.Tensor[[EP_SIZE, MOE_INTER // MX_GROUP, D], pl.FP8E8M0],
-    shared_w3: pl.Tensor[[EP_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
-    shared_w3_scale: pl.Tensor[[EP_SIZE, D // MX_GROUP, MOE_INTER], pl.FP8E8M0],
+    hc_ffn_fn: pl.Array[EP_SIZE, pl.Tensor[[MIX_HC, HC_DIM], pl.FP32]],
+    hc_ffn_scale: pl.Array[EP_SIZE, pl.Tensor[[3], pl.FP32]],
+    hc_ffn_base: pl.Array[EP_SIZE, pl.Tensor[[MIX_HC], pl.FP32]],
+    norm_weight: pl.Array[EP_SIZE, pl.Tensor[[D], pl.BF16]],
+    gate_weight: pl.Array[EP_SIZE, pl.Tensor[[N_EXPERTS, D], pl.BF16]],
+    correction_bias: pl.Array[EP_SIZE, pl.Tensor[[N_EXPERTS], pl.FP32]],
+    routed_w1: pl.Array[EP_SIZE, pl.Tensor[[N_LOCAL_EXPERTS, W1_DEVICE_ROWS, WEIGHT_PANEL_BYTES], pl.UINT8]],
+    routed_w1_scale: pl.Array[EP_SIZE, pl.Tensor[[N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0]],
+    routed_w2: pl.Array[EP_SIZE, pl.Tensor[[N_LOCAL_EXPERTS, W2_DEVICE_ROWS, WEIGHT_PANEL_BYTES], pl.UINT8]],
+    routed_w2_scale: pl.Array[EP_SIZE, pl.Tensor[[N_LOCAL_EXPERTS * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0]],
+    routed_w3: pl.Array[EP_SIZE, pl.Tensor[[N_LOCAL_EXPERTS, W3_DEVICE_ROWS, WEIGHT_PANEL_BYTES], pl.UINT8]],
+    routed_w3_scale: pl.Array[EP_SIZE, pl.Tensor[[N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0]],
+    shared_w1: pl.Array[EP_SIZE, pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN]],
+    shared_w1_scale: pl.Array[EP_SIZE, pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0]],
+    shared_w2: pl.Array[EP_SIZE, pl.Tensor[[MOE_INTER, D], pl.FP8E4M3FN]],
+    shared_w2_scale: pl.Array[EP_SIZE, pl.Tensor[[MOE_INTER // MX_GROUP, D], pl.FP8E8M0]],
+    shared_w3: pl.Array[EP_SIZE, pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN]],
+    shared_w3_scale: pl.Array[EP_SIZE, pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0]],
     num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
-    force_topk: pl.Tensor[[EP_SIZE, MOE_TOKENS, TOPK], pl.INT32],
+    force_topk: pl.Array[EP_SIZE, pl.Tensor[[MOE_TOKENS, TOPK], pl.INT32]],
     output: pl.InOut[pl.Tensor[[EP_SIZE, MOE_TOKENS, D], pl.BF16]],
     next_residual: pl.Out[pl.Tensor[[EP_SIZE, MOE_TOKENS, HC_MULT, D], pl.BF16]],
     next_post_mix: pl.Out[pl.Tensor[[EP_SIZE, MOE_TOKENS, HC_MULT, 1], pl.FP32]],
@@ -479,6 +499,8 @@ def l3_megamoe(
         shared_w1_scale_r: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = shared_w1_scale[r]
         shared_w2_scale_r: pl.Tensor[[MOE_INTER // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN] = shared_w2_scale[r]
         shared_w3_scale_r: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = shared_w3_scale[r]
+        # Read the count once on HOST. The CHIP schedule and its Calendar bucket use the same scalar.
+        local_num_tokens = pl.read(num_tokens, [r])
         l2_megamoe(
             previous[r], residual[r], prev_post_mix[r], prev_residual_mix[r], pre_mix[r],
             hc_ffn_fn[r], hc_ffn_scale[r], hc_ffn_base[r],
@@ -486,9 +508,9 @@ def l3_megamoe(
             routed_w1[r], routed_w1_scale_r, routed_w2[r], routed_w2_scale_r,
             routed_w3[r], routed_w3_scale_r, shared_w1[r], shared_w1_scale_r,
             shared_w2[r], shared_w2_scale_r, shared_w3[r], shared_w3_scale_r,
-            moe_workspace, num_tokens, force_topk[r], output[r], next_residual[r],
+            moe_workspace, local_num_tokens, force_topk[r], output[r], next_residual[r],
             next_post_mix[r],
-            next_residual_mix[r], r, next_pre_mix[r], device=r,
+            next_residual_mix[r], next_pre_mix[r], worker=r,
         )
 
 
@@ -918,6 +940,26 @@ _EPLB_TEST_BANK_LAYERS = 2
 _EPLB_TEST_MAX_REPLICAS = 4
 
 
+def _check_eplb_table_extents():
+    """Reject either missing bank during specialization, before any device dispatch."""
+    import torch
+    from pypto.language.diagnostics import ParserError
+
+    banks = config.DSPARK_DRAFT_LAYERS
+    experts = config.DSPARK_N_ROUTED_EXPERTS
+    mapping = torch.empty((banks * experts, EPLB_MAX_REPLICAS), dtype=torch.int32)
+    counts = torch.empty(banks * experts, dtype=torch.int32)
+    validate_eplb_tables.specialize(mapping, counts, banks, experts, True)
+    for l2p, rc in ((mapping[:-experts], counts), (mapping, counts[:-experts])):
+        try:
+            validate_eplb_tables.specialize(l2p, rc, banks, experts, True)
+        except ParserError as error:
+            if "missing a weight bank" not in str(error):
+                raise
+        else:
+            raise AssertionError("EPLB accepted an incomplete draft weight bank")
+
+
 @pl.jit
 def _validate_eplb_map_routes(
     logical_ids: pl.Tensor[[_EPLB_TEST_CAPACITY, TOPK], pl.INT32],
@@ -930,6 +972,7 @@ def _validate_eplb_map_routes(
     balanced_ids: pl.Out[pl.Tensor[[_EPLB_TEST_CAPACITY, TOPK], pl.INT32]],
 ):
     """Standalone device entry that validates EPLB replica mapping."""
+    pl.system.set_outer_calendar_hash(num_tokens)
     physical_ids = eplb_map_routes(
         logical_ids, logical_to_physical, replica_count, physical_ids,
         num_tokens, rank, layer_id,
@@ -1095,7 +1138,7 @@ def _compare_ffn_paths(
     )
     megamoe(
         indices, normalized, weights, split, w1, s1, w3, s3, w2, s2, sw1, ss1, sw3, ss3, sw2, ss2,
-        window, active, prepared_input=True,
+        window, active, prepared_input=True, native_w13_layer=0,
     )
     # Match target and draft dispatch. The fused kernel requires all 32
     # clusters. On smaller devices compare HC-prepared MXFP8 with MegaMoE's
@@ -1123,7 +1166,7 @@ def _compare_ffn_paths(
     else:
         megamoe(
             indices, normalized, weights, fused, w1, s1, w3, s3, w2, s2, sw1, ss1, sw3, ss3, sw2, ss2,
-            window, active, prepared_input=False,
+            window, active, prepared_input=False, native_w13_layer=0,
         )
 
 
@@ -1161,6 +1204,7 @@ def _check_ffn_rank(
     draft: pl.InOut[pl.Tensor[[_EPLB_TEST_CAPACITY, D], pl.BF16]],
     draft_ref: pl.InOut[pl.Tensor[[_EPLB_TEST_CAPACITY, D], pl.BF16]],
 ):
+    pl.system.set_outer_calendar_hash(0)
     _compare_ffn_paths(
         previous, residual, pre_mix, prev_post_mix, prev_residual_mix, hc_ffn_fn, hc_ffn_scale, hc_ffn_base,
         norm_weight, gate_weight, correction_bias, l2p, counts,
@@ -1190,17 +1234,17 @@ def _check_fused_ffn(
     norm_weight: pl.Tensor[[EP_SIZE, D], pl.BF16],
     gate_weight: pl.Tensor[[EP_SIZE, _FFN_LOGICAL, D], pl.BF16],
     correction_bias: pl.Tensor[[EP_SIZE, _FFN_LOGICAL], pl.FP32],
-    routed_w1: pl.Tensor[[EP_SIZE, _EPLB_TEST_LOCAL, W1_DEVICE_ROWS, WEIGHT_PANEL_BYTES], pl.UINT8],
-    routed_w1_scale: pl.Tensor[[EP_SIZE, _EPLB_TEST_LOCAL * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
-    routed_w2: pl.Tensor[[EP_SIZE, _EPLB_TEST_LOCAL, W2_DEVICE_ROWS, WEIGHT_PANEL_BYTES], pl.UINT8],
-    routed_w2_scale: pl.Tensor[[EP_SIZE, _EPLB_TEST_LOCAL * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0],
-    routed_w3: pl.Tensor[[EP_SIZE, _EPLB_TEST_LOCAL, W3_DEVICE_ROWS, WEIGHT_PANEL_BYTES], pl.UINT8],
-    routed_w3_scale: pl.Tensor[[EP_SIZE, _EPLB_TEST_LOCAL * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
-    shared_w1: pl.Tensor[[EP_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
+    routed_w1: pl.Array[EP_SIZE, pl.Tensor[[_EPLB_TEST_LOCAL, W1_DEVICE_ROWS, WEIGHT_PANEL_BYTES], pl.UINT8]],
+    routed_w1_scale: pl.Array[EP_SIZE, pl.Tensor[[_EPLB_TEST_LOCAL * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0]],
+    routed_w2: pl.Array[EP_SIZE, pl.Tensor[[_EPLB_TEST_LOCAL, W2_DEVICE_ROWS, WEIGHT_PANEL_BYTES], pl.UINT8]],
+    routed_w2_scale: pl.Array[EP_SIZE, pl.Tensor[[_EPLB_TEST_LOCAL * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0]],
+    routed_w3: pl.Array[EP_SIZE, pl.Tensor[[_EPLB_TEST_LOCAL, W3_DEVICE_ROWS, WEIGHT_PANEL_BYTES], pl.UINT8]],
+    routed_w3_scale: pl.Array[EP_SIZE, pl.Tensor[[_EPLB_TEST_LOCAL * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0]],
+    shared_w1: pl.Array[EP_SIZE, pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN]],
     shared_w1_scale: pl.Tensor[[EP_SIZE, D // MX_GROUP, MOE_INTER], pl.FP8E8M0],
-    shared_w2: pl.Tensor[[EP_SIZE, MOE_INTER, D], pl.FP8E4M3FN],
+    shared_w2: pl.Array[EP_SIZE, pl.Tensor[[MOE_INTER, D], pl.FP8E4M3FN]],
     shared_w2_scale: pl.Tensor[[EP_SIZE, MOE_INTER // MX_GROUP, D], pl.FP8E8M0],
-    shared_w3: pl.Tensor[[EP_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
+    shared_w3: pl.Array[EP_SIZE, pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN]],
     shared_w3_scale: pl.Tensor[[EP_SIZE, D // MX_GROUP, MOE_INTER], pl.FP8E8M0],
     l2p: pl.Tensor[[EP_SIZE, _FFN_LOGICAL, 1], pl.INT32],
     counts: pl.Tensor[[EP_SIZE, _FFN_LOGICAL], pl.INT32],
@@ -1346,6 +1390,10 @@ if __name__ == "__main__":
         raise SystemExit(str(exc)) from exc
     from golden.runner import _bench_enabled
 
+    check_eplb = args.runtime_dir is None and not args.golden_data and not _bench_enabled()
+    if check_eplb:
+        _check_eplb_table_extents()
+
     count_cases = [counts]
     if (args.num_tokens is None and args.num_tokens_per_rank is None
             and not (args.compile_only or args.golden_data or args.runtime_dir or args.save_data or _bench_enabled())):
@@ -1397,7 +1445,7 @@ if __name__ == "__main__":
         if not result.passed:
             raise SystemExit(result.error or 1)
 
-    if args.runtime_dir is None and not args.golden_data and not _bench_enabled():
+    if check_eplb:
         eplb_result = run(
             a5_default_runtime="host_build_graph",
             fn=_validate_eplb_map_routes,

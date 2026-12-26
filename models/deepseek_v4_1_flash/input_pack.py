@@ -35,19 +35,114 @@ def prepare_compressed_lens(
     position_ids: pl.Tensor[[TOKEN_DYN], pl.INT32],
     lengths: pl.Tensor[[TOKEN_DYN], pl.INT32],
     compression_shift: pl.constexpr,
+    attention_output: pl.Tensor[[TOKEN_DYN, D], pl.BF16],
+    local_attn_tokens: pl.Scalar[pl.INT32],
+    max_token: pl.Scalar[pl.INDEX],
 ):
-    """Derive visible C1A (shift 0) or C2A (shift 1) lengths; position -1 gives zero."""
+    """Derive compressed lengths and initialize the inactive attention rows."""
     rows = pl.tensor.dim(position_ids, 0)
     positions_row = pl.reshape(position_ids, [1, rows])
     lengths_row = pl.reshape(lengths, [1, rows])
-    for row in pl.parallel(0, rows, LENGTH_TILE):
-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="prepare_compressed_lens"):
-            active = pl.min(LENGTH_TILE, rows - row)
-            positions = pl.load(positions_row, [0, row], [1, LENGTH_TILE], valid_shape=[1, active])
+    tiles = (rows + LENGTH_TILE - 1) // LENGTH_TILE
+    workers = pl.max(1, pl.min(tiles, pl.system.available_aiv_count()))
+    for worker in pl.spmd(workers, name_hint="prepare_compressed_lens"):
+        stride = pl.tile.get_block_num() * LENGTH_TILE
+        for row in pl.range(worker * LENGTH_TILE, rows, stride):
+            tile_rows = pl.min(LENGTH_TILE, rows - row)
+            positions = pl.load(positions_row, [0, row], [1, LENGTH_TILE], valid_shape=[1, tile_rows])
             visible = pl.add(positions, 1)
             compressed = pl.shrs(visible, compression_shift)
             pl.store(compressed, [0, row], lengths_row)
+            tail_start = pl.max(row, local_attn_tokens)
+            tail_end = pl.min(row + tile_rows, max_token)
+            for tail_row in pl.range(tail_start, tail_end):
+                zero = pl.tile.full([1, D], dtype=pl.BF16, value=0.0)
+                pl.store(zero, [tail_row, 0], attention_output)
     return lengths
+
+
+@pl.jit.incore(level=pl.Level.AIV)
+def _window_owners(
+    slots: pl.Tensor, encoder_count: pl.Scalar[pl.INT32], replay_count: pl.Scalar[pl.INT32],
+    owners: pl.InOut[pl.Tensor], writers: pl.InOut[pl.Tensor],
+):
+    """Claim each physical slot for its last live row, independently per prefill stage."""
+    worker = pl.tile.get_block_idx()
+    stride = pl.tile.get_block_num() * PAIR_THREADS
+    stages = pl.tensor.dim(writers, 0)
+    rows = pl.tensor.dim(writers, 1)
+    limit = pl.cast(pl.tensor.dim(owners, 1), pl.INT64)
+    waves = (rows + stride - 1) // stride
+    with pl.simt_scope(dims=(PAIR_THREADS, 1, 1)):
+        tid = pl.simt.thread_idx(pl.simt.Axis.X)
+        for stage in pl.range(stages):
+            active = encoder_count
+            if stage == 1:
+                active = replay_count
+            for wave in pl.range(waves):
+                row = wave * stride + worker * PAIR_THREADS + tid
+                if row < rows:
+                    target = pl.cast(-1, pl.INT32)
+                    index = pl.cast(row, pl.INT32)
+                    if index < active:
+                        slot = pl.simt.load(slots, (stage * rows + row,), l1cache="uncache")
+                        if slot >= 0 and slot < limit:
+                            target = pl.cast(slot, pl.INT32)
+                            pl.simt.atomic_max(owners, (stage, target), index)
+                    pl.simt.store(writers, (stage, row), target, l1cache="uncache")
+        pl.simt.threadfence()
+    pl.system.barrier(pipe=pl.PipeType.ALL)
+    return owners, writers
+
+
+@pl.jit.incore(level=pl.Level.AIV)
+def _window_writers(owners: pl.Tensor, writers: pl.InOut[pl.Tensor]):
+    """Suppress earlier writes after every worker has finished claiming slots."""
+    worker = pl.tile.get_block_idx()
+    stride = pl.tile.get_block_num() * PAIR_THREADS
+    stages = pl.tensor.dim(writers, 0)
+    rows = pl.tensor.dim(writers, 1)
+    waves = (rows + stride - 1) // stride
+    with pl.simt_scope(dims=(PAIR_THREADS, 1, 1)):
+        tid = pl.simt.thread_idx(pl.simt.Axis.X)
+        for stage in pl.range(stages):
+            for wave in pl.range(waves):
+                row = wave * stride + worker * PAIR_THREADS + tid
+                if row < rows:
+                    slot = pl.simt.load(writers, (stage, row), l1cache="uncache")
+                    if slot >= 0:
+                        owner = pl.simt.load(owners, (stage, slot), l1cache="uncache")
+                        if owner != pl.cast(row, pl.INT32):
+                            pl.simt.store(writers, (stage, row), pl.cast(-1, pl.INT32), l1cache="uncache")
+        pl.simt.threadfence()
+    pl.system.barrier(pipe=pl.PipeType.ALL)
+    return writers
+
+
+@pl.jit.inline(auto_scope=False)
+def prepare_window_writers(
+    slots: pl.Tensor, encoder_count: pl.Scalar[pl.INT32], replay_count: pl.Scalar[pl.INT32],
+    cache_rows: pl.Scalar[pl.INDEX], writers: pl.Tensor,
+):
+    """Resolve flat, stage-major slots into one write map per stage for all Reuse layers."""
+    stages = pl.tensor.dim(writers, 0)
+    rows = pl.tensor.dim(writers, 1)
+    owners = pl.create_tensor([stages, cache_rows], dtype=pl.INT32)
+    cores = pl.system.available_aiv_count()
+    workers = pl.max(1, pl.min(cores, (cache_rows + OWNER_TILE - 1) // OWNER_TILE))
+    with pl.spmd(workers, name_hint="clear_window_owners"):
+        worker = pl.tile.get_block_idx()
+        for start in pl.range(worker * OWNER_TILE, cache_rows, workers * OWNER_TILE):
+            valid = pl.min(OWNER_TILE, cache_rows - start)
+            empty = pl.tile.full([1, OWNER_TILE], dtype=pl.INT32, value=-1)
+            for stage in pl.range(stages):
+                pl.store(pl.set_validshape(empty, 1, valid), [stage, start], owners)
+    lanes = pl.min(cores, (rows + PAIR_THREADS - 1) // PAIR_THREADS)
+    with pl.spmd(lanes, name_hint="window_owners"):
+        last, targets = _window_owners(slots, encoder_count, replay_count, owners, writers)
+    with pl.spmd(lanes, name_hint="window_writers"):
+        resolved = _window_writers(last, targets)
+    return resolved
 
 
 @pl.jit.incore(level=pl.Level.AIV)

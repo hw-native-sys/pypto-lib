@@ -215,8 +215,17 @@ a correctness check.
 
 ## Prepare-time options
 
-Entries whose kernels read named Host windows, or that keep weights resident on
-the device, execute through `DistributedCompiledProgram.prepare()`. `run`
+For a sharded HOST argument, pair `pl.Array[2, pl.Tensor[[32, 64], pl.FP32]]`
+with `TensorSpec("weights", [2, 32, 64], torch.float32, resident="stacked")`.
+The leading dimension counts shards. The runner validates each element
+against the remaining dimensions and uploads shard `r` to worker `r`.
+Omit `resident` for per-dispatch CPU data. The runner binds each row of
+the shared CPU buffer to a Simpler descriptor. Direct callers can use
+`golden.bind_host_array(worker, tensor)` after preparing the worker and
+must keep the shared buffer alive through completion.
+
+Entries with tensor arrays, named Host windows or device-resident weights
+execute through `DistributedCompiledProgram.prepare()`. `run`
 accepts these prepared-worker options for that path:
 
 | Argument | Effect |

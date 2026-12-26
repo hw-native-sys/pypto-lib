@@ -442,28 +442,25 @@ def l2_prefill_moe_tp(
 
 @pl.jit.host
 def l3_prefill_moe_tp(
-    x: pl.Tensor[[N_RANKS, PREFILL_ROWS, HC_MULT, D], pl.FP32],
-    hc_fn: pl.Tensor[[N_RANKS, MIX_HC, HC_DIM], pl.FP32],
-    hc_scale: pl.Tensor[[N_RANKS, 3], pl.FP32],
-    hc_base: pl.Tensor[[N_RANKS, MIX_HC], pl.FP32],
-    norm_w: pl.Tensor[[N_RANKS, D], pl.BF16],
-    gate_w: pl.Tensor[[N_RANKS, N_EXPERTS, D], pl.FP32],
-    gate_bias: pl.Tensor[[N_RANKS, N_EXPERTS], pl.FP32],
-    tid2eid: pl.Tensor[[N_RANKS, VOCAB, TOPK], pl.INT32],
-    ids: pl.Tensor[[N_RANKS, PREFILL_ROWS], pl.INT64],
-    w1: pl.Tensor[[N_RANKS, N_BANK, MOE_INTER, D], pl.INT8],
-    s1: pl.Tensor[[N_RANKS, N_BANK, MOE_INTER], pl.FP32],
-    w3: pl.Tensor[[N_RANKS, N_BANK, MOE_INTER, D], pl.INT8],
-    s3: pl.Tensor[[N_RANKS, N_BANK, MOE_INTER], pl.FP32],
-    w2: pl.Tensor[[N_RANKS, N_BANK, D, MOE_INTER], pl.INT8],
-    s2: pl.Tensor[[N_RANKS, N_BANK, D], pl.FP32],
-    out: pl.Out[pl.Tensor[[N_RANKS, PREFILL_ROWS, HC_MULT, D], pl.FP32]],
+    x: pl.Array[N_RANKS, pl.Tensor[[PREFILL_ROWS, HC_MULT, D], pl.FP32]],
+    hc_fn: pl.Array[N_RANKS, pl.Tensor[[MIX_HC, HC_DIM], pl.FP32]],
+    hc_scale: pl.Array[N_RANKS, pl.Tensor[[3], pl.FP32]],
+    hc_base: pl.Array[N_RANKS, pl.Tensor[[MIX_HC], pl.FP32]],
+    norm_w: pl.Array[N_RANKS, pl.Tensor[[D], pl.BF16]],
+    gate_w: pl.Array[N_RANKS, pl.Tensor[[N_EXPERTS, D], pl.FP32]],
+    gate_bias: pl.Array[N_RANKS, pl.Tensor[[N_EXPERTS], pl.FP32]],
+    tid2eid: pl.Array[N_RANKS, pl.Tensor[[VOCAB, TOPK], pl.INT32]],
+    ids: pl.Array[N_RANKS, pl.Tensor[[PREFILL_ROWS], pl.INT64]],
+    w1: pl.Array[N_RANKS, pl.Tensor[[N_BANK, MOE_INTER, D], pl.INT8]],
+    s1: pl.Array[N_RANKS, pl.Tensor[[N_BANK, MOE_INTER], pl.FP32]],
+    w3: pl.Array[N_RANKS, pl.Tensor[[N_BANK, MOE_INTER, D], pl.INT8]],
+    s3: pl.Array[N_RANKS, pl.Tensor[[N_BANK, MOE_INTER], pl.FP32]],
+    w2: pl.Array[N_RANKS, pl.Tensor[[N_BANK, D, MOE_INTER], pl.INT8]],
+    s2: pl.Array[N_RANKS, pl.Tensor[[N_BANK, D], pl.FP32]],
+    out: pl.Out[pl.Array[N_RANKS, pl.Tensor[[PREFILL_ROWS, HC_MULT, D], pl.FP32]]],
     layer_id: pl.Scalar[pl.INT32],
     group_tokens: pl.Scalar[pl.INT32],
 ):
-    x.bind_dynamic(1, PREFILL_ROWS)
-    ids.bind_dynamic(1, PREFILL_ROWS)
-    out.bind_dynamic(1, PREFILL_ROWS)
     owner_norm_window_buf = pld.alloc_window_buffer([OWNER_WINDOW_ROWS, D], dtype=pl.INT8)
     owner_scale_window_buf = pld.alloc_window_buffer([1, OWNER_WINDOW_ROWS], dtype=pl.FP32)
     owner_post_window_buf = pld.alloc_window_buffer([1, OWNER_WINDOW_ROWS * HC_MULT], dtype=pl.FP32)
@@ -492,4 +489,3 @@ def l3_prefill_moe_tp(
         l2_prefill_moe_tp(x[r], hc_fn[r], hc_scale[r], hc_base[r], norm_w[r],
             gate_w[r], gate_bias[r], tid2eid[r], ids[r], w1[r], s1[r], w3[r], s3[r],
             w2[r], s2[r], rw, rs, result, result_ready, layer_id, group_tokens, r, gate_window, gate_signal, owner_norm_window, owner_scale_window, owner_post_window, owner_comb_window, owner_indices_window, owner_weights_window, out[r], device=r)
-    return out

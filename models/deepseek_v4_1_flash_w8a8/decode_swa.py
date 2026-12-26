@@ -14,7 +14,7 @@ import pypto.language.distributed as pld
 
 from config import LOCAL_T_DYN, ORI_BLOCKS_DYN, QA_KV_DTYPE, T_DYN, TP_SIZE, WINDOW_CACHE_GROUP, FLASH as M
 from hc import hc_decode_mixes, hc_head_norm_qkv_decode
-from o_proj import ATTN_PARTIAL_WIDTH, decode_swa_o_proj_ordered, decode_tp_output_post
+from o_proj import ATTN_PARTIAL_WIDTH, decode_o_proj_nz, decode_tp_output_post
 from qkv_proj_rope import decode_qkv_proj_rope
 from sparse_attention import publish_window_row, swa_attention_partial
 
@@ -52,8 +52,8 @@ def decode_swa(
     wkv_scale: pl.Tensor[[1, HEAD_DIM], pl.FP32, pl.ND],
     kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
-    swa_wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.BF16],
-    swa_wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.BF16],
+    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.BF16, pl.NZ],
+    wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.BF16, pl.NZ],
     rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     window_slots: pl.Tensor[[T_DYN], pl.INT64],
@@ -98,9 +98,7 @@ def decode_swa(
         num_tokens,
     )
     if num_tokens > 0:
-        decode_swa_o_proj_ordered(
-            attended, swa_wo_a, swa_wo_b, rope_cos, rope_sin, attention_output, num_tokens, local_b4,
-        )
+        decode_o_proj_nz(attended, wo_a, wo_b, rope_cos, rope_sin, attention_output, num_tokens)
     decode_tp_output_post(
         attention_output, output_window, output_arrived, group_base, tp_rank, num_tokens, attention_epoch,
         x_hc, post_mix, residual_mix, attention_pre_mix, attention_hidden, ffn_input, local_b4,

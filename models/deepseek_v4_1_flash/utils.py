@@ -17,6 +17,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 import numpy as np
+import pypto.language as pl
 import torch
 
 import config as C
@@ -68,13 +69,23 @@ def materialize_kernel_source(text: str, *dependencies: Path) -> Path:
         return publish(build_root / "native_sources" / key)
 
 
+def forward_tensor_annotation(annotation):
+    """Return the local tensor declaration and the corresponding host fixture shape."""
+    if isinstance(annotation, pl.Array):
+        return annotation.dtype, (annotation.extent, *annotation.dtype.shape)
+    return annotation, getattr(annotation, "shape", None)
+
+
 def forward_replay_weight_shapes(runtime_dir):
     """Read tensor shapes from a saved distributed forward before specializing its inputs."""
     from pypto.ir.distributed_compiled_program import DistributedCompiledProgram
 
     compiled = DistributedCompiledProgram.from_dir(runtime_dir)
     parameters, _, _ = compiled._get_metadata()
-    return {p.name.removesuffix("__ssa_v0"): tuple(p.shape) for p in parameters if p.shape is not None}
+    return {
+        p.name.removesuffix("__ssa_v0"): (p.array_extent, *p.shape) if p.array_extent is not None else tuple(p.shape)
+        for p in parameters if p.shape is not None
+    }
 
 
 def parse_prefill_groups(value):

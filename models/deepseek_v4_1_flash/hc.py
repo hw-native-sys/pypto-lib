@@ -592,6 +592,8 @@ def _hc_collapse_rows(
                 else:
                     zero = pl.tile.full([1, D], dtype=pl.BF16, value=0.0)
                     pl.store(zero, [row, 0], output)
+                    if store_raw:
+                        pl.store(zero, [row, 0], raw_output)
     return output
 
 
@@ -621,7 +623,7 @@ def hc_head_norm_store(
     num_tokens: pl.Scalar[pl.INT32],
     worker_limit: pl.constexpr,
 ):
-    """Collapse all rows, normalize active rows, and zero normalized padding."""
+    """Store collapsed and normalized active rows and zero both padded tails."""
     tokens = pl.tensor.dim(x_hc, 0)
     active_rows = pl.max(pl.min(pl.cast(num_tokens, pl.INDEX), tokens), 0)
     return _hc_collapse_rows(
@@ -648,10 +650,14 @@ def zero_bf16_padding(x: pl.Tensor, valid_rows: pl.Scalar[pl.INT32]):
 
 @pl.jit.incore
 def _hc_capture(
+    row_indices: pl.Tensor,
     residual: pl.InOut[pl.Tensor[[T_DYN, HC_MULT * D], pl.BF16]],
     captured: pl.InOut[pl.Tensor[[T_DYN, 3 * D], pl.BF16]],
     active_rows: pl.Scalar[pl.INT32],
     column: pl.Scalar[pl.INT32],
+    launch_rows: pl.Scalar[pl.INDEX],
+    clear_suffix: pl.constexpr,
+    indexed: pl.constexpr,
 ):
     """Average the four BF16 residual streams into one captured column."""
     block = pl.tile.get_block_idx()
@@ -660,7 +666,10 @@ def _hc_capture(
     first = pl.min(block * block_rows, active_rows)
     last = pl.min(first + block_rows, active_rows)
     for row in pl.pipeline(first, last, 1, stage=2):
-        view = pl.load(residual, [row, 0], [1, HC_MULT * D], target_memory=pl.Mem.Vec)
+        source = row
+        if indexed:
+            source = pl.cast(pl.read(row_indices, [row]), pl.INDEX)
+        view = pl.load(residual, [source, 0], [1, HC_MULT * D], target_memory=pl.Mem.Vec)
         inputs = pl.reshape(view, [HC_MULT * D])
         mean = pl.create_tile([D], dtype=pl.BF16, target_memory=pl.Mem.Vec)
         with pl.reg_scope():
@@ -678,6 +687,10 @@ def _hc_capture(
                 bf16 = pl.reg.convert(average, dtype=pl.BF16, rounding="R", saturate=False)
                 _stored = pl.reg.store(mean, offset, bf16, mask)
         pl.store(pl.reshape(mean, [1, D]), [row, column], captured)
+    if clear_suffix:
+        for row in pl.range(active_rows + block, launch_rows, workers):
+            zero = pl.tile.full([1, D], dtype=pl.BF16, value=0.0)
+            pl.store(zero, [row, column], captured)
     return residual, captured
 
 
@@ -685,11 +698,25 @@ def _hc_capture(
 def hc_capture(
     residual: pl.InOut[pl.Tensor], captured: pl.InOut[pl.Tensor],
     active_rows: pl.Scalar[pl.INT32], column: pl.Scalar[pl.INT32],
+    launch_rows: pl.Scalar[pl.INDEX], clear_suffix: pl.constexpr,
 ):
-    """Capture the active residual rows."""
-    workers = pl.max(1, pl.min(active_rows, pl.system.available_aiv_count()))
+    """Capture active residual rows and optionally initialize the planned suffix."""
+    workers = pl.max(1, pl.min(launch_rows, pl.system.available_aiv_count()))
+    row_indices = pl.create_tensor([1], dtype=pl.INT32)
     with pl.spmd(workers, name_hint="hc_capture"):
-        _hc_capture(residual, captured, active_rows, column)
+        _hc_capture(row_indices, residual, captured, active_rows, column, launch_rows, clear_suffix, False)
+
+
+@pl.jit.inline(auto_scope=False)
+def hc_capture_indexed(
+    residual: pl.Tensor, captured: pl.Tensor, row_indices: pl.Tensor,
+    active_rows: pl.Scalar[pl.INT32], column: pl.Scalar[pl.INT32],
+):
+    """Capture the selected residual rows in compact order."""
+    launch_rows = pl.cast(active_rows, pl.INDEX)
+    workers = pl.max(1, pl.min(launch_rows, pl.system.available_aiv_count()))
+    with pl.spmd(workers, name_hint="hc_capture_indexed"):
+        _hc_capture(row_indices, residual, captured, active_rows, column, launch_rows, False, True)
 
 
 @pl.jit.inline
@@ -2756,6 +2783,37 @@ def build_l2_hc_head_norm_specs(batch: int = 33, sequence: int = 1):
     ]
 
 
+@pl.jit
+def l2_hc_capture_indexed(
+    residual: pl.Tensor[[3, 8, HC_MULT * D], pl.BF16],
+    indices: pl.Tensor[[3], pl.INT32],
+    captured: pl.InOut[pl.Tensor[[4, 3 * D], pl.BF16]],
+):
+    for tap in pl.unroll(3):
+        hc_capture_indexed(residual[tap], captured, indices, 3, tap * D)
+    return captured
+
+
+def _indexed_capture_specs(_batch, _sequence):
+    from golden import TensorSpec
+
+    row = torch.arange(8, dtype=torch.float32)
+    stream = torch.arange(HC_MULT, dtype=torch.float32)
+    tap = torch.arange(3, dtype=torch.float32)
+    residual = tap[:, None, None, None] * 16 + row[None, :, None, None] + stream[None, None, :, None]
+    residual = residual.expand(-1, -1, -1, D).reshape(3, 8, HC_MULT * D).bfloat16()
+    return [
+        TensorSpec("residual", list(residual.shape), torch.bfloat16, init_value=residual),
+        TensorSpec("indices", [3], torch.int32, init_value=torch.tensor([5, 1, 7], dtype=torch.int32)),
+        TensorSpec("captured", [4, 3 * D], torch.bfloat16, init_value=-64),
+    ]
+
+
+def _golden_indexed_capture(values):
+    selected = values["residual"][:, values["indices"].long()].reshape(3, 3, HC_MULT, D)
+    values["captured"][:3] = selected.float().mean(dim=2).transpose(0, 1).flatten(1)
+
+
 def _check_hc_pre_fast_paths(work_dir, prior_traces):
     """Verify the two optimized schedules from this run's device trace."""
     traces = (Path(work_dir) / "dfx_outputs").glob("merged_swimlane_*.json")
@@ -2784,7 +2842,7 @@ if __name__ == "__main__":
     parser.add_argument("-d", "--device", type=int, default=0)
     parser.add_argument("--batch", type=int, default=None)
     parser.add_argument("--sequence", type=int, default=None)
-    parser.add_argument("--op", choices=["megamhc", "pre", "post", "head", "all"], default="all")
+    parser.add_argument("--op", choices=["megamhc", "pre", "post", "head", "capture", "all"], default="all")
     parser.add_argument("--prefill-layer", type=int, choices=[0, 1, 14], help="prefill HC boundary for --op pre")
     parser.add_argument(
         "--expect-fast-paths", action="store_true", help="verify both HCPre fast paths in a device trace",
@@ -2835,6 +2893,7 @@ if __name__ == "__main__":
         ("pre", l2_hc_pre, build_l2_hc_pre_specs, golden_l2_hc_pre),
         ("post", l2_hc_post, build_l2_hc_post_specs, golden_l2_hc_post),
         ("head", l2_hc_head_norm, build_l2_hc_head_norm_specs, golden_l2_hc_head_norm),
+        ("capture", l2_hc_capture_indexed, _indexed_capture_specs, _golden_indexed_capture),
     ]
     failures = []
     for name, fn, build_specs, golden_fn in cases:
@@ -2868,6 +2927,8 @@ if __name__ == "__main__":
             compare_fn["scales"] = compare_mega_mhc_scales
         elif name == "post":
             compare_fn = {"output": ratio_allclose(atol=1e-4, rtol=1.0 / 128)}
+        elif name == "capture":
+            compare_fn = {"captured": ratio_allclose(atol=0, rtol=0)}
         else:
             compare_fn = {"output": ratio_allclose(atol=1e-4, rtol=1.0 / 128)}
         config = {"backend_type": args.backend_type, "execution_mode": args.execution_mode}

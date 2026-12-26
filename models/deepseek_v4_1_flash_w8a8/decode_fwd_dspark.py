@@ -108,9 +108,10 @@ from lm_head import (
     VOCAB,
     _final_norm,
 )
+from sample import dspark_rejection_sample
 from decode_moe import META_COLS, META_ROWS
-from moe import AUX_WIDTH, N_LOCAL_EXPERTS, SIGNAL_PAD, clear_moe_signals, moe_sublayer, prefill_ffn_restore
-from o_proj import ATTN_PARTIAL_WIDTH, decode_o_proj_nz, decode_tp_output_post, retire_prefill_signals
+from moe import AUX_WIDTH, N_LOCAL_EXPERTS, SIGNAL_PAD, clear_moe_signals, moe_sublayer
+from o_proj import ATTN_PARTIAL_WIDTH, decode_local_tp_post, decode_o_proj_nz, retire_prefill_signals
 from qkv_proj_rope import ROPE_ROWS_DYN, decode_qkv_proj_rope, normalize_rotate_kv
 from rmsnorm import rms_norm_tiled
 
@@ -308,11 +309,6 @@ def _draft_sublayer_layered(
     attention_pre_mix: pl.Tensor,
     ffn_input: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
-    output_window: pld.DistributedTensor,
-    output_arrived: pld.DistributedTensor,
-    group_base: pl.Scalar[pl.INT32],
-    tp_rank: pl.Scalar[pl.INT32],
-    attention_epoch: pl.Scalar[pl.INT32],
 ):
     """Run one multi-request drafter SWA attention sublayer over flat slot-major draft_cache."""
     tokens = pl.tensor.dim(x_hc, 0)
@@ -342,9 +338,9 @@ def _draft_sublayer_layered(
     )
     if num_tokens > 0:
         decode_o_proj_nz(attended, wo_a, wo_b, rope_cos, rope_sin, attention_output, num_tokens)
-    decode_tp_output_post(
-        attention_output, output_window, output_arrived, group_base, tp_rank, num_tokens, attention_epoch,
-        x_hc, post_mix, residual_mix, attention_pre_mix, attention_hidden, ffn_input, False,
+    decode_local_tp_post(
+        attention_output, x_hc, post_mix, residual_mix, attention_pre_mix,
+        attention_hidden, ffn_input, num_tokens, False,
     )
     return attention_hidden, attention_pre_mix
 
@@ -399,10 +395,6 @@ def _dspark_drafter_stage(
     draft_data_arrived: pld.DistributedTensor,
     draft_routed_output: pld.DistributedTensor,
     draft_combine_arrived: pld.DistributedTensor,
-    draft_output_window: pld.DistributedTensor,
-    draft_output_arrived: pld.DistributedTensor,
-    draft_ffn_window: pld.DistributedTensor,
-    draft_ffn_arrived: pld.DistributedTensor,
     propose_num_tokens: pl.Tensor,
     rank: pl.Scalar[pl.INT32],
     draft_hidden_out: pl.Tensor,
@@ -475,7 +467,6 @@ def _dspark_drafter_stage(
                         draft_rope_cos, draft_rope_sin, draft_slots, draft_indices, draft_cache_flat,
                         pl.cast(layer * DRAFT_LAYER_STRIDE, pl.INDEX),
                         attention_output, attention_hidden, attention_pre_mix, ffn_input, local_tokens,
-                        draft_output_window, draft_output_arrived, rank, pl.cast(0, pl.INT32), layer + 1,
                     )
                 ffn_routed_base = layer * DRAFT_LOCAL_EXPERTS
                 ffn_hc_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32] = pl.slice(
@@ -543,11 +534,9 @@ def _dspark_drafter_stage(
                     local_experts=DRAFT_LOCAL_EXPERTS, top_k=DRAFT_TOPK,
                 )
                 if not idle:
-                    prefill_ffn_restore(
-                        attention_hidden, ffn_owned, ffn_post, ffn_residual,
-                        draft_ffn_window, draft_ffn_arrived, x_mixed, draft_x_hc,
-                        rank, pl.cast(0, pl.INT32), local_tokens, layer + 1,
-                        prefill=False, local_b4=False,
+                    decode_local_tp_post(
+                        ffn_owned, attention_hidden, ffn_post, ffn_residual, ffn_post,
+                        draft_x_hc, x_mixed, local_tokens, True,
                     )
         if idle:
             with pl.at(
@@ -559,8 +548,6 @@ def _dspark_drafter_stage(
         clear_moe_signals(
             draft_x_hc, draft_arrived, draft_data_arrived, draft_combine_arrived, (0, 0, 0), False,
         )
-        retire_prefill_signals(draft_x_hc, draft_output_arrived, rank, pl.cast(0, pl.INT32))
-        retire_prefill_signals(draft_x_hc, draft_ffn_arrived, rank, pl.cast(0, pl.INT32))
         if not idle:
             hc_head(draft_x_hc, draft_pre_mix, draft_hidden_out)
             normalized = pl.create_tensor([DRAFT_CAPACITY, D], dtype=pl.BF16)
@@ -765,6 +752,10 @@ def l2_decode_fwd_dspark(
     propose_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
     moe_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
     attention_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
+    sampling_temperatures: pl.Tensor[[DSPARK_MAX_REQS], pl.FP32],
+    sampling_top_ks: pl.Tensor[[DSPARK_MAX_REQS], pl.INT32],
+    sampling_top_ps: pl.Tensor[[DSPARK_MAX_REQS], pl.FP32],
+    sampling_seeds: pl.Tensor[[DSPARK_MAX_REQS], pl.INT64],
     # Resident embeddings and Engram tables.
     target_embedding_weight: pl.Tensor[[VOCAB_DYN, D], pl.BF16],
     draft_embedding_weight: pl.Tensor[[VOCAB_DYN, D], pl.BF16],
@@ -793,6 +784,7 @@ def l2_decode_fwd_dspark(
     attn_sink: pl.Tensor[[N_LAYERS * LOCAL_H], pl.FP32],
     wo_a: pl.Tensor[[N_LAYERS * LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.BF16, pl.NZ],
     wo_b: pl.Tensor[[N_LAYERS, LOCAL_O_WIDTH, D], pl.BF16, pl.NZ],
+    # Keep the ND inputs in the public ABI for existing Serving weight bindings.
     swa_wo_a: pl.Tensor[[SWA_LAYER_COUNT * LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.BF16],
     swa_wo_b: pl.Tensor[[SWA_LAYER_COUNT, LOCAL_O_WIDTH, D], pl.BF16],
     freqs_cos: pl.Tensor[[2, ROPE_ROWS_DYN, ROPE_HALF], pl.FP32],
@@ -885,6 +877,7 @@ def l2_decode_fwd_dspark(
     draft_data_arrived: pld.DistributedTensor[[EP_SIZE, N_LOCAL_EXPERTS, SIGNAL_PAD], pl.INT32],
     draft_routed_output: pld.DistributedTensor[[TARGET_MOE_TOKENS * TARGET_TOPK, D], pl.BF16],
     draft_combine_arrived: pld.DistributedTensor[[EP_SIZE, N_LOCAL_EXPERTS, SIGNAL_PAD], pl.INT32],
+    # Retain the L2 window ABI. The TP1 drafter only communicates through the EP buffers above.
     draft_output_window: pld.DistributedTensor[[DRAFT_CAPACITY, D], pl.BF16],
     draft_output_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     draft_ffn_window: pld.DistributedTensor[[DRAFT_CAPACITY, D], pl.BF16],
@@ -995,7 +988,6 @@ def l2_decode_fwd_dspark(
         draft_final_norm_weight, draft_lm_head_weight,
         draft_recv_meta, draft_recv_x, draft_recv_weights, draft_arrived, draft_data_arrived,
         draft_routed_output, draft_combine_arrived,
-        draft_output_window, draft_output_arrived, draft_ffn_window, draft_ffn_arrived,
         propose_num_tokens, rank, draft_hidden, draft_logits,
     )
     _batched_markov_stage(
@@ -1036,21 +1028,23 @@ def l2_decode_fwd_dspark(
             [0, 0],
             engram_clear_counts_2d,
         )
+    engram_released = pl.array.create(1, pl.TASK_ID)
     _lookup_rows_hccs(
         engram_ids, engram_payload, engram_scales,
         engram_req_ids, engram_out_win, engram_out_slots,
         engram_req_arrived, engram_resp_arrived, engram_done_arrived,
-        engram_lookup, attention_num_tokens, engram_clear_counts, rank,
+        engram_lookup, attention_num_tokens, engram_clear_counts, rank, engram_released,
     )
 
     # 3. 40-layer Target verify forward (capturing L37-39 taps into target_hidden).
     compressed_token_rope_cos = pl.create_tensor([DECODE_CAPACITY, ROPE_HALF], dtype=pl.FP32)
     compressed_token_rope_sin = pl.create_tensor([DECODE_CAPACITY, ROPE_HALF], dtype=pl.FP32)
     encoder_hidden, encoder_pre_mix, token_cos, token_sin = decode_encoder(
+        engram_released,
         engram_lookup, engram_wkv, engram_weight, engram_rotation,
         target_x_hc, target_pre_mix,
         hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
-        wq_a, q_norm_weight, wq_b, wkv, kv_norm_weight, attn_sink, wo_a, wo_b, swa_wo_a, swa_wo_b,
+        wq_a, q_norm_weight, wq_b, wkv, kv_norm_weight, attn_sink, wo_a, wo_b,
         freqs_cos, freqs_sin, compressed_token_rope_cos, compressed_token_rope_sin,
         window_slots, window_indices, window_cache_pool, window_cache_scale_pool,
         compressed_cache_pool, compressed_cache_scale_pool,
@@ -1090,7 +1084,7 @@ def l2_decode_fwd_dspark(
     retire_prefill_signals(target_result, output_arrived, rank, pl.cast(0, pl.INT32))
     retire_prefill_signals(target_result, ffn_arrived, rank, pl.cast(0, pl.INT32))
 
-    # 4. Local TP1 target LM head + active-row greedy sampling.
+    # 4. Local TP1 target LM head + active-row greedy/stochastic rejection sampling.
     target_sampled_ids = pl.create_tensor([TARGET_CAPACITY, SAMPLED_IDS_PAD], dtype=pl.INT32)
     if verify_active_tokens > 0:
         target_collapsed = pl.create_tensor([TARGET_CAPACITY, D], dtype=pl.BF16)
@@ -1101,7 +1095,11 @@ def l2_decode_fwd_dspark(
         _project_local_vocab_active(
             target_normalized, lm_head_weight, target_logits, verify_active_tokens
         )
-        _greedy_sample_active(target_logits, target_sampled_ids, verify_active_tokens)
+        dspark_rejection_sample(
+            target_logits, draft_ids, active_widths,
+            sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds,
+            position_ids, target_sampled_ids, verify_active_tokens,
+        )
 
     # 5. On-device greedy accept + state/Engram-history advance + batched draft KV context publish.
     ctx_slots = pl.create_tensor([TARGET_CAPACITY], dtype=pl.INT64)
@@ -1134,6 +1132,10 @@ def l3_decode_fwd_dspark(
     propose_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
     moe_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
     attention_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
+    sampling_temperatures: pl.Tensor[[EP_SIZE, DSPARK_MAX_REQS], pl.FP32],
+    sampling_top_ks: pl.Tensor[[EP_SIZE, DSPARK_MAX_REQS], pl.INT32],
+    sampling_top_ps: pl.Tensor[[EP_SIZE, DSPARK_MAX_REQS], pl.FP32],
+    sampling_seeds: pl.Tensor[[EP_SIZE, DSPARK_MAX_REQS], pl.INT64],
     # Resident embeddings and Engram tables (In).
     target_embedding_weight: pl.Tensor[[EP_SIZE, VOCAB_DYN, D], pl.BF16],
     draft_embedding_weight: pl.Tensor[[EP_SIZE, VOCAB_DYN, D], pl.BF16],
@@ -1364,6 +1366,7 @@ def l3_decode_fwd_dspark(
             window_table[rank], window_ring_lens[rank],
             c2a_index_block_table[rank], c1a_index_block_table[rank],
             propose_num_tokens, moe_num_tokens, attention_num_tokens,
+            sampling_temperatures[rank], sampling_top_ks[rank], sampling_top_ps[rank], sampling_seeds[rank],
             target_embedding_weight[rank], draft_embedding_weight[rank],
             engram_token_map[rank], engram_multipliers[rank], engram_primes[rank], engram_offsets[rank],
             engram_payload, engram_scales,

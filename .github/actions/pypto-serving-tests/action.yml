@@ -12,7 +12,7 @@ inputs:
     description: Workspace-relative path where pypto-serving should be checked out.
     required: true
   model-name:
-    description: Serving model guard to run (qwen3-14b, deepseek-v4, or deepseek-dspark).
+    description: Serving model guard to run (qwen3-14b, deepseek-v4, deepseek-dspark, or deepseek-v41-a5).
     required: true
   deepseek-mtp-cases:
     description: >-
@@ -32,6 +32,19 @@ inputs:
       unit tests, which "k7" skips.
     required: false
     default: "k7"
+  deepseek-v41-a5-cases:
+    description: >-
+      Which DeepSeek V4.1 A5 serving cases to run: "k3" runs the DP4 DSpark
+      K=3 HTTP guard alone (one 4-card server), "all" runs the whole accuracy
+      file.
+    required: false
+    default: "k3"
+  v41-diagnostics-dir:
+    description: >-
+      Optional directory where the DeepSeek V4.1 A5 test writes server logs
+      and probe artifacts for failure upload.
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -52,6 +65,7 @@ runs:
           qwen3-14b)       key=PYPTO_QWEN3_MODEL_DIR;      value="${PYPTO_QWEN3_MODEL_DIR:-}" ;;
           deepseek-v4)     key=PYPTO_DSV4_MODEL_DIR;      value="${PYPTO_DSV4_MODEL_DIR:-}" ;;
           deepseek-dspark) key=PYPTO_DSV4_DSPARK_MODEL_DIR; value="${PYPTO_DSV4_DSPARK_MODEL_DIR:-}" ;;
+          deepseek-v41-a5) key=PYPTO_DSV41_MODEL_DIR;     value="${PYPTO_DSV41_MODEL_DIR:-}" ;;
           *) echo "::error::unknown model-name '$MODEL_NAME'"; exit 1 ;;
         esac
         if [ -z "$value" ]; then
@@ -213,4 +227,78 @@ runs:
         run_cmd="$run_cmd python -m pytest $pytest_target -q -s"
         task-submit --device auto --device-num 8 --ignore-whitelist \
           --timeout 3600 --max-time 2400 \
+          --run "$run_cmd"
+
+    - name: Run pypto-serving DeepSeek V4.1 A5 accuracy test
+      if: ${{ inputs.model-name == 'deepseek-v41-a5' }}
+      shell: bash
+      env:
+        PYPTO_DSV41_MODEL_DIR: ${{ steps.model.outputs.dir }}
+        PYPTO_WORKER_INIT_TIMEOUT: '3600'
+        PYPTO_DSV41_DIAGNOSTICS_DIR: ${{ inputs.v41-diagnostics-dir }}
+        V41_CASES: ${{ inputs.deepseek-v41-a5-cases }}
+        PYPTO_LIB_CHECKOUT: ${{ inputs.pypto-lib-checkout-path }}
+        PYPTO_SERVING_CHECKOUT: ${{ inputs.pypto-serving-checkout-path }}
+      run: |
+        # "k3" selects the DP4 DSpark K=3 case by node id: one 4-card server
+        # start covering chunked prefill, prefix cache, bounded decoder replay,
+        # and speculative decoding. A renamed case id makes pytest exit 4 (no
+        # tests ran) rather than silently widening the run.
+        test_file=tests/test_deepseek_v41_serving.py
+        v41_test=test_v41_dp4_http_answer
+        case "$V41_CASES" in
+          k3)  pytest_target="'$test_file::$v41_test[k3]'" ;;
+          all) pytest_target="$test_file" ;;
+          *) echo "::error::unknown deepseek-v41-a5-cases '$V41_CASES' (expected k3 or all)"; exit 1 ;;
+        esac
+
+        # Keep kernels from different compiler revisions in separate caches and
+        # prune stale PyPTO HEAD revision caches older than two days.
+        pypto_commit=$(git -C "$PYPTO_SRC" rev-parse HEAD)
+        cache_root="$CI_CACHE_ROOT/jit-pypto-lib-serving-v41-$RUNNER_NAME"
+        cache_dir_raw="$cache_root/$pypto_commit"
+        if [ -d "$cache_root" ]; then
+          find "$cache_root" -mindepth 1 -maxdepth 1 -type d ! -name "$pypto_commit" -mtime +2 -exec rm -rf -- {} + 2>/dev/null || true
+        fi
+        printf -v cache_dir '%q' "$cache_dir_raw"
+
+        # Normalize every env var hashed by PyPTO's persistent JIT cache
+        # (build_context + _semantic_environment) identically across CPU
+        # precompile and the task-submit child shell.
+        printf -v lib_checkout_q '%q' "$GITHUB_WORKSPACE/$PYPTO_LIB_CHECKOUT"
+        printf -v serving_checkout_q '%q' "$GITHUB_WORKSPACE/$PYPTO_SERVING_CHECKOUT"
+        printf -v ptoas_root_q '%q' "$PTOAS_ROOT"
+        jit_env_init="cd $serving_checkout_q"
+        jit_env_init="$jit_env_init && unset LD_LIBRARY_PATH PYTHONPATH PTOAS_PYTHON PYTHONHOME PYTHONUSERBASE PYTHONNOUSERSITE PYTHONSAFEPATH PYTHONOPTIMIZE LC_CTYPE SOURCE_DATE_EPOCH PYTHONHASHSEED CCACHE_CC CCACHE_COMPILER CCACHE_CONFIGPATH CCACHE_DISABLE CCACHE_NODISABLE CCACHE_PREFIX CCACHE_PREFIX_CPP PTO_ISA_ROOT PYPTO_LIB_ROOT"
+        jit_env_init="$jit_env_init && export LANG=C.UTF-8 LC_ALL=C.UTF-8 PTOAS_ROOT=$ptoas_root_q"
+        jit_env_init="$jit_env_init && source $lib_checkout_q/activate.sh"
+        jit_env_init="$jit_env_init && export PYTHONPATH=$serving_checkout_q\${PYTHONPATH:+:\$PYTHONPATH}"
+
+        # Precompile V4.1 programs on CPU into the shared JIT cache before
+        # acquiring 4 A5 NPU cards so cold builds do not hold devices idle.
+        (
+          eval "$jit_env_init"
+          PYPTO_CACHE=1 PYPTO_CACHE_READONLY=0 PYPTO_CACHE_DIR="$cache_dir_raw" \
+            python -m pypto_serving.model.deepseek_v41.precompile \
+            --platform a5 --dp 4 --max-num-batched-tokens 4096 --num-speculative-tokens 3 \
+            --chip-runtime host_build_graph --skip-if-uncacheable
+        )
+
+        printf -v model_dir_q '%q' "$PYPTO_DSV41_MODEL_DIR"
+        run_cmd="$jit_env_init"
+        run_cmd="$run_cmd && TASK_DEVICE=\$TASK_DEVICE"
+        run_cmd="$run_cmd PYPTO_DSV41_MODEL_DIR=$model_dir_q"
+        run_cmd="$run_cmd PYPTO_WORKER_INIT_TIMEOUT=$PYPTO_WORKER_INIT_TIMEOUT"
+        if [ -n "${PYPTO_DSV41_DIAGNOSTICS_DIR:-}" ]; then
+          printf -v diagnostics_q '%q' "$PYPTO_DSV41_DIAGNOSTICS_DIR"
+          run_cmd="$run_cmd PYPTO_DSV41_DIAGNOSTICS_DIR=$diagnostics_q"
+        fi
+        run_cmd="$run_cmd PYPTO_CACHE=1 PYPTO_CACHE_READONLY=0 PYPTO_CACHE_DIR=$cache_dir"
+        if [ -n "${PYPTO_V41_PREPACKED_WEIGHTS:-}" ]; then
+          printf -v sidecar_q '%q' "$PYPTO_V41_PREPACKED_WEIGHTS"
+          run_cmd="$run_cmd PYPTO_V41_PREPACKED_WEIGHTS=$sidecar_q"
+        fi
+        run_cmd="$run_cmd python -m pytest $pytest_target -q -s"
+        task-submit --device auto --device-num 4 \
+          --timeout 4500 --max-time 4500 \
           --run "$run_cmd"

@@ -53,12 +53,11 @@ def l2_expand_compact_input(
 
 @pl.jit.host
 def l3_expand_compact_input(
-    embedding: pl.Tensor[[INPUT_RANKS, INPUT_ROWS, INPUT_D], pl.BF16],
-    x_hc: pl.Out[pl.Tensor[[INPUT_RANKS, INPUT_ROWS, INPUT_HC, INPUT_D], pl.FP32]],
+    embedding: pl.Array[INPUT_RANKS, pl.Tensor[[INPUT_ROWS, INPUT_D], pl.BF16]],
+    x_hc: pl.Out[pl.Array[INPUT_RANKS, pl.Tensor[[INPUT_ROWS, INPUT_HC, INPUT_D], pl.FP32]]],
 ):
     for rank in pl.range(pld.world_size()):
         l2_expand_compact_input(embedding[rank], x_hc[rank], device=rank)
-    return x_hc
 
 
 INIT_KV_CACHE_BLOCKS = pl.dynamic("LOWLAT_INIT_KV_CACHE_BLOCKS")
@@ -163,14 +162,14 @@ def l3_initialize_prefill_caches(
     hca_compress_state_pattern: pl.Tensor[[INPUT_RANKS, 1, 1024], pl.FP32],
     csa_compress_state_pattern: pl.Tensor[[INPUT_RANKS, 1, 2048], pl.FP32],
     csa_inner_compress_state_pattern: pl.Tensor[[INPUT_RANKS, 1, 512], pl.FP32],
-    kv_cache: pl.Out[pl.Tensor[[INPUT_RANKS, INIT_KV_CACHE_BLOCKS, 128, 1, 512], pl.BF16]],
-    hca_cmp_kv: pl.Out[pl.Tensor[[INPUT_RANKS, INIT_HCA_CMP_KV_BLOCKS, 1, 1, 512], pl.BF16]],
-    csa_cmp_kv: pl.Out[pl.Tensor[[INPUT_RANKS, INIT_CSA_CMP_KV_BLOCKS, 32, 1, 512], pl.BF16]],
-    idx_kv_cache: pl.Out[pl.Tensor[[INPUT_RANKS, INIT_IDX_KV_CACHE_BLOCKS, 32, 1, 128], pl.INT8]],
-    idx_kv_scale: pl.Out[pl.Tensor[[INPUT_RANKS, INIT_IDX_KV_SCALE_BLOCKS, 32, 1, 1], pl.FP32]],
-    hca_compress_state: pl.Out[pl.Tensor[[INPUT_RANKS, INIT_HCA_COMPRESS_STATE_BLOCKS, 8, 1024], pl.FP32]],
-    csa_compress_state: pl.Out[pl.Tensor[[INPUT_RANKS, INIT_CSA_COMPRESS_STATE_BLOCKS, 4, 2048], pl.FP32]],
-    csa_inner_compress_state: pl.Out[pl.Tensor[[INPUT_RANKS, INIT_CSA_INNER_COMPRESS_STATE_BLOCKS, 4, 512], pl.FP32]],
+    kv_cache: pl.Out[pl.Array[INPUT_RANKS, pl.Tensor[[INIT_KV_CACHE_BLOCKS, 128, 1, 512], pl.BF16]]],
+    hca_cmp_kv: pl.Out[pl.Array[INPUT_RANKS, pl.Tensor[[INIT_HCA_CMP_KV_BLOCKS, 1, 1, 512], pl.BF16]]],
+    csa_cmp_kv: pl.Out[pl.Array[INPUT_RANKS, pl.Tensor[[INIT_CSA_CMP_KV_BLOCKS, 32, 1, 512], pl.BF16]]],
+    idx_kv_cache: pl.Out[pl.Array[INPUT_RANKS, pl.Tensor[[INIT_IDX_KV_CACHE_BLOCKS, 32, 1, 128], pl.INT8]]],
+    idx_kv_scale: pl.Out[pl.Array[INPUT_RANKS, pl.Tensor[[INIT_IDX_KV_SCALE_BLOCKS, 32, 1, 1], pl.FP32]]],
+    hca_compress_state: pl.Out[pl.Array[INPUT_RANKS, pl.Tensor[[INIT_HCA_COMPRESS_STATE_BLOCKS, 8, 1024], pl.FP32]]],
+    csa_compress_state: pl.Out[pl.Array[INPUT_RANKS, pl.Tensor[[INIT_CSA_COMPRESS_STATE_BLOCKS, 4, 2048], pl.FP32]]],
+    csa_inner_compress_state: pl.Out[pl.Array[INPUT_RANKS, pl.Tensor[[INIT_CSA_INNER_COMPRESS_STATE_BLOCKS, 4, 512], pl.FP32]]],
 ):
     for rank in pl.range(pld.world_size()):
         l2_initialize_prefill_caches(
@@ -187,4 +186,3 @@ def l3_initialize_prefill_caches(
             csa_inner_compress_state[rank],
             device=rank,
         )
-    return kv_cache, hca_cmp_kv, csa_cmp_kv, idx_kv_cache, idx_kv_scale, hca_compress_state, csa_compress_state, csa_inner_compress_state
