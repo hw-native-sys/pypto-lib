@@ -342,8 +342,8 @@ def l2_decode_fwd_dspark(
     shared_w2_scale: pl.Tensor[[TARGET_FWD_WEIGHT_BANK_SIZE * (TARGET_FWD_MOE_INTER // TARGET_FWD_MX_GROUP), D], pl.FP8E8M0],
     shared_w3: pl.Tensor[[TARGET_FWD_WEIGHT_BANK_SIZE, D, TARGET_FWD_MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[TARGET_FWD_WEIGHT_BANK_SIZE * (D // TARGET_FWD_MX_GROUP), TARGET_FWD_MOE_INTER], pl.FP8E8M0],
-    local_moe_tokens: pl.Scalar[pl.INT32],
-    local_attn_tokens: pl.Scalar[pl.INT32],
+    moe_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
+    attention_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
     final_norm_weight: pl.Tensor[[D], pl.BF16],
     lm_head_weight: pl.Tensor[[D, TARGET_FWD_VOCAB_PER_TP], pl.BF16, pl.NZ],
     sampling_temperatures: pl.Tensor[[DECODE_BATCH], pl.FP32],
@@ -441,6 +441,9 @@ def l2_decode_fwd_dspark(
     committed: pl.Out[pl.Tensor[[DECODE_BATCH], pl.INT32]],
     rank: pl.Scalar[pl.INT32],
 ) -> None:
+    local_moe_tokens = pl.read(moe_num_tokens, [rank])
+    local_attn_tokens = pl.read(attention_num_tokens, [rank])
+    # Select this rank's outer Calendar bucket from its empty/active prefix state.
     attn_empty = pl.cast(local_attn_tokens <= 0, pl.INT64)
     moe_empty = pl.cast(local_moe_tokens <= 0, pl.INT64)
     pl.system.set_outer_calendar_hash(attn_empty * 2 + moe_empty)
@@ -1016,14 +1019,9 @@ def l3_decode_fwd_dspark(
     markov_logits_window = pld.window(markov_logits_window_buf, [MARKOV_MAX_LOGIT_ROWS, MARKOV_VOCAB], dtype=pl.BF16)
     markov_logits_done = pld.window(markov_logits_done_buf, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
 
-    # Group positive batches whose live counts can be shared across ranks.
-    first_attn_tokens = pl.read(attention_num_tokens, [0])
-    first_moe_tokens = pl.read(moe_num_tokens, [0])
-    uniform_active = pld.world_size() == EP_SIZE and first_attn_tokens > 0 and first_moe_tokens > 0
-    for peer in pl.unroll(1, EP_SIZE):
-        uniform_active = uniform_active and pl.read(attention_num_tokens, [peer]) == first_attn_tokens
-        uniform_active = uniform_active and pl.read(moe_num_tokens, [peer]) == first_moe_tokens
-    if uniform_active:
+    # Each L2 CHIP orchestration selects its own outer Calendar bucket via
+    # pl.system.set_outer_calendar_hash, so full-world EP runs always submit as one SPMD group.
+    if pld.world_size() == EP_SIZE:
         with pld.spmd(EP_SIZE):
             rank = pld.rank_idx()
             l2_decode_fwd_dspark(
@@ -1046,7 +1044,7 @@ def l3_decode_fwd_dspark(
                 routed_w1_scale[rank], routed_w2[rank], routed_w2_scale[rank], routed_w3[rank],
                 routed_w3_scale[rank], shared_w1[rank], shared_w1_scale[rank], shared_w2[rank],
                 shared_w2_scale[rank], shared_w3[rank], shared_w3_scale[rank],
-                first_moe_tokens, first_attn_tokens, final_norm_weight[rank], lm_head_weight[rank],
+                moe_num_tokens, attention_num_tokens, final_norm_weight[rank], lm_head_weight[rank],
                 sampling_temperatures[rank], sampling_top_ps[rank],
                 sampling_seeds[rank],
                 draft_table[rank], draft_rope_table[rank],
@@ -1089,8 +1087,6 @@ def l3_decode_fwd_dspark(
             )
     else:
         for rank in pl.range(pld.world_size()):
-            local_moe_tokens = pl.read(moe_num_tokens, [rank])
-            local_attn_tokens = pl.read(attention_num_tokens, [rank])
             l2_decode_fwd_dspark(
                 slot_ids[rank], generations[rank],
                 wqkv[rank], wqkv_indexed[rank], draft_wqkv[rank],
@@ -1111,7 +1107,7 @@ def l3_decode_fwd_dspark(
                 routed_w1_scale[rank], routed_w2[rank], routed_w2_scale[rank], routed_w3[rank],
                 routed_w3_scale[rank], shared_w1[rank], shared_w1_scale[rank], shared_w2[rank],
                 shared_w2_scale[rank], shared_w3[rank], shared_w3_scale[rank],
-                local_moe_tokens, local_attn_tokens, final_norm_weight[rank], lm_head_weight[rank],
+                moe_num_tokens, attention_num_tokens, final_norm_weight[rank], lm_head_weight[rank],
                 sampling_temperatures[rank], sampling_top_ps[rank],
                 sampling_seeds[rank],
                 draft_table[rank], draft_rope_table[rank],
