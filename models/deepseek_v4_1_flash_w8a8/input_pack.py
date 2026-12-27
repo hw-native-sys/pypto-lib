@@ -165,15 +165,12 @@ def l2_input_pack_with_pre_mix(
 @pl.jit.host
 def l3_input_pack(
     input_ids: pl.Tensor[[16, TOKEN_DYN], pl.INT64],
-    embed_weight: pl.Tensor[[16, VOCAB_DYN, D], pl.BF16],
-    x_hc: pl.Out[pl.Tensor[[16, TOKEN_DYN, HC_MULT, D], pl.FP32]],
-    pre_mix: pl.Out[pl.Tensor[[16, TOKEN_DYN, HC_MULT], pl.FP32]],
+    embed_weight: pl.Array[16, pl.Tensor[[VOCAB_DYN, D], pl.BF16]],
+    x_hc: pl.Out[pl.Array[16, pl.Tensor[[TOKEN_DYN, HC_MULT, D], pl.FP32]]],
+    pre_mix: pl.Out[pl.Array[16, pl.Tensor[[TOKEN_DYN, HC_MULT], pl.FP32]]],
 ):
     """Gather BF16 embeddings into FP32 mHC lanes and identity pre-mix on all 16 EP ranks."""
     input_ids.bind_dynamic(1, TOKEN_DYN)
-    embed_weight.bind_dynamic(1, VOCAB_DYN)
-    x_hc.bind_dynamic(1, TOKEN_DYN)
-    pre_mix.bind_dynamic(1, TOKEN_DYN)
     for rank in pl.range(pld.world_size()):
         l2_input_pack_with_pre_mix(
             input_ids[rank], embed_weight[rank], x_hc[rank], pre_mix[rank], device=rank,

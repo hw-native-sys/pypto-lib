@@ -412,10 +412,9 @@ def l3_device_lookup(
     scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, HEAD_DIM // 32], pl.UINT8],
     active_counts: pl.Tensor[[EP_SIZE], pl.INT32],
     previous_counts: pl.Tensor[[EP_SIZE], pl.INT32],
-    output: pl.Out[pl.Tensor[[EP_SIZE, 2, T_DYN, ENGRAM_K], pl.BF16]],
+    output: pl.Out[pl.Array[EP_SIZE, pl.Tensor[[2, T_DYN, ENGRAM_K], pl.BF16]]],
 ):
     """Dispatch the device lookup on every participating EP rank."""
-    output.bind_dynamic(2, T_DYN)
     req_ids_buf = pld.alloc_window_buffer([EP_SIZE, ENGRAM_CHUNK_IDS], dtype=pl.INT32)
     out_win_buf = pld.alloc_window_buffer([EP_SIZE * ENGRAM_CHUNK_IDS, HEAD_DIM], dtype=pl.BF16)
     out_slots_buf = pld.alloc_window_buffer([EP_SIZE, ENGRAM_CHUNK_IDS], dtype=pl.INT32)

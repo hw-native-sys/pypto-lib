@@ -25,6 +25,13 @@ projection weights use INT8. For prepared BF16 projections, call
 `config.configure(input_dtype="BF16", rms_norm_eps=...)` with the source
 model's epsilon before importing either forward module.
 
+For L3 parameters declared as `pl.Array`, bind one tensor per worker in
+rank order. Each element keeps its local shape and layout, including the
+matrix dimension of an NZ weight bank. For CPU-backed arrays such as
+Host logits, allocate shared storage before worker initialization and
+keep the per-rank views alive until the dispatch completes. Page tables
+and sampling inputs declared as `pl.Tensor` keep their leading rank axis.
+
 For a packed Decode graph, set `tp`, `request_slots` and `decode_capacity`
 in the same configuration call. The supported capacities are 16, 32 and
 80 rows. TP2 with four slots and TP4 with eight or sixteen slots use transposed NZ
@@ -84,7 +91,9 @@ single-request graph with the checkpoint's BF16 Q-A/KV format for DSpark.
 Use `utils.draft_metadata` to build the drafter inputs and `utils.accept`
 to select the verified prefix and the next token. After acceptance, publish
 target taps for committed rows through `l3_context`, starting at the old
-anchor position, and wait for publication before the next `l3_drafter` call.
+anchor position. Bind the target's rank-local `target_hidden` array as
+`taps` and use the same resident array for `cache` and `l3_drafter`'s
+`draft_cache`. Wait for publication before the next `l3_drafter` call.
 Do not publish taps for draft rows that were not committed.
 
 For TP1/DP16/EP16 and TP2/DP8/EP16 DSpark K=5 decoding,
