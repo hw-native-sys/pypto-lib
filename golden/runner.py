@@ -654,6 +654,7 @@ def _stale_cpps(work_dir: Path, *, platform: str) -> list[Path]:
     builtin and VPTO helper caches belong to the runtime.
     """
     stale: list[Path] = []
+    compiler = None
     # L3 artifacts contain one complete chip build per next_levels/{rank}.
     bases = [work_dir]
     next_levels = work_dir / "next_levels"
@@ -663,13 +664,10 @@ def _stale_cpps(work_dir: Path, *, platform: str) -> list[Path]:
         sidecars: dict[Path, set[tuple[Path, ...]]] = {}
         config_path = base / "kernel_config.py"
         if config_path.is_file():
-            from pypto._external_source import kernel_binary_cache_path
+            from pypto.runtime import device_runner
             from pypto.runtime._artifact_sources import read_kernel_config
-            from pypto.runtime.device_runner import (
-                _generated_cache_identity,
-                _generated_code_key,
-            )
 
+            options_id = getattr(device_runner, "_compile_options_identity", None)
             for kernel in read_kernel_config(config_path).KERNELS:
                 source = Path(kernel["source"])
                 expected = sidecars.setdefault(source.resolve(), set())
@@ -677,20 +675,23 @@ def _stale_cpps(work_dir: Path, *, platform: str) -> list[Path]:
                     # These never have source-adjacent binaries; their content
                     # and toolchain identity are checked by the runtime cache.
                     continue
+                generated = device_runner._generated_code_key(kernel) is not None
+                if not generated and options_id is None:
+                    expected.add((source.with_suffix(".so"), source.with_suffix(".o")))
+                    continue
+                if compiler is None:
+                    compiler = device_runner.KernelCompiler(platform=platform)
                 stem = source.stem
-                if _generated_code_key(kernel) is not None:
-                    identity = _generated_cache_identity(kernel)
-                    stem += f"_{identity}"
-                    if platform.endswith("sim"):
-                        expected.add((source.with_name(stem + ".so"),))
-                    else:
-                        binary = kernel_binary_cache_path(
-                            base / "cache", source=source, core_type=kernel["core_type"],
-                            func_id=identity, platform=platform, external=False,
-                        )
-                        expected.add((binary, source.with_name(stem + ".o")))
+                if generated:
+                    stem += f"_{device_runner._generated_cache_identity(kernel)}"
+                if options_id is not None:
+                    stem += f"_options_{options_id(compiler, kernel['core_type'])}"
+                if platform.endswith("sim"):
+                    expected.add((source.with_name(stem + ".so"),))
                 else:
-                    expected.add((source.with_name(stem + ".so"), source.with_name(stem + ".o")))
+                    # Only generated code reaches here. Its key excludes external include paths.
+                    binary = device_runner._kernel_cache_file(base / "cache", kernel, platform, "", "", compiler)
+                    expected.add((binary, source.with_name(stem + ".o")))
 
         for sub in ("kernels", "orchestration"):
             root = base / sub

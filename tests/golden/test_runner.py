@@ -2267,7 +2267,7 @@ class TestGeneratedCppCache:
     def _compile_sidecar(kernel, platform="a5sim", *, cache_dir=None):
         # Exercise the real runtime cache writer with a fake byte producer.
         # This cannot invoke a native compiler or initialize a device.
-        from pypto.runtime.device_runner import _compile_single_kernel
+        from pypto.runtime.device_runner import KernelCompiler, _compile_single_kernel
 
         # ELF64 with a section-name table and a linked device entry at the
         # beginning of .text. Exercise the production image checks and extraction.
@@ -2282,8 +2282,8 @@ class TestGeneratedCppCache:
         image[88:88 + len(text)] = text
         struct.pack_into("<IIQQQQIIQQ", image, section_table + 64, 1, 3, 0, 0, 64, len(names), 0, 0, 1, 0)
         struct.pack_into("<IIQQQQIIQQ", image, section_table + 128, 11, 1, 6, 0x1000, 88, len(text), 0, 0, 4, 0)
-        compiler = MagicMock()
-        compiler.compile_incore.return_value = bytes(image)
+        compiler = KernelCompiler(platform=platform)
+        compiler.compile_incore = MagicMock(return_value=bytes(image))
         _compile_single_kernel(kernel, compiler, platform, "", "hbg", cache_dir=cache_dir)
         compiler.compile_incore.assert_called_once()
 
@@ -2418,16 +2418,27 @@ class TestGeneratedCppCache:
         assert _stale_cpps(tmp_path, platform="a5sim") == []
 
     @pytest.mark.parametrize("platform", ["a5", "a5sim"])
-    def test_legacy_registration_uses_plain_sibling(self, tmp_path, platform):
+    def test_legacy_registration_checks_runtime_sibling(self, tmp_path, platform):
         kernel = self._kernel(tmp_path)
         del kernel["code_name"]
         self._config(tmp_path, [kernel])
-        self._compile_sidecar(kernel)
+        self._compile_sidecar(kernel, platform)
         assert _stale_cpps(tmp_path, platform=platform) == []
         cpp = Path(kernel["source"])
-        cpp.with_suffix(".o").write_bytes(b"old legacy binary")
-        _set_mtime(cpp.with_suffix(".o"), cpp.stat().st_mtime - 100)
+        (sidecar,) = cpp.parent.glob("shared*.so" if platform.endswith("sim") else "shared*.o")
+        _set_mtime(sidecar, cpp.stat().st_mtime - 100)
         assert _stale_cpps(tmp_path, platform=platform) == [cpp]
+
+    def test_replay_requires_matching_compile_options(self, tmp_path):
+        from pypto.runtime import device_runner
+
+        if not hasattr(device_runner, "_compile_options_identity"):
+            pytest.skip("SDK predates option-specific kernel binaries")
+        kernel = self._kernel(tmp_path)
+        self._config(tmp_path, [kernel])
+        self._compile_sidecar(kernel)
+        with patch.object(device_runner, "_compile_options_identity", return_value="different"):
+            assert _stale_cpps(tmp_path, platform="a5sim") == [Path(kernel["source"])]
 
     @pytest.mark.parametrize("fresh", [False, True])
     def test_setup_invalidates_only_missing_generated_cache(self, tmp_path, fresh):
