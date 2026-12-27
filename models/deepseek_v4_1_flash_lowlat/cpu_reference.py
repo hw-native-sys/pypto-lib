@@ -33,7 +33,7 @@ from .quant import (
     FP4_VALUES, interleave_w13, pack_fp4_panels, pack_fp4_w13_lanes, pack_fp8_nz, pack_mx_b_scale,
     pack_mx_b_scale_banks, pack_routed_nz, unpack_fp4_panels, unpack_fp4_w13_lanes,
 )
-from .tp_embedding import golden_embedding
+from .tp_embedding import embedding_case_ids, golden_embedding
 from .validation import operator_specs
 
 
@@ -95,7 +95,7 @@ def check_collectives(tp):
 
     vocab = FLASH.vocab_size
     table = (torch.arange(vocab) % 251).bfloat16()[:, None].expand(-1, D)
-    ids = torch.tensor([0, vocab // tp - 1, vocab // tp, vocab - 1, 0, vocab // 2])
+    ids = embedding_case_ids(tp)
     shards = table.unflatten(0, (tp, -1))
     hc, mix = golden_embedding(ids, shards)
     lookup = torch.zeros(T, D)
@@ -186,7 +186,7 @@ def check_moe():
         hidden = activation(F.silu(g) * u)
         return torch.stack([a @ b for a, b in zip(hidden.chunk(tp, 1), dense(w2).chunk(tp, 0))])
 
-    for topk, rows in ((FLASH.num_experts_per_tok, T), (3, 5)):
+    for topk, rows in ((FLASH.num_experts_per_tok, T), (3, DRAFT_T)):
         scores = torch.logaddexp(torch.zeros(rows, experts), x[:rows].float() @ gate.float().T).sqrt()
         idx = (scores + bias).topk(topk).indices
         coeff = scores.gather(1, idx)

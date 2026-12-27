@@ -63,6 +63,7 @@ QUERY_ROWS = DECODE_BATCH * DSPARK_QUERY_WIDTH
 PADDED_ROWS = (TARGET_ROWS + 15) // 16 * 16
 PREPARE_STARTS = DECODE_BATCH + 1
 ACCEPT_ROW_WORK = TARGET_ROWS + QUERY_ROWS
+ACCEPT_WORKERS = min(64, ACCEPT_ROW_WORK)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -89,6 +90,7 @@ def decode_prepare(
     mesh_window: pld.DistributedTensor,
     mesh_signal: pld.DistributedTensor,
     rank: pl.Scalar[pl.INT32],
+    defer_embed: pl.constexpr = False,
 ):
     """Build target-row metadata with 64 AIV workers, then pack embeddings."""
     window_table.bind_dynamic(1, WINDOW_TABLE_DYN)
@@ -204,9 +206,10 @@ def decode_prepare(
                             delta = pl.sub(slots, indices)
                             indices = pl.add(indices, pl.mul(mask, delta))
             window_indices[row:row + 1, :] = indices
-    tp_embedding(padded_ids, embedding_weight, x_hc, pre_mix,
-                 mesh_window, mesh_signal, rank, 1, TARGET_ROWS)
-    return x_hc, pre_mix, active_widths
+    if not defer_embed:
+        tp_embedding(padded_ids, embedding_weight, x_hc, pre_mix,
+                     mesh_window, mesh_signal, rank, 1, TARGET_ROWS)
+    return x_hc, pre_mix, active_widths, padded_ids
 
 
 @pl.jit.inline(auto_scope=False)
@@ -321,8 +324,8 @@ def decode_accept(
                 first = pl.cast((anchor + accepted) * can_draft, pl.INT32)
                 pl.write(first_query_positions, [request], first)
                 pl.write(original_anchors, [request], anchor)
-    for core in pl.spmd(64, name_hint='accept_rows'):
-        for work in pl.range(core, ACCEPT_ROW_WORK, 64):
+    for core in pl.spmd(ACCEPT_WORKERS, name_hint='accept_rows'):
+        for work in pl.range(core, ACCEPT_ROW_WORK, ACCEPT_WORKERS):
             if work < TARGET_ROWS:
                 request = work // ROWS
                 offset = work % ROWS
