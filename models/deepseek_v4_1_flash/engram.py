@@ -223,7 +223,7 @@ def dspark_engram_hash(
 
 
 @pl.jit.inline(auto_scope=False)
-def _engram_gate_masked(
+def engram_gate_masked(
     kv: pl.Tensor,
     weight: pl.Tensor,
     x: pl.Tensor,
@@ -1872,23 +1872,31 @@ def engram_mxfp8_project_large(
 
 
 @pl.jit.inline(auto_scope=False)
+def allocate_engram_activations(padded_rows: pl.Scalar[pl.INDEX]):
+    """Allocate one FP8 activation panel and its packed scales."""
+    payload = pl.create_tensor([padded_rows, ENGRAM_K], dtype=pl.FP8E4M3FN)
+    scale_blocks = padded_rows * (N_HASH_COLS // HEADS_PER_TILE)
+    activation_scales = pl.create_tensor([scale_blocks, GROUPS_PER_TILE], dtype=pl.FP8E8M0)
+    return payload, activation_scales
+
+
+@pl.jit.inline(auto_scope=False)
 def engram_gather_activations(
     ids: pl.Tensor,
     table: pld.DistributedTensor,
     layer: pl.Scalar[pl.INDEX],
     shard_rows: pl.constexpr,
+    payload: pl.Tensor,
+    activation_scales: pl.Tensor,
     panel_sums: pl.Tensor,
     mask_zero_rows: pl.constexpr,
     input_row: pl.Scalar[pl.INDEX],
     tokens: pl.Scalar[pl.INDEX],
-    row_tile: pl.constexpr,
     scale_rows: pl.constexpr,
 ):
     """Gather a layer into the activation layout consumed by its projection."""
-    padded_rows = (tokens + row_tile - 1) // row_tile * row_tile
-    payload = pl.create_tensor([padded_rows, ENGRAM_K], dtype=pl.FP8E4M3FN)
-    scale_blocks = padded_rows * (N_HASH_COLS // HEADS_PER_TILE)
-    activation_scales = pl.create_tensor([scale_blocks, GROUPS_PER_TILE], dtype=pl.FP8E8M0)
+    padded_rows = pl.tensor.dim(payload, 0)
+    scale_blocks = pl.tensor.dim(activation_scales, 0)
     workers = pl.min(scale_blocks // scale_rows, pl.system.available_aiv_count())
     with pl.spmd(workers, name_hint="engram_lookup_quant") as ready:
         worker = pl.tile.get_block_idx()
@@ -1897,7 +1905,20 @@ def engram_gather_activations(
             ids, table, payload, activation_scales, panel_sums, mask_zero_rows,
             layer, shard_rows, input_row, tokens, padded_rows, worker, worker_count, scale_rows,
         )
-    return payload, activation_scales, ready
+    return ready
+
+
+@pl.jit.inline(auto_scope=False)
+def engram_project_gathered(
+    payload: pl.Tensor, activation_scales: pl.Tensor, wkv_weight: pl.Tensor, wkv_scale: pl.Tensor,
+    kv: pl.Tensor, tokens: pl.Scalar[pl.INDEX], ready: pl.Scalar[pl.TASK_ID], project_after: pl.Scalar[pl.TASK_ID],
+):
+    """Keep the lookup independent of the projection's scheduling dependency."""
+    with pl.spmd(pl.system.available_cluster_count(), deps=[ready, project_after]) as done:
+        kv = engram_mxfp8_project_large(
+            payload, wkv_weight, activation_scales, wkv_scale, kv, tokens, PROJ_M_TILE, 3,
+        )
+    return kv, done
 
 
 @pl.jit.inline(auto_scope=False)
@@ -1913,17 +1934,18 @@ def engram_project_large(
     mask_zero_rows: pl.constexpr,
     input_row: pl.Scalar[pl.INDEX],
     tokens: pl.Scalar[pl.INDEX],
+    project_after: pl.Scalar[pl.TASK_ID],
 ):
     """Project the gathered rows of a single Engram layer in one grid."""
-    payload, activation_scales, ready = engram_gather_activations(
-        ids, table, layer, shard_rows, panel_sums, mask_zero_rows,
-        input_row, tokens, PROJ_M_TILE, MX_ZZ_ROWS,
+    padded_rows = (tokens + PROJ_M_TILE - 1) // PROJ_M_TILE * PROJ_M_TILE
+    payload, activation_scales = allocate_engram_activations(padded_rows)
+    ready = engram_gather_activations(
+        ids, table, layer, shard_rows, payload, activation_scales, panel_sums,
+        mask_zero_rows, input_row, tokens, MX_ZZ_ROWS,
     )
-    with pl.spmd(pl.system.available_cluster_count(), deps=[ready]) as done:
-        kv = engram_mxfp8_project_large(
-            payload, wkv_weight, activation_scales, wkv_scale, kv, tokens, PROJ_M_TILE, 3,
-        )
-    return kv, done
+    return engram_project_gathered(
+        payload, activation_scales, wkv_weight, wkv_scale, kv, tokens, ready, project_after,
+    )
 
 
 @pl.jit.inline(auto_scope=False)
@@ -1942,8 +1964,10 @@ def engram_project_small(
     stages: pl.constexpr,
 ):
     """Use row-major scales for a short prefill fitting in one M tile."""
-    payload, activation_scales, ready = engram_gather_activations(
-        ids, table, layer, shard_rows, panel_sums, True, input_row, tokens, row_tile, 1,
+    padded_rows = (tokens + row_tile - 1) // row_tile * row_tile
+    payload, activation_scales = allocate_engram_activations(padded_rows)
+    ready = engram_gather_activations(
+        ids, table, layer, shard_rows, payload, activation_scales, panel_sums, True, input_row, tokens, 1,
     )
     with pl.spmd(pl.system.available_cluster_count(), deps=[ready]):
         kv = engram_mxfp8_project(
@@ -2038,11 +2062,11 @@ def engram_dual_project(
             # Unmasked gates omit panel sums. The unused argument aliases the KV output.
             _, p0_done = engram_project_large(
                 ids, table, 0, shard_rows, wkv0, wkv_scale0,
-                kv0, kv0, False, 0, tokens,
+                kv0, kv0, False, 0, tokens, pl.system.task_invalid(),
             )
             _, p1_done = engram_project_large(
                 ids, table, 1, shard_rows, wkv1, wkv_scale1,
-                kv1, kv1, False, 0, tokens,
+                kv1, kv1, False, 0, tokens, pl.system.task_invalid(),
             )
     return p0_done, p1_done
 
@@ -2209,6 +2233,8 @@ def engram(
     out: pl.Tensor,
     pre_mix: pl.Tensor,
     active_rows: pl.Scalar[pl.INDEX],
+    first_block: pl.Scalar[pl.INDEX],
+    project_after: pl.Scalar[pl.TASK_ID],
 ):
     """Look up one layer's embeddings, project them, and gate the residual."""
     tokens = pl.tensor.dim(x, 0)
@@ -2217,7 +2243,7 @@ def engram(
     blocks = (active_rows + PREFILL_PROJ_TILE // 2 - 1) // PREFILL_PROJ_TILE
     if active_rows > 0:
         blocks = blocks + 1
-    for block in pl.range(blocks):
+    for block in pl.range(first_block, blocks):
         start = pl.max(0, block * PREFILL_PROJ_TILE - PREFILL_PROJ_TILE // 2)
         stop = pl.min(active_rows, block * PREFILL_PROJ_TILE + PREFILL_PROJ_TILE // 2)
         rows = stop - start
@@ -2239,11 +2265,14 @@ def engram(
                 kv, panel_sums, start, rows, 128, 3,
             )
         else:
+            after = pl.system.task_invalid()
+            if block == first_block:
+                after = project_after
             projected, _ = engram_project_large(
                 ids, table, layer, shard_rows, wkv_weight, wkv_scale,
-                kv, panel_sums, True, start, rows,
+                kv, panel_sums, True, start, rows, after,
             )
-        out = _engram_gate_masked(projected, weight, x, out, panel_sums, start, rows)
+        out = engram_gate_masked(projected, weight, x, out, panel_sums, start, rows)
     if active_rows < tokens:
         output_rows = pl.reshape(out, [tokens * HC_MULT, D])
         pad_workers = pl.min(tokens - active_rows, pl.system.available_aiv_count())
@@ -2615,7 +2644,7 @@ def l2_engram_prefill(
         residual = x[layer]
         engram(
             ids, table, layer, TEST_SHARD_ROWS, wkv, wkv_scale, weight,
-            residual, residual, pre_mix[layer], active,
+            residual, residual, pre_mix[layer], active, 0, pl.system.task_invalid(),
         )
     return x, pre_mix
 
