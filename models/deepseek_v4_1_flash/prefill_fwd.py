@@ -84,7 +84,9 @@ from engram import (
     ENGRAM_STORAGE,
     add_engram_arguments, engram_projection_codegen, validate_engram_group,
     ENGRAM_K, ENGRAM_ROW_BYTES, ENGRAM_SHARD_ROWS, ENGRAM_WEIGHT_N, N_HASH_COLS,
-    engram, zero_engram_window_sources,
+    KV_OUT, MX_ZZ_ROWS, PREFILL_PROJ_TILE, ROW_SUMS,
+    allocate_engram_activations, engram, engram_gate_masked, engram_gather_activations,
+    engram_project_gathered, zero_engram_window_sources,
 )
 from utils import paged_slots, window_metadata
 from lm_head import clear_lm_head_signals, lm_head_after
@@ -191,6 +193,8 @@ MOE_WORKSPACE_BYTES, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET = workspac
 # The host graph keeps the current HC state and attention temporaries live together.
 SMOKE_RING_HEAP_BYTES = max(4 * 1024**3, LOCAL_CAPACITY * 1024**2)
 DRAFT_CACHE_SENTINEL = 71
+ENGRAM_FIRST_ROWS = PREFILL_PROJ_TILE // 2
+ENGRAM_OVERLAP_ROWS = ENGRAM_FIRST_ROWS + PREFILL_PROJ_TILE
 
 
 STAGE_BIAS_SIZE = MOE_TOKENS * N_EXPERTS if BALANCED_PREFILL_ROUTING else N_EXPERTS
@@ -955,6 +959,14 @@ def prefill_fwd(
     c1a_keys = pl.create_tensor([index_rows, INDEX_DIM // 2], dtype=pl.UINT8)
     c1a_key_scales = pl.create_tensor([4 * index_rows, 2], dtype=pl.UINT8)
     sparse_metadata, compact_lens = allocate_reindex_metadata(local_decoder_active)
+    # Retain the first half tile only when a full second projection follows.
+    early_rows = 0
+    if CP_SIZE == 1 and local_encoder_active >= ENGRAM_OVERLAP_ROWS:
+        early_rows = ENGRAM_FIRST_ROWS
+    early_capacity = pl.max(early_rows, 1)
+    early_payload, early_scales = allocate_engram_activations(early_capacity)
+    early_kv = pl.create_tensor([early_capacity, KV_OUT], dtype=pl.BF16)
+    early_sums = pl.create_tensor([early_capacity, ROW_SUMS], dtype=pl.FP32)
     for layer in pl.range(N_LAYERS):
         prev_ready = pl.system.task_invalid()
         stage = layer // 20
@@ -1065,6 +1077,14 @@ def prefill_fwd(
                     pack_x_hc(embedding_ids, embedding_weight, attn_residual, embedding_rows, D)
                     local_pre = pl.reshape(initial_pre, [LOCAL_CAPACITY, HC_MULT])
             else:
+                # Project the head of layer 14 alongside layer 1 HC post. Only the gate needs its residual.
+                project_after = pl.system.task_invalid()
+                if layer == 1 and early_rows > 0:
+                    _projected, project_after = engram_project_gathered(
+                        early_payload, early_scales, engram_wkv[1],
+                        engram_wkv_scale[ENGRAM_K // 32 : 2 * (ENGRAM_K // 32)],
+                        early_kv[:early_rows], early_rows, moe_ready, pl.system.task_invalid(),
+                    )
                 _prefill_hc_post(
                     moe_output, moe_residual, moe_post, moe_mix, attn_residual, local_encoder_active, moe_ready,
                 )
@@ -1072,14 +1092,22 @@ def prefill_fwd(
                 local_engram_ids = engram_ids
                 if CP_SIZE > 1:
                     local_engram_ids = cp_engram_ids
+                first_block = 0
+                if layer == 14 and early_rows > 0:
+                    engram_gate_masked(
+                        early_kv, engram_weight[1], attn_residual, attn_residual, early_sums, 0, early_rows,
+                    )
+                    # Overlap the second projection with HC post while its lookup stays independent.
+                    first_block = 1
+                    project_after = moe_ready
                 engram_slot = layer // 14
                 engram_scale_offset = engram_slot * (ENGRAM_K // 32)
                 layer_engram_scale = engram_wkv_scale[engram_scale_offset : engram_scale_offset + ENGRAM_K // 32]
                 engram(
                     local_engram_ids, engram_payload, engram_slot, ENGRAM_SHARD_ROWS,
                     engram_wkv[engram_slot], layer_engram_scale, engram_weight[engram_slot],
-                    attn_residual, attn_residual, pre_mix=local_pre,
-                    active_rows=pl.cast(local_encoder_active, pl.INDEX),
+                    attn_residual, attn_residual, local_pre, pl.cast(local_encoder_active, pl.INDEX),
+                    first_block, project_after,
                 )
             if local_encoder_active > 0:
                 # The projection reads the input extent and the reduction reads the pre-mix extent.
@@ -1092,6 +1120,13 @@ def prefill_fwd(
                     attn_mix[:encoder_rows, :, :], q_hidden, attn_payload, attn_scales,
                     HC_PRE_ROW_TILE, layer == 0,
                 )
+                if layer == 0 and early_rows > 0:
+                    # Gather on the vector cores during layer 0 attention, before MoE needs both core types.
+                    prev_ready = engram_gather_activations(
+                        engram_ids, engram_payload, 1, ENGRAM_SHARD_ROWS, early_payload[:early_rows],
+                        early_scales[:pl.tensor.dim(early_scales, 0)], early_sums[:early_rows],
+                        True, 0, early_rows, MX_ZZ_ROWS,
+                    )
         elif CP_SIZE == 1 and layer == 20:
             # CP1 decoder rows are in request order. Publish every encoder KV input,
             # but write lazy HC state and both QKV input formats in replay order.
@@ -2757,6 +2792,9 @@ def prefill_forward_ring_heap(specs):
     # Retain both HC residuals, local hidden and outputs, global KV hidden and selection metadata.
     window = by_name["window_indices"].shape[-1]
     hidden = heap_align((local * (3 + 2 * HC_MULT) + CAPACITY) * D * 2)
+    early_rows = ENGRAM_FIRST_ROWS if CP_SIZE == 1 and local >= ENGRAM_OVERLAP_ROWS else 1
+    hidden += heap_align(early_rows * KV_OUT * 2) + heap_align(early_rows * ROW_SUMS * 4)
+    hidden += heap_align(early_rows * ENGRAM_K) + heap_align(early_rows * (ENGRAM_K // 32))
     indices = heap_align(local * (3 * window + 2 * INDEX_TOPK + INDEX_POOL_BLOCKS) * 4)
     if CP_SIZE == 1:
         # Both stages share their write maps across layers.
