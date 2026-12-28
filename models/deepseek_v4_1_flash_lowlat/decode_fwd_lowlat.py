@@ -23,6 +23,7 @@ import pypto.language.distributed as pld
 import torch
 
 from . import decode_metadata as state_ops
+from . import mla_reuse_v2_pack
 from .comm_mesh import MESH_SIGNAL_ROWS, MESH_WINDOW_ROWS
 from .compressor import STATE_WIDTH
 from .config import (
@@ -76,13 +77,15 @@ from .decode_metadata import (
     commit_drafts,
     decode_accept,
     decode_prepare,
-    decode_publish,
     prepare_rejection_proposals,
     store_greedy_proposal_probs,
     store_proposal_probs,
 )
 from .decode_metadata import ROPE_ROWS_DYN as DRAFT_ROPE_ROWS_DYN
-from .dspark_drafter import FUSE_DSPARK_TP8, MAIN_IN, dspark_drafter
+from .dspark_drafter import (
+    DRAFT_BOUND_BYTES, DSPARK_CTX_WS_BYTES, FUSE_DSPARK_TP8, GROUP_DRAFT, MAIN_IN,
+    bind_draft_weights, dspark_context_precompute, dspark_drafter,
+)
 from .engram import (
     ENGRAM_K,
     ENGRAM_ROWS,
@@ -92,7 +95,6 @@ from .engram import (
     KV_OUT_LOCAL,
     N_HASH_COLS,
     NGRAM_SIZE,
-    engram_hash,
 )
 from .hc import hc_head_norm, hc_head_norm_store
 from .lm_head import (
@@ -101,11 +103,13 @@ from .lm_head import (
     clear_decode_signals,
     clear_decode_signals_guarded,
     lm_head,
+    lm_head_markov_fused_tp8,
     lm_head_draft_fused_tp8,
     lm_head_greedy,
     lm_head_project,
     lm_head_project_direct,
     lm_head_target_greedy_tp8,
+    lm_head_target_tap_tp8,
     publish_first_logit,
 )
 from .markov import (
@@ -129,14 +133,16 @@ from .sample import (
     golden_uniform,
     lm_verify_tp8,
 )
+from .tp_embedding import tp_embedding
 from .vocab_argmax import WINNER_WORDS
 from models.deepseek_v4_1_flash_lowlat.target_layers import (
     C2A_SOURCE_COUNT,
     COMPRESSED_SOURCE_UNITS,
     DSPARK_MAIN_IN,
-    FUSE_ATTN_MESH_MOE,
+    FUSE_FINAL_TARGET_MESH_TP8,
+    FUSE_LM_VERIFY_TP8,
     FUSE_TARGET_ENTRY,
-    FUSE_MOE_MESH_REUSE_ATTN,
+    REUSE_V2,
     FWD_C1A_TABLE_DYN,
     FWD_C2A_TABLE_DYN,
     FWD_CMP_BLOCKS_DYN,
@@ -163,17 +169,17 @@ PADDED_ROWS = (TARGET_ROWS + 15) // 16 * 16
 D = FLASH.hidden_size
 HC_MULT = FLASH.hc_mult
 WINDOW = FLASH.sliding_window
-FUSE_LM_VERIFY_TP8 = DECODE_BATCH == 1 and TP_SIZE == 8 and TARGET_ROWS in (6, 8) and VOCAB == 129280
 FUSE_MARKOV_TP8 = DECODE_BATCH == 1 and TP_SIZE == 8 and DSPARK_QUERY_WIDTH in (5, 7) and VOCAB == 129280
-FUSE_FINAL_TARGET_MESH_TP8 = (
-    GREEDY_DECODE and FUSE_LM_VERIFY_TP8 and MEGA_LM_HEAD_TP8
-    and FUSE_ATTN_MESH_MOE and FUSE_MOE_MESH_REUSE_ATTN
-    and TARGET_ROWS == 8 and DSPARK_QUERY_WIDTH == 7
-)
 FUSE_FINAL_DRAFT_MESH_TP8 = (
     FUSE_DSPARK_TP8 and FUSE_MARKOV_TP8 and MEGA_LM_HEAD_TP8 and DSPARK_QUERY_WIDTH == 7
 )
 GREEDY_MARKOV_MODE = 7 if COMPACT_GREEDY_PROPOSALS else 5
+PRECOMPUTE_DSPARK_CONTEXT = FUSE_DSPARK_TP8 and GROUP_DRAFT
+TARGET_WITH_TAP = (
+    FUSE_FINAL_TARGET_MESH_TP8 and PRECOMPUTE_DSPARK_CONTEXT and FUSE_FINAL_DRAFT_MESH_TP8
+    and COMPACT_GREEDY_PROPOSALS
+)
+FINAL_WIRE_MODE = int(TARGET_WITH_TAP)
 
 
 @pl.jit(auto_scope=False)
@@ -340,16 +346,16 @@ def decode_fwd_rank(
     rank: pl.Scalar[pl.INT32],
 ):
     """Verify one rank's draft block and publish its next proposals."""
-    local_x_hc = pl.create_tensor([PADDED_ROWS, HC_MULT, D], dtype=pl.FP32)
-    local_pre_mix = pl.create_tensor([PADDED_ROWS, HC_MULT], dtype=pl.FP32)
-    local_position_ids = pl.create_tensor([PADDED_ROWS], dtype=pl.INT32)
-    local_request_ids = pl.create_tensor([PADDED_ROWS], dtype=pl.INT32)
-    local_window_slots = pl.create_tensor([PADDED_ROWS], dtype=pl.INT64)
-    local_window_indices = pl.create_tensor([PADDED_ROWS, WINDOW], dtype=pl.INT32)
-    local_c2a_slots = pl.create_tensor([PADDED_ROWS], dtype=pl.INT64)
-    local_c1a_slots = pl.create_tensor([PADDED_ROWS], dtype=pl.INT64)
-    local_query_starts = pl.create_tensor([DECODE_BATCH + 1], dtype=pl.INT32)
-    local_target_hidden_padded = pl.create_tensor([PADDED_ROWS, DSPARK_MAIN_IN], dtype=pl.BF16)
+    local_x_hc = x_hc
+    local_pre_mix = pre_mix
+    local_position_ids = position_ids
+    local_request_ids = request_ids
+    local_window_slots = window_slots
+    local_window_indices = window_indices
+    local_c2a_slots = c2a_slots
+    local_c1a_slots = c1a_slots
+    local_query_starts = query_starts
+    local_target_hidden_padded = target_hidden_padded
     target_window_table.bind_dynamic(1, WINDOW_TABLE_DYN)
     target_c2a_table.bind_dynamic(1, FWD_C2A_TABLE_DYN)
     target_c1a_table.bind_dynamic(1, FWD_C1A_TABLE_DYN)
@@ -375,19 +381,31 @@ def decode_fwd_rank(
     confidences.bind_dynamic(0, B_DYN)
     if HAS_OUTER_CALENDAR_HASH:
         pl.system.set_outer_calendar_hash(0)
+    if TARGET_WITH_TAP:
+        draft_bound = pl.create_tensor([DRAFT_BOUND_BYTES], dtype=pl.UINT8)
+        with pl.spmd(8, name_hint="bind_draft_weights", deps=[]):
+            bind_draft_weights(
+                draft_ffn_norm_weight, draft_hc_ffn_fn, draft_hc_ffn_scale, draft_hc_ffn_base,
+                draft_gate_weight, draft_correction_bias, draft_routed_w13, draft_routed_w13_scale,
+                draft_routed_w2, draft_routed_w2_scale, draft_shared_w1, draft_shared_w1_scale,
+                draft_shared_w2, draft_shared_w2_scale, draft_shared_w3, draft_shared_w3_scale,
+                draft_wq_b, draft_wq_b_scale, draft_wkv, draft_wkv_scale, draft_kv_norm_weight,
+                draft_attn_sink, draft_wo_a, draft_wo_a_scale, draft_wo_b, draft_wo_b_scale,
+                draft_bound, DRAFT_WEIGHT_BANK_SIZE,
+            )
+    else:
+        draft_bound = pl.create_tensor([1], dtype=pl.UINT8)
     sample_row_indices = pl.create_tensor([PADDED_ROWS], dtype=pl.INT32)
-    _embedded, _prepared_mix, _widths, target_ids = decode_prepare(
+    _widths, target_ids, engram_ids = decode_prepare(
         slot_ids, generations, state_tokens, state_meta,
-        active_widths, target_embedding_weight,
-        target_window_table, target_c2a_table, target_c1a_table, local_x_hc,
-        local_pre_mix, local_position_ids, local_request_ids, local_window_slots,
+        active_widths, target_window_table, target_c2a_table, target_c1a_table,
+        local_position_ids, local_request_ids, local_window_slots,
         local_window_indices, local_c2a_slots, local_c1a_slots, local_query_starts, sample_row_indices,
-        mesh_window, mesh_signal, rank, defer_embed=FUSE_TARGET_ENTRY,
+        engram_token_map, engram_multipliers, engram_primes, engram_offsets,
     )
-    engram_ids = engram_hash(
-        state_tokens, state_meta, slot_ids, active_widths, engram_token_map,
-        engram_multipliers, engram_primes, engram_offsets, STATE_ENGRAM_HISTORY_START,
-    )
+    if not FUSE_TARGET_ENTRY:
+        tp_embedding(target_ids, target_embedding_weight, local_x_hc, local_pre_mix,
+                     mesh_window, mesh_signal, rank, 1, TARGET_ROWS)
     # Device metadata masks unused verification rows in this fixed-capacity graph.
     _fwd_x, _fwd_pre, l39_res, l39_part, l39_mix = decode_fwd(
         engram_ids, engram_scales, engram_payload, engram_wkv, engram_wkv_scale, engram_weight,
@@ -412,7 +430,19 @@ def decode_fwd_rank(
         defer_final_mesh=FUSE_FINAL_TARGET_MESH_TP8,
         target_ids=target_ids, embedding_weight=target_embedding_weight,
     )
-    if GREEDY_DECODE:
+    context_workspace = pl.create_tensor([DSPARK_CTX_WS_BYTES], dtype=pl.UINT8)
+    if TARGET_WITH_TAP:
+        sample_proj_done = lm_head_target_tap_tp8(
+            lm_head_weight, final_norm_weight, active_widths, slot_ids, generations,
+            l39_res, l39_part, l39_mix, mesh_window, mesh_signal, local_target_hidden_padded,
+            draft_main_proj_weight, draft_main_proj_scale, draft_main_norm_weight, draft_wkv, draft_wkv_scale,
+            state_tokens, state_meta, local_x_hc, target_winners_window, sampling_logits_window,
+            sampling_logits_done, target_sampled_ids, context_workspace, accepted_ids, accepted_counts,
+            num_sampled, last_sampled, anchor_ids, first_query_positions, draft_embedding_weight,
+            pl.cast(pl.tensor.dim(draft_table, 2), pl.INT32), rank,
+            pl.cast(FIXED_ACCEPT, pl.INT32), pl.cast(DRAFT_WEIGHT_BANK_SIZE, pl.INT32),
+        )
+    elif GREEDY_DECODE:
         if FUSE_LM_VERIFY_TP8 and MEGA_LM_HEAD_TP8:
             sample_proj_done = lm_head_target_greedy_tp8(
                 local_x_hc, local_pre_mix, final_norm_weight, lm_head_weight,
@@ -475,22 +505,30 @@ def decode_fwd_rank(
             sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds, local_position_ids,
             target_sampled_ids,
         )
+    context_ready = pl.system.task_invalid()
+    if TARGET_WITH_TAP:
+        context_ready = sample_proj_done
+    elif PRECOMPUTE_DSPARK_CONTEXT:
+        context_ready = dspark_context_precompute(
+            local_target_hidden_padded,
+            context_workspace,
+            draft_main_proj_weight, draft_main_proj_scale,
+            draft_wkv, draft_wkv_scale,
+            draft_main_norm_weight, draft_kv_norm_weight,
+            pl.cast(TARGET_ROWS, pl.INT32), sample_proj_done,
+        )
     markov_row_indices = pl.create_tensor([LOGIT_ROWS], dtype=pl.INT32)
-    target_hidden = decode_accept(
-        slot_ids, generations, active_widths, target_sampled_ids,
-        state_tokens, state_meta, accepted_ids, accepted_counts,
-        num_sampled, last_sampled, anchor_ids, first_query_positions,
-        local_target_hidden_padded, draft_table, draft_cos, draft_sin,
-        context_slots, context_rope_cos, context_rope_sin, query_rope_cos, query_rope_sin,
-        markov_row_indices,
-    )
-    decode_publish(
-        local_x_hc, local_pre_mix, local_target_hidden_padded,
-        local_position_ids, local_request_ids, local_window_slots, local_window_indices,
-        local_c2a_slots, local_c1a_slots, local_query_starts,
-        x_hc, pre_mix, target_hidden_padded,
-        position_ids, request_ids, window_slots, window_indices, c2a_slots, c1a_slots, query_starts,
-    )
+    if TARGET_WITH_TAP:
+        target_hidden = local_target_hidden_padded[:TARGET_ROWS, :]
+    else:
+        target_hidden = decode_accept(
+            slot_ids, generations, active_widths, target_sampled_ids,
+            state_tokens, state_meta, accepted_ids, accepted_counts,
+            num_sampled, last_sampled, anchor_ids, first_query_positions,
+            local_target_hidden_padded, draft_table, draft_cos, draft_sin,
+            context_slots, context_rope_cos, context_rope_sin, query_rope_cos, query_rope_sin,
+            markov_row_indices,
+        )
     draft_x_hc = pl.create_tensor([MOE_TOKENS, HC_MULT, D], dtype=pl.FP32)
     draft_pre_mix = pl.create_tensor([MOE_TOKENS, HC_MULT], dtype=pl.FP32)
     d2_res, d2_part, d2_mix = dspark_drafter(
@@ -509,26 +547,24 @@ def decode_fwd_rank(
         draft_shared_w2_scale, draft_shared_w3, draft_shared_w3_scale, draft_x_hc, draft_pre_mix,
         mesh_window, mesh_signal, rank, sample_proj_done,
         defer_final_mesh=FUSE_FINAL_DRAFT_MESH_TP8,
+        context_workspace=context_workspace,
+        context_ready=context_ready,
+        precomputed_context=PRECOMPUTE_DSPARK_CONTEXT,
+        tap_accept=TARGET_WITH_TAP, bound_workspace=draft_bound, tap_cos=draft_cos, tap_sin=draft_sin,
     )
     markov_batch = pl.tensor.dim(num_sampled, 0)
     markov_rows = markov_batch * DSPARK_QUERY_WIDTH
     markov_flat_hidden = pl.reshape(draft_head_hidden, [markov_rows, D])
     if GREEDY_DECODE:
-        if FUSE_MARKOV_TP8 and MEGA_LM_HEAD_TP8:
-            markov_shard, _ = lm_head_draft_fused_tp8(
-                draft_x_hc, draft_pre_mix, markov_final_norm_weight,
-                markov_lm_head_weight, markov_flat_hidden,
-                fuse_mesh=FUSE_FINAL_DRAFT_MESH_TP8,
-                mesh_residual=d2_res, mesh_partial=d2_part, mesh_hc_mix=d2_mix,
-                mesh_window=mesh_window, mesh_signal=mesh_signal, rank=rank, mesh_epoch=88,
-            )
-            markov_propose_fast_tp8(
-                markov_shard, draft_head_hidden, anchor_ids, markov_markov_w1, markov_markov_w2,
+        if FUSE_MARKOV_TP8 and MEGA_LM_HEAD_TP8 and COMPACT_GREEDY_PROPOSALS:
+            lm_head_markov_fused_tp8(
+                draft_x_hc, draft_pre_mix, markov_final_norm_weight, markov_lm_head_weight,
+                anchor_ids, markov_markov_w1, markov_markov_w2,
                 markov_confidence_weight, sampling_temperatures, sampling_top_ks, sampling_top_ps,
-                sampling_seeds, first_query_positions, slot_ids, generations,
-                markov_logits_window, markov_logits_done, draft_ids, confidences,
-                state_tokens, state_meta, committed, rank,
-                mesh_signal, engram_signal, sampling_logits_done, mode=GREEDY_MARKOV_MODE,
+                slot_ids, generations, d2_res, d2_part, d2_mix, draft_head_hidden,
+                markov_logits_window, markov_logits_done, state_tokens, state_meta,
+                mesh_signal, engram_signal, sampling_logits_done, mesh_window, rank,
+                draft_ids, confidences, committed, direct_final=FINAL_WIRE_MODE,
             )
         else:
             markov_hidden = draft_x_hc[:markov_rows, :, :]
@@ -958,6 +994,14 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, greedy
         if ann.layout == pl.NZ:
             shape = block_nz_shape(shape, dtype)
         shape = [array.extent, *shape]
+        if REUSE_V2 and name == "compressor_norm_weight":
+            # Keep the four host gains canonical. Golden appends the dense
+            # projection banks once, when uploading the resident input.
+            specs[name] = TensorSpec(
+                name, [TP_SIZE, mla_reuse_v2_pack.GAIN_ROWS * HEAD_DIM], dtype, resident="stacked",
+                upload_shape=shape, pack_for_upload=mla_reuse_v2_pack.pack_for_upload,
+            )
+            continue
         value = initial.get(name)
         if name == "draft_window_cache" or (start_pos > 2 and name in ("window_cache_pool", "compressed_cache_pool")):
             def cache_init(shape=tuple(shape), compressed=name == "compressed_cache_pool"):

@@ -16,6 +16,7 @@ from pypto.runtime import pto_isa_include_dir
 from .config import (
     B_DYN,
     CACHE_ROWS_DYN,
+    DSPARK_INCLUDE_DIR,
     FLASH,
     FUSE_QB_TOPK,
     INDEX_BLOCKS_DYN,
@@ -26,6 +27,8 @@ from .config import (
 )
 from .gemm import gemm_bf16_to_bf16
 from .lightning_indexer import ATTENTION, LI_INCLUDES, LI_SOURCE, POOL, idx_q_pypto, score_paged
+
+SCORE_SELECT_FUSED_SOURCE = Path(__file__).parent / "kernels" / "mega_score_select_fused_tp8.cpp"
 
 # model config
 D = FLASH.hidden_size
@@ -50,6 +53,175 @@ INDEX_KEY_ROW_TILE = 8
 INDEX_KEY_SLOT_TILE = 32
 SCORE_TILE = 256
 SCORE_SHARD_CACHE = 25600
+
+
+_SOURCE = Path(__file__).parent / "kernels" / "pure_k7_source"
+_SOURCE_INCLUDES = (*LI_INCLUDES, DSPARK_INCLUDE_DIR)
+# Match block_layout.hpp and the per-block scratch layout in block_args.hpp.
+SOURCE_BANK_BYTES = 10 * 24 * 8 + 17 * 256
+SOURCE_WORKSPACE_BYTES = 587776 + 87040
+
+
+@pl.jit.extern(core_type="aiv", source=_SOURCE.parent / "mega_mesh_bind_block_tp8.cpp", include_dirs=_SOURCE_INCLUDES)
+def bind_source_weights(
+    norm: pl.Tensor,
+    function: pl.Tensor,
+    scale: pl.Tensor,
+    base: pl.Tensor,
+    wqa: pl.Tensor,
+    sqa: pl.Tensor,
+    qnorm: pl.Tensor,
+    wqb: pl.Tensor,
+    sqb: pl.Tensor,
+    wkv: pl.Tensor,
+    skv: pl.Tensor,
+    kvnorm: pl.Tensor,
+    index_wqb: pl.Tensor,
+    index_sqb: pl.Tensor,
+    index_weight: pl.Tensor,
+    c2a_kv: pl.Tensor,
+    c2a_gate: pl.Tensor,
+    cmp_norm: pl.Tensor,
+    index_wk: pl.Tensor,
+    index_norm: pl.Tensor,
+    c1a_kv: pl.Tensor,
+    sink: pl.Tensor,
+    woa: pl.Tensor,
+    soa: pl.Tensor,
+    wob: pl.Tensor,
+    sob: pl.Tensor,
+    bindings: pl.Out[pl.Tensor],
+    banks: pl.Scalar[pl.INT32],
+):
+    ...
+
+
+@pl.jit.extern(
+    core_type="mixed", aic_source=_SOURCE / "c2a.cpp", aiv_source=_SOURCE / "c2a.cpp",
+    dual_aiv_dispatch=True, include_dirs=_SOURCE_INCLUDES,
+)
+def _source_c2a(
+    bindings: pl.Tensor,
+    rope_cs: pl.Tensor,
+    window_slots: pl.Tensor,
+    requests: pl.Tensor,
+    lengths: pl.Tensor,
+    table: pl.Tensor,
+    attention_hidden: pl.Tensor,
+    pre_mix: pl.Tensor,
+    cmp_cos: pl.Tensor,
+    cmp_sin: pl.Tensor,
+    slots: pl.Tensor,
+    starts: pl.Tensor,
+    positions: pl.Tensor,
+    state_table: pl.Tensor,
+    window: pl.InOut[pl.Tensor],
+    mesh: pl.InOut[pl.Tensor],
+    signal: pl.InOut[pl.Tensor],
+    partial: pl.InOut[pl.Tensor],
+    residual: pl.InOut[pl.Tensor],
+    mix: pl.InOut[pl.Tensor],
+    compressed: pl.InOut[pl.Tensor],
+    state: pl.InOut[pl.Tensor],
+    keys: pl.InOut[pl.Tensor],
+    scales: pl.InOut[pl.Tensor],
+    selected: pl.Out[pl.Tensor],
+    query: pl.Out[pl.Tensor],
+    query_scale: pl.Out[pl.Tensor],
+    weights: pl.Out[pl.Tensor],
+    scratch: pl.Out[pl.Tensor],
+    scores: pl.Out[pl.Tensor],
+    win_ctx: pl.Scalar[pl.INT64],
+    sig_ctx: pl.Scalar[pl.INT64],
+    rank: pl.Scalar[pl.INT32],
+    epoch: pl.Scalar[pl.INT32],
+    source: pl.Scalar[pl.INT32],
+    active: pl.Scalar[pl.INT32],
+    do_mesh: pl.Scalar[pl.INT32],
+    sine_row: pl.Scalar[pl.INT32],
+):
+    ...
+
+
+@pl.jit.extern(
+    core_type="mixed", aic_source=_SOURCE / "c1a.cpp", aiv_source=_SOURCE / "c1a.cpp",
+    dual_aiv_dispatch=True, include_dirs=_SOURCE_INCLUDES,
+)
+def _source_c1a(
+    bindings: pl.Tensor,
+    rope_cs: pl.Tensor,
+    window_slots: pl.Tensor,
+    requests: pl.Tensor,
+    lengths: pl.Tensor,
+    table: pl.Tensor,
+    attention_hidden: pl.Tensor,
+    slots: pl.Tensor,
+    window: pl.InOut[pl.Tensor],
+    mesh: pl.InOut[pl.Tensor],
+    signal: pl.InOut[pl.Tensor],
+    partial: pl.InOut[pl.Tensor],
+    residual: pl.InOut[pl.Tensor],
+    mix: pl.InOut[pl.Tensor],
+    compressed: pl.InOut[pl.Tensor],
+    keys: pl.InOut[pl.Tensor],
+    scales: pl.InOut[pl.Tensor],
+    selected: pl.Out[pl.Tensor],
+    query: pl.Out[pl.Tensor],
+    query_scale: pl.Out[pl.Tensor],
+    weights: pl.Out[pl.Tensor],
+    scratch: pl.Out[pl.Tensor],
+    scores: pl.Out[pl.Tensor],
+    block_scores: pl.Out[pl.Tensor],
+    pool_mask: pl.Out[pl.Tensor],
+    win_ctx: pl.Scalar[pl.INT64],
+    sig_ctx: pl.Scalar[pl.INT64],
+    rank: pl.Scalar[pl.INT32],
+    epoch: pl.Scalar[pl.INT32],
+    source: pl.Scalar[pl.INT32],
+    active: pl.Scalar[pl.INT32],
+    do_mesh: pl.Scalar[pl.INT32],
+    sine_row: pl.Scalar[pl.INT32],
+):
+    ...
+
+
+@pl.jit.extern(
+    core_type="mixed", aic_source=_SOURCE / "reindex.cpp", aiv_source=_SOURCE / "reindex.cpp",
+    dual_aiv_dispatch=True, include_dirs=_SOURCE_INCLUDES,
+)
+def _source_reindex(
+    bindings: pl.Tensor,
+    rope_cs: pl.Tensor,
+    window_slots: pl.Tensor,
+    requests: pl.Tensor,
+    lengths: pl.Tensor,
+    table: pl.Tensor,
+    attention_hidden: pl.Tensor,
+    pool_mask: pl.Tensor,
+    keys: pl.Tensor,
+    scales: pl.Tensor,
+    window: pl.InOut[pl.Tensor],
+    mesh: pl.InOut[pl.Tensor],
+    signal: pl.InOut[pl.Tensor],
+    partial: pl.InOut[pl.Tensor],
+    residual: pl.InOut[pl.Tensor],
+    mix: pl.InOut[pl.Tensor],
+    selected: pl.Out[pl.Tensor],
+    query: pl.Out[pl.Tensor],
+    query_scale: pl.Out[pl.Tensor],
+    weights: pl.Out[pl.Tensor],
+    scratch: pl.Out[pl.Tensor],
+    scores: pl.Out[pl.Tensor],
+    win_ctx: pl.Scalar[pl.INT64],
+    sig_ctx: pl.Scalar[pl.INT64],
+    rank: pl.Scalar[pl.INT32],
+    epoch: pl.Scalar[pl.INT32],
+    source: pl.Scalar[pl.INT32],
+    active: pl.Scalar[pl.INT32],
+    do_mesh: pl.Scalar[pl.INT32],
+    sine_row: pl.Scalar[pl.INT32],
+):
+    ...
 
 
 @pl.jit.extern(core_type="mixed", aic_source=Path(__file__).parent / "kernels" / "index_score_topk.cpp",
@@ -81,6 +253,30 @@ def _idx_score_topk(
     short_history_limit: pl.Scalar[pl.INT32],
 ):
     """Score history shards and merge local TopK candidates within one MIX."""
+    ...
+
+
+@pl.jit.extern(core_type="mixed", aic_source=SCORE_SELECT_FUSED_SOURCE,
+               aiv_source=SCORE_SELECT_FUSED_SOURCE, dual_aiv_dispatch=True,
+               include_dirs=LI_INCLUDES)
+def _mega_score_select_fused_tp8(
+    query: pl.Tensor,
+    query_scale: pl.Tensor,
+    weights: pl.Tensor,
+    key: pl.Tensor,
+    key_scale: pl.Tensor,
+    table: pl.Tensor,
+    request_ids: pl.Tensor,
+    lengths: pl.Tensor,
+    metadata: pl.Tensor,
+    scores: pl.InOut[pl.Tensor],
+    arg_table: pl.InOut[pl.Tensor],
+    indices: pl.Out[pl.Tensor],
+    active: pl.Scalar[pl.INT64],
+    sorted_index: pl.Scalar[pl.INT64],
+    page_rows: pl.Scalar[pl.INT64],
+):
+    """Run paged score and its dependent attention select in one mixed task."""
     ...
 
 
@@ -666,6 +862,35 @@ def deepseek_select_pool(
 
 
 @pl.jit.inline(auto_scope=False)
+def score_select_attention_fused(
+    query: pl.Tensor,
+    query_scale: pl.Tensor,
+    raw_weights: pl.Tensor,
+    key: pl.Tensor,
+    key_scale: pl.Tensor,
+    table: pl.Tensor,
+    request_ids: pl.Tensor,
+    lengths: pl.Tensor,
+    metadata: pl.Tensor,
+    scores: pl.Tensor,
+    output: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+    sorted_index: pl.constexpr,
+):
+    arg_table = pl.create_tensor([96 * 32 * 8], dtype=pl.UINT8)
+    active = pl.cast(num_tokens, pl.INT64)
+    page_rows = pl.cast(pl.tensor.dim(key, 1), pl.INT64)
+    native_sorted = pl.cast(sorted_index, pl.INT64)
+    with pl.spmd(32, name_hint="mega_score_select_fused_tp8", sync_start=True, allow_early_resolve=True) as done:
+        _mega_score_select_fused_tp8(
+            query, query_scale, raw_weights, key, key_scale, table,
+            request_ids, lengths, metadata, scores, arg_table, output,
+            active, native_sorted, page_rows,
+        )
+    return done
+
+
+@pl.jit.inline(auto_scope=False)
 def select_qli(
     query: pl.Tensor,
     query_scale: pl.Tensor,
@@ -690,7 +915,13 @@ def select_qli(
     capacity = pl.tensor.dim(table, 1) * page_rows
     width = (capacity + 255) // 256 * 256
     scores = pl.create_tensor([tokens, width], dtype=pl.BF16)
-    if candidates:
+    fused_score_select = not candidates and (force_select or not FUSE_QB_TOPK)
+    if fused_score_select:
+        score_done = score_select_attention_fused(
+            query, query_scale, raw_weights, key, key_scale, table,
+            request_ids, lengths, metadata, scores, output, num_tokens, sorted_index,
+        )
+    elif candidates:
         block_width = pl.max(2048, ((capacity + 7) // 8 + 511) // 512 * 512)
         block_scores = pl.create_tensor([tokens, block_width], dtype=pl.BF16)
         score_done = score_paged(

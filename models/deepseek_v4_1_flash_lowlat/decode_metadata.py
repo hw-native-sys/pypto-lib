@@ -9,7 +9,6 @@
 """Prepare, publish, accept, and commit V4.1 DSpark decode state."""
 
 import pypto.language as pl
-import pypto.language.distributed as pld
 
 from .config import (
     BLOCK_SIZE,
@@ -23,10 +22,9 @@ from .config import (
     MIN_WINDOW_TABLE_PAGES,
     FLASH,
     TABLE_DYN,
-    VOCAB_PER_TP,
 )
+from .engram import N_HASH_COLS, engram_hash_row
 from .sample import SAMPLED_IDS_PAD, VOCAB
-from .tp_embedding import tp_embedding
 
 # Dynamic shape variables.
 ROPE_ROWS_DYN = pl.dynamic("DECODE_DSPARK_ROPE_ROWS_DYN")
@@ -73,12 +71,9 @@ def decode_prepare(
     state_tokens: pl.Tensor[[DECODE_BATCH, STATE_TOKEN_WIDTH], pl.INT64],
     state_meta: pl.Tensor[[DECODE_BATCH, REJECTION_STATE_META_WIDTH], pl.INT32],
     active_widths: pl.Tensor[[DECODE_BATCH], pl.INT32],
-    embedding_weight: pl.Tensor[[VOCAB_PER_TP, D], pl.BF16],
     window_table: pl.Tensor[[DECODE_BATCH, WINDOW_TABLE_DYN], pl.INT32],
     c2a_table: pl.Tensor[[DECODE_BATCH, C2A_TABLE_DYN], pl.INT32],
     c1a_table: pl.Tensor[[DECODE_BATCH, C1A_TABLE_DYN], pl.INT32],
-    x_hc: pl.Tensor[[PADDED_ROWS, HC_MULT, D], pl.FP32],
-    pre_mix: pl.Tensor[[PADDED_ROWS, HC_MULT], pl.FP32],
     position_ids: pl.Tensor[[PADDED_ROWS], pl.INT32],
     request_ids: pl.Tensor[[PADDED_ROWS], pl.INT32],
     window_slots: pl.Tensor[[PADDED_ROWS], pl.INT64],
@@ -87,16 +82,14 @@ def decode_prepare(
     c1a_slots: pl.Tensor[[PADDED_ROWS], pl.INT64],
     query_starts: pl.Tensor[[DECODE_BATCH + 1], pl.INT32],
     logit_row_indices: pl.Tensor[[PADDED_ROWS], pl.INT32],
-    mesh_window: pld.DistributedTensor,
-    mesh_signal: pld.DistributedTensor,
-    rank: pl.Scalar[pl.INT32],
-    defer_embed: pl.constexpr = False,
+    token_map: pl.Tensor, multipliers: pl.Tensor, primes: pl.Tensor, offsets: pl.Tensor,
 ):
-    """Build target-row metadata with 64 AIV workers, then pack embeddings."""
+    """Prepare both Engram banks and the target-row metadata in one dispatch."""
     window_table.bind_dynamic(1, WINDOW_TABLE_DYN)
     c2a_table.bind_dynamic(1, C2A_TABLE_DYN)
     c1a_table.bind_dynamic(1, C1A_TABLE_DYN)
     padded_ids = pl.create_tensor([PADDED_ROWS], dtype=pl.INT64)
+    hashes = pl.create_tensor([2 * PADDED_ROWS, N_HASH_COLS], dtype=pl.INT32)
     table_pages = pl.tensor.dim(window_table, 1)
     c2a_pages = pl.tensor.dim(c2a_table, 1)
     c1a_pages = pl.tensor.dim(c1a_table, 1)
@@ -109,12 +102,16 @@ def decode_prepare(
     flat_window_slots = pl.reshape(window_slots, [1, PADDED_ROWS])
     flat_c2a_slots = pl.reshape(c2a_slots, [1, PADDED_ROWS])
     flat_c1a_slots = pl.reshape(c1a_slots, [1, PADDED_ROWS])
-    for _core in pl.spmd(PADDED_ROWS, name_hint='decode_prepare'):
-        for request in pl.range(_core, DECODE_BATCH + 1, PADDED_ROWS):
+    workers = pl.min(2 * PADDED_ROWS, pl.system.available_aiv_count())
+    for _core in pl.spmd(workers, name_hint="decode_prepare_engram"):
+        for request in pl.range(_core, DECODE_BATCH + 1, workers):
             element_query_starts = pl.tile.create([1, 8], pl.INT32)
             pl.tile.write(element_query_starts, [0, 0], pl.cast(request * ROWS, pl.INT32))
             pl.store(pl.set_validshape(element_query_starts, 1, 1), [0, request], flat_query_starts)
-        for row in pl.range(_core, PADDED_ROWS, PADDED_ROWS):
+        for work in pl.range(_core, 2 * PADDED_ROWS, workers):
+            row = work % PADDED_ROWS
+            layer = work // PADDED_ROWS
+            slot = pl.cast(-1, pl.INT32)
             request = row // ROWS
             offset = row % ROWS
             active = row < TARGET_ROWS
@@ -137,7 +134,7 @@ def decode_prepare(
                         width = pl.cast(1, pl.INT32)
                         if anchor + count < limit:
                             width = pl.cast(count + 1, pl.INT32)
-                if offset == 0:
+                if layer == 0 and offset == 0:
                     element_active_widths = pl.tile.create([1, 8], pl.INT32)
                     pl.tile.write(element_active_widths, [0, 0], width)
                     pl.store(pl.set_validshape(element_active_widths, 1, 1), [0, request], flat_active_widths)
@@ -145,71 +142,72 @@ def decode_prepare(
                     token = pl.read(state_tokens, [slot, offset])
                     position = pl.cast(anchor + offset, pl.INT32)
                     mapped_request = pl.cast(request, pl.INT32)
-            logit_row = pl.cast(-1, pl.INT32)
-            if mapped_request >= 0:
-                logit_row = pl.cast(row, pl.INT32)
-            element_logit_row_indices = pl.tile.create([1, 8], pl.INT32)
-            pl.tile.write(element_logit_row_indices, [0, 0], logit_row)
-            pl.store(pl.set_validshape(element_logit_row_indices, 1, 1), [0, row], flat_logit_row_indices)
-            element_padded_ids = pl.tile.create([1, 4], pl.INT64)
-            pl.tile.write(element_padded_ids, [0, 0], token)
-            pl.store(pl.set_validshape(element_padded_ids, 1, 1), [0, row], flat_padded_ids)
-            element_position_ids = pl.tile.create([1, 8], pl.INT32)
-            pl.tile.write(element_position_ids, [0, 0], position)
-            pl.store(pl.set_validshape(element_position_ids, 1, 1), [0, row], flat_position_ids)
-            element_request_ids = pl.tile.create([1, 8], pl.INT32)
-            pl.tile.write(element_request_ids, [0, 0], mapped_request)
-            pl.store(pl.set_validshape(element_request_ids, 1, 1), [0, row], flat_request_ids)
-            window_slot = pl.cast(-1, pl.INT64)
-            c2a_slot = pl.cast(-1, pl.INT64)
-            c1a_slot = pl.cast(-1, pl.INT64)
-            if mapped_request >= 0 and position >= 0:
-                page = position // BLOCK_SIZE
-                if table_pages >= MIN_WINDOW_TABLE_PAGES:
-                    physical = pl.read(window_table, [request, page % table_pages])
-                    if physical >= 0:
-                        window_slot = pl.cast(physical * BLOCK_SIZE + position % BLOCK_SIZE, pl.INT64)
-                if page < c1a_pages:
-                    physical = pl.read(c1a_table, [request, page])
-                    if physical >= 0:
-                        c1a_slot = pl.cast(physical * BLOCK_SIZE + position % BLOCK_SIZE, pl.INT64)
-                compressed = position // 2
-                if (position + 1) % 2 == 0 and compressed // C2A_STORAGE_ROWS < c2a_pages:
-                    physical = pl.read(c2a_table, [request, compressed // C2A_STORAGE_ROWS])
-                    if physical >= 0:
-                        c2a_slot = pl.cast(physical * C2A_STORAGE_ROWS + compressed % C2A_STORAGE_ROWS, pl.INT64)
-            element_window_slots = pl.tile.create([1, 4], pl.INT64)
-            pl.tile.write(element_window_slots, [0, 0], window_slot)
-            pl.store(pl.set_validshape(element_window_slots, 1, 1), [0, row], flat_window_slots)
-            element_c2a_slots = pl.tile.create([1, 4], pl.INT64)
-            pl.tile.write(element_c2a_slots, [0, 0], c2a_slot)
-            pl.store(pl.set_validshape(element_c2a_slots, 1, 1), [0, row], flat_c2a_slots)
-            element_c1a_slots = pl.tile.create([1, 4], pl.INT64)
-            pl.tile.write(element_c1a_slots, [0, 0], c1a_slot)
-            pl.store(pl.set_validshape(element_c1a_slots, 1, 1), [0, row], flat_c1a_slots)
-            indices = pl.full([1, WINDOW], dtype=pl.INT32, value=-1)
-            if mapped_request >= 0 and position >= 0:
-                columns = pl.arange(0, [1, WINDOW], dtype=pl.INT32)
-                visible_length = pl.min(position + 1, WINDOW)
-                prefix = position - visible_length + 1
-                positions = pl.add(columns, pl.cast(prefix, pl.INT32))
-                for page in pl.range(prefix // BLOCK_SIZE, position // BLOCK_SIZE + 1):
+            engram_hash_row(state_tokens, state_meta, token_map, multipliers, primes, offsets,
+                            hashes, layer, row, slot, mapped_request >= 0, STATE_ENGRAM_HISTORY_START)
+            if layer == 0:
+                logit_row = pl.cast(-1, pl.INT32)
+                if mapped_request >= 0:
+                    logit_row = pl.cast(row, pl.INT32)
+                element_logit_row_indices = pl.tile.create([1, 8], pl.INT32)
+                pl.tile.write(element_logit_row_indices, [0, 0], logit_row)
+                pl.store(pl.set_validshape(element_logit_row_indices, 1, 1), [0, row], flat_logit_row_indices)
+                element_padded_ids = pl.tile.create([1, 4], pl.INT64)
+                pl.tile.write(element_padded_ids, [0, 0], token)
+                pl.store(pl.set_validshape(element_padded_ids, 1, 1), [0, row], flat_padded_ids)
+                element_position_ids = pl.tile.create([1, 8], pl.INT32)
+                pl.tile.write(element_position_ids, [0, 0], position)
+                pl.store(pl.set_validshape(element_position_ids, 1, 1), [0, row], flat_position_ids)
+                element_request_ids = pl.tile.create([1, 8], pl.INT32)
+                pl.tile.write(element_request_ids, [0, 0], mapped_request)
+                pl.store(pl.set_validshape(element_request_ids, 1, 1), [0, row], flat_request_ids)
+                window_slot = pl.cast(-1, pl.INT64)
+                c2a_slot = pl.cast(-1, pl.INT64)
+                c1a_slot = pl.cast(-1, pl.INT64)
+                if mapped_request >= 0 and position >= 0:
+                    page = position // BLOCK_SIZE
                     if table_pages >= MIN_WINDOW_TABLE_PAGES:
                         physical = pl.read(window_table, [request, page % table_pages])
                         if physical >= 0:
-                            lower = pl.cmp(positions, pl.cast(page * BLOCK_SIZE, pl.INT32), cmp_type=5)
-                            upper = pl.cmp(positions, pl.cast((page + 1) * BLOCK_SIZE, pl.INT32), cmp_type=2)
-                            page_mask = pl.mul(lower, upper)
-                            visible = pl.cmp(columns, pl.cast(visible_length, pl.INT32), cmp_type=2)
-                            mask = pl.mul(page_mask, visible)
-                            slots = pl.add(positions, pl.cast((physical - page) * BLOCK_SIZE, pl.INT32))
-                            delta = pl.sub(slots, indices)
-                            indices = pl.add(indices, pl.mul(mask, delta))
-            window_indices[row:row + 1, :] = indices
-    if not defer_embed:
-        tp_embedding(padded_ids, embedding_weight, x_hc, pre_mix,
-                     mesh_window, mesh_signal, rank, 1, TARGET_ROWS)
-    return x_hc, pre_mix, active_widths, padded_ids
+                            window_slot = pl.cast(physical * BLOCK_SIZE + position % BLOCK_SIZE, pl.INT64)
+                    if page < c1a_pages:
+                        physical = pl.read(c1a_table, [request, page])
+                        if physical >= 0:
+                            c1a_slot = pl.cast(physical * BLOCK_SIZE + position % BLOCK_SIZE, pl.INT64)
+                    compressed = position // 2
+                    if (position + 1) % 2 == 0 and compressed // C2A_STORAGE_ROWS < c2a_pages:
+                        physical = pl.read(c2a_table, [request, compressed // C2A_STORAGE_ROWS])
+                        if physical >= 0:
+                            c2a_slot = pl.cast(physical * C2A_STORAGE_ROWS + compressed % C2A_STORAGE_ROWS, pl.INT64)
+                element_window_slots = pl.tile.create([1, 4], pl.INT64)
+                pl.tile.write(element_window_slots, [0, 0], window_slot)
+                pl.store(pl.set_validshape(element_window_slots, 1, 1), [0, row], flat_window_slots)
+                element_c2a_slots = pl.tile.create([1, 4], pl.INT64)
+                pl.tile.write(element_c2a_slots, [0, 0], c2a_slot)
+                pl.store(pl.set_validshape(element_c2a_slots, 1, 1), [0, row], flat_c2a_slots)
+                element_c1a_slots = pl.tile.create([1, 4], pl.INT64)
+                pl.tile.write(element_c1a_slots, [0, 0], c1a_slot)
+                pl.store(pl.set_validshape(element_c1a_slots, 1, 1), [0, row], flat_c1a_slots)
+                indices = pl.full([1, WINDOW], dtype=pl.INT32, value=-1)
+                if mapped_request >= 0 and position >= 0:
+                    columns = pl.arange(0, [1, WINDOW], dtype=pl.INT32)
+                    visible_length = pl.min(position + 1, WINDOW)
+                    prefix = position - visible_length + 1
+                    positions = pl.add(columns, pl.cast(prefix, pl.INT32))
+                    for page in pl.range(prefix // BLOCK_SIZE, position // BLOCK_SIZE + 1):
+                        if table_pages >= MIN_WINDOW_TABLE_PAGES:
+                            physical = pl.read(window_table, [request, page % table_pages])
+                            if physical >= 0:
+                                lower = pl.cmp(positions, pl.cast(page * BLOCK_SIZE, pl.INT32), cmp_type=5)
+                                upper = pl.cmp(positions, pl.cast((page + 1) * BLOCK_SIZE, pl.INT32), cmp_type=2)
+                                page_mask = pl.mul(lower, upper)
+                                visible = pl.cmp(columns, pl.cast(visible_length, pl.INT32), cmp_type=2)
+                                mask = pl.mul(page_mask, visible)
+                                slots = pl.add(positions, pl.cast((physical - page) * BLOCK_SIZE, pl.INT32))
+                                delta = pl.sub(slots, indices)
+                                indices = pl.add(indices, pl.mul(mask, delta))
+                window_indices[row:row + 1, :] = indices
+    engram_ids = pl.reshape(hashes, [2 * PADDED_ROWS * N_HASH_COLS, 1])
+    return active_widths, padded_ids, engram_ids
 
 
 @pl.jit.inline(auto_scope=False)

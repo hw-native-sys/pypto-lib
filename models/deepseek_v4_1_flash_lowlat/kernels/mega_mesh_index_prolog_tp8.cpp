@@ -11,7 +11,35 @@
 #include <cstdint>
 #include <pto/pto-inst.hpp>
 
+#ifdef K7_SOURCE
+#include "pure_k7_source/arguments.hpp"
+#endif
+
 namespace {
+#ifdef K7_SOURCE
+using namespace source_bank;
+using WeightArg = Weight;
+#ifdef K7_BLOCK
+// Hide the outer Reuse slot names. Weight access still uses the
+// source_bank overload with an immutable binding row.
+constexpr Weight NORM_WEIGHT = source_bank::NORM_WEIGHT, FUNCTION = source_bank::FUNCTION;
+constexpr Weight HC_BASE = source_bank::HC_BASE, HC_SCALE = source_bank::HC_SCALE;
+constexpr Weight WQA = source_bank::WQA, SQA = source_bank::SQA, Q_NORM = source_bank::Q_NORM;
+constexpr Weight WQB = source_bank::WQB, SQB = source_bank::SQB;
+constexpr Weight WKV = source_bank::WKV, SKV = source_bank::SKV, KV_NORM = source_bank::KV_NORM;
+#endif
+enum Arg {
+    X_HC_IN = source_task::Hidden, MOE_MIX = source_task::Mix, ROPE_CS = source_task::Rope,
+    WINDOW_SLOTS = source_task::WindowSlots, WINDOW = source_task::Window,
+    MESH_WINDOW = source_task::Mesh, MESH_SIGNAL = source_task::Signal,
+    OUT = source_task::Partial, RESIDUAL = source_task::Residual, QUERY = OUT,
+    INDEX_QUERY = source_task::Query, INDEX_QUERY_SCALE = source_task::QueryScale,
+    INDEX_WEIGHTS = source_task::Weights, HC_MIX = MOE_MIX, WORKSPACE = source_task::Scratch,
+    WIN_CTX = source_task::WinCtx, SIG_CTX = source_task::SigCtx, RANK = source_task::Rank,
+    EPOCH = source_task::Epoch, TOKENS = source_task::Tokens, DO_MESH = source_task::MeshEnabled,
+    ROPE_SIN_ROW = source_task::SineRow
+};
+#else
 enum Arg {
     // In (0..20)
     X_HC_IN, MOE_MIX, NORM_WEIGHT, FUNCTION, HC_SCALE, HC_BASE,
@@ -28,6 +56,8 @@ static_assert(ROPE_CS == 17 && WINDOW_SLOTS == 18 && CMP_WKV == 19 && CMP_WGATE 
 static_assert(WINDOW == 21 && OUT == 24 && RESIDUAL == 25);
 static_assert(QUERY == 26 && WORKSPACE == 31);
 static_assert(WIN_CTX == 32 && DO_MESH == 37 && SOURCE_MODE == 38 && ROPE_SIN_ROW == 39);
+using WeightArg = Arg;
+#endif
 constexpr int MAX_T = dspark::WIDTH + 1;
 static_assert(MAX_T <= 8 && 8 * 64 <= 16 * 40);
 constexpr int aligned(int bytes) { return (bytes + 511) & ~511; }
@@ -52,15 +82,57 @@ static_assert(CMP_SCORE + 16 * 512 * 4 + 512 <= 587776);
 } // namespace
 
 #define MEGA_PROLOG_ONLY
+#ifdef K7_BLOCK
+// The fused translation unit already instantiated the common QKV
+// projection primitives. Source has a distinct tensor and field ABI.
+namespace pto { using namespace ::pto; }
+namespace {
+using Args = source_task::Raw;
+template <class T> __aicore__ inline __gm__ T* data(Args args, Arg arg) {
+    auto tensor = reinterpret_cast<__gm__ Tensor*>(args[arg]);
+    return reinterpret_cast<__gm__ T*>(tensor->buffer.addr) + tensor->start_offset;
+}
+}
+#else
 #include "mega_attn_impl.hpp"
+#endif
 #include "mega_hc_mesh.hpp"
+#ifdef K7_SOURCE
+#include "pure_k7_mla/direct_hc.hpp"
+namespace {
+#include "pure_k7_mla/direct_norm.hpp"
+}
+#endif
+#if defined(K7_SOURCE) && defined(__DAV_CUBE__)
+namespace {
+template <int K, int N, int Width, int WeightBase = 0>
+__aicore__ inline void preload(Args args, WeightArg weight, WeightArg scale, int panel) {
+    Mat<K, N> w;
+    ScaleB<K, N> sw;
+    TASSIGN(w, WeightBase);
+    TASSIGN(sw, WeightBase + K * N);
+    load_panel<K, N, Width>(w, sw, data<F8>(args, weight), data<E8>(args, scale), panel);
+}
+} // namespace
+#endif
 #include "mega_reuse_qkv_vf.hpp"
+#ifdef K7_BLOCK
+#include "pure_k7_mla/source_fresh.hpp"
+#endif
 
 namespace {
 // Place WEIGHT_SUM above QB_ACC (32768..40960) so reduce_weight on workers 16..17 lane 1
 // never aliases Q-B's UB destination across decoupled FFTS tickets.
 constexpr int WEIGHT_SUM = 65536;
 constexpr int WEIGHT_FLAG = 7;
+#ifdef K7_SOURCE
+// Eight independent 8x16 products. Each tile retains its original
+// four K320 MADs. The two V1 reducers consume the four K1280 sums in
+// order while the index Q-B owners are still publishing their heads.
+constexpr uint16_t WeightParts = 6;
+constexpr int PartRows = 8, PartCols = 16, PartK = 1280;
+static_assert(2 * PartRows * 4 * PartCols * sizeof(float) <= SQ - COLLAPSED);
+#endif
 // Use intra-block flag 6 (and 22 for lane 1) for Q-B delivery.
 constexpr int QB_FLAG = 6;
 constexpr uint16_t PROLOG_AIC_KV_DONE = 1;
@@ -85,6 +157,64 @@ constexpr int INDEX_WEIGHT_BASE = QKV_X_BASE + 16 * (1280 + 40);
 constexpr int INDEX_WEIGHT_BYTES = 5120 * 16 * sizeof(BF);
 static_assert(INDEX_WEIGHT_BASE + INDEX_WEIGHT_BYTES <= 512 * 1024);
 static_assert(INDEX_WEIGHT_BYTES <= PanelBytes<1280, 128>);
+#ifdef K7_SOURCE
+constexpr int PartX = QKV_SX_BASE + 16 * 160;
+constexpr int PartW = PartX + 16 * PartK * sizeof(BF);
+static_assert(PartW + PartK * PartCols * sizeof(BF) <= 512 * 1024);
+static_assert(PartX >= INDEX_WEIGHT_BASE);
+using PartInput = Tile<TileType::Mat, BF, 16, PartK, BLayout::ColMajor, 16, PartK, SLayout::RowMajor>;
+using PartWeight = Tile<TileType::Mat, BF, PartK, PartCols, BLayout::ColMajor, PartK, PartCols, SLayout::RowMajor>;
+
+__aicore__ inline void prime_part(__gm__ BF* weights, __gm__ BF* input, int owner) {
+    PartWeight w;
+    TASSIGN(w, PartW);
+    GlobalTensor<BF, Shape<1, 1, PartK / 16, 16, 16>,
+                 pto::Stride<5120 * 32, 5120 * 16, 256, 16, 1>, Layout::NZ> gw(
+        weights + owner * PartK * PartCols);
+    TLOAD<pto::TLoadL2Hint::NotAllocKeep>(w, gw);
+    Tile<TileType::Mat, BF, 16, PartK, BLayout::ColMajor, PartRows, PartK, SLayout::RowMajor> live;
+    TASSIGN(live, PartX);
+    ND<BF, PartRows, PartK, 5120> gx(input + (owner % 4) * PartK);
+    TLOAD(live, gx);
+    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
+}
+
+__aicore__ inline void project_part(__gm__ float* partials, int owner) {
+    constexpr int Step = 320;
+    static_assert(PartK == 4 * Step);
+    PartInput x;
+    PartWeight w;
+    Acc<PartCols> acc;
+    TASSIGN(x, PartX);
+    TASSIGN(w, PartW);
+    TASSIGN(acc, 0);
+    wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const auto flag = static_cast<event_t>(k & 1);
+        Tile<TileType::Left, BF, 16, Step, BLayout::ColMajor, 16, Step, SLayout::RowMajor> a;
+        Tile<TileType::Right, BF, Step, PartCols, BLayout::RowMajor, Step, PartCols, SLayout::ColMajor> b;
+        TASSIGN(a, (k & 1) * Step * 16 * sizeof(BF));
+        TASSIGN(b, (k & 1) * Step * PartCols * sizeof(BF));
+        if (k >= 2) wait_flag(PIPE_M, PIPE_MTE1, flag);
+        TEXTRACT(a, x, 0, k * Step);
+        TEXTRACT(b, w, k * Step, 0);
+        set_flag(PIPE_MTE1, PIPE_M, flag);
+        wait_flag(PIPE_MTE1, PIPE_M, flag);
+        if (k == 0) TMATMUL(acc, a, b);
+        else TMATMUL_ACC(acc, acc, a, b);
+        if (k < 2) set_flag(PIPE_M, PIPE_MTE1, flag);
+    }
+    PtoSetWaitFlag<PIPE_M, PIPE_MTE1>();
+    PtoSetWaitFlag<PIPE_M, PIPE_FIX>();
+    Tile<TileType::Acc, float, 16, PartCols, BLayout::ColMajor, PartRows, PartCols, SLayout::RowMajor, 1024> live;
+    TASSIGN(live, 0);
+    ND<float, PartRows, PartCols, 64> out(partials + (owner / 4) * PartRows * 64 + (owner % 4) * PartCols);
+    TSTORE(out, live);
+    mega_sync::aic_signal<WeightParts>();
+    PtoSetWaitFlag<PIPE_FIX, PIPE_M>();
+}
+#else
 using IndexWeight = Tile<TileType::Mat, BF, 5120, 16, BLayout::ColMajor, 5120, 16, SLayout::RowMajor>;
 
 __aicore__ inline void preload_index_weight(Args args, int tile) {
@@ -96,11 +226,13 @@ __aicore__ inline void preload_index_weight(Args args, int tile) {
     TLOAD<pto::TLoadL2Hint::NotAllocKeep>(w, weight);
 }
 
+#endif
+
 constexpr int HC_QB_X_BASE = 172032;
 static_assert(PanelBytes<1280, 128> <= HC_QB_X_BASE && HC_QB_X_BASE + 16 * (1280 + 40) <= WQB_HC_BASE);
 
 template <int FullK, int N, int Width>
-__aicore__ inline void preload_panels_split(Args args, int block, Arg weight, Arg scale) {
+__aicore__ inline void preload_panels_split(Args args, int block, WeightArg weight, WeightArg scale) {
     // Overlap first 80 KiB of panel w0 with WQA steps 5..9; stream remaining 80 KiB + scales + w1 after step 9.
     auto* w0_ptr = data<F8>(args, weight) + (block * 2) * FullK * N;
     wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
@@ -135,6 +267,7 @@ __aicore__ inline void project_dual_panels(Args args, int worker, Mat<16, FullK>
     set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
     wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
     set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+#ifndef K7_SOURCE
     if constexpr (LoadIndexX) {
         if (worker == 16 || worker == 17) {
             NZMat<BF, 16, 5120> index_input(16);
@@ -144,6 +277,7 @@ __aicore__ inline void project_dual_panels(Args args, int worker, Mat<16, FullK>
             set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
         }
     }
+#endif
     wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
     wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
     project<FullK, K, N>(x, sx, w1, sw1, acc, false);
@@ -168,8 +302,23 @@ __aicore__ inline void project_direct_bf16(Args args, int worker, Field input, F
     TASSIGN(sw, FullK * N);
     Mat<16, FullK> x;
     ScaleA<FullK> sx;
-    load_activation<FullK, Base, Base + 16 * FullK, 8>(
-        x, sx, data<F8>(args, input), data<E8>(args, scales), (worker & 1) != 0);
+#ifdef K7_SOURCE
+    if (args[DO_MESH]) {
+        static_assert(FullK == 5120);
+        TASSIGN(x, Base);
+        TASSIGN(sx, Base + 16 * FullK);
+        Tile<TileType::Mat, F8, 16, FullK, BLayout::ColMajor, 8, FullK, SLayout::RowMajor, 512> live;
+        TASSIGN(live, Base);
+        ND<F8, 8, FullK> gx(data<F8>(args, input));
+        TLOAD(live, gx);
+        mega_sync::load_hc_row_scales<Base + 16 * FullK>(data<E8>(args, scales));
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+    } else
+#endif
+    {
+        load_activation<FullK, Base, Base + 16 * FullK, 8>(
+            x, sx, data<F8>(args, input), data<E8>(args, scales), (worker & 1) != 0);
+    }
     if constexpr (WaitPreloadEv2)
         wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
     Acc<N> acc;
@@ -179,7 +328,7 @@ __aicore__ inline void project_direct_bf16(Args args, int worker, Field input, F
 }
 
 template <int FullK, int N, int Width>
-__aicore__ inline void preload_panels(Args args, int block, Arg weight, Arg scale) {
+__aicore__ inline void preload_panels(Args args, int block, WeightArg weight, WeightArg scale) {
     // The last Q-A or KV extract must finish before MTE2 overwrites its L1 panel.
     set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
     wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
@@ -237,6 +386,7 @@ __aicore__ inline void panels_preloaded(Args args, int worker) {
     panels_preloaded_split_bases<FullK, K, N, 0, PanelBytes<FullK, N>, Base, true>(args, worker);
 }
 
+#ifndef K7_SOURCE
 // Four consecutive NZ accumulators appear as one [16,64] tile to FIX.
 __aicore__ inline void index_weight() {
     constexpr int Dim = 5120, Step = 320, Cols = 16;
@@ -284,6 +434,8 @@ __aicore__ inline void index_weight() {
     TMOV<decltype(dst), Acc<64>, AccToVecMode::SingleModeVec1>(dst, parts);
     set_intra_block(PIPE_FIX, 16 + WEIGHT_FLAG);
 }
+
+#endif
 
 template <class OutT>
 __aicore__ inline void bf16_cmp_gemm(__gm__ BF* x_ptr, __gm__ BF* w_ptr, __gm__ OutT* out_ptr,
@@ -388,6 +540,9 @@ __aicore__ inline void source_cmp_cube(Args args, int worker, int active, bool i
 __aicore__ inline void prolog_cube(Args args, int worker, int active, int source_mode) {
     auto saved = get_ctrl();
     set_ctrl(sbitset0(saved, pto::MAD_MODE_BIT));
+#ifdef K7_SOURCE
+    if (worker >= 8) mega_sync::aic_signal<WeightParts>();
+#endif
     HcAcc hc_acc(active);
     TASSIGN(hc_acc, 0);
     if (worker < 28) {
@@ -410,8 +565,18 @@ __aicore__ inline void prolog_cube(Args args, int worker, int active, int source
             TASSIGN(sw, 5120 * 64);
             Mat<16, 5120> x;
             ScaleA<5120> sx;
-            load_activation_split_5120<QKV_X_BASE, QKV_SX_BASE>(x, sx, data<F8>(args, X), data<E8>(args, SX),
-                                                                (worker & 1) != 0);
+#ifdef K7_SOURCE
+            const bool row_scales = args[DO_MESH] != 0;
+#else
+            constexpr bool row_scales = false;
+#endif
+            load_activation_split_5120<QKV_X_BASE, QKV_SX_BASE, true>(
+                x, sx, data<F8>(args, X), data<E8>(args, SX), (worker & 1) != 0, row_scales);
+#ifdef K7_SOURCE
+            // Both panels fit above the Q-A activation. H0 NormDone
+            // publishes the same BF16 row read by the compressor.
+            if (worker < 8) prime_part(data<BF>(args, INDEX_W), data<BF>(args, X_NORM_WS), worker);
+#endif
             Acc<64> acc;
             project_wqa_split<QKV_SX_BASE>(x, w, sw, acc);
             ND<BF, 16, 64, 1280> dst(data<BF>(args, Q_PROJ) + worker * 64);
@@ -434,9 +599,9 @@ __aicore__ inline void prolog_cube(Args args, int worker, int active, int source
             wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
         } else if (worker < 20) {
             preload_panels_split<1280, 128, 4096>(args, worker - 16, INDEX_WQB, INDEX_SQB);
-            // Keep the two extra BF16 projections off the slower KV owners.
-            if (worker == 16 || worker == 17)
-                preload_index_weight(args, worker - 16);
+#ifndef K7_SOURCE
+            if (worker == 16 || worker == 17) preload_index_weight(args, worker - 16);
+#endif
             set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
             wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
         } else {
@@ -445,12 +610,20 @@ __aicore__ inline void prolog_cube(Args args, int worker, int active, int source
         }
         set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
         wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+#ifdef K7_SOURCE
+        // The norm input and both Q-B weight transfers are independent
+        // of the four local MADs. Keep the projection off the Q-B tail.
+        if (worker < 8) project_part(data<float>(args, COLLAPSED), worker);
+        if (worker == 4 || worker == 6)
+            mega_sync::aic_forward_to_aiv<WeightParts, WEIGHT_FLAG, false, true>();
+#endif
         mega_sync::aic_wait_aiv0<ATTN_LOCAL_QBNORM_READY, PIPE_MTE2>();
         if (worker < 16)
             project_attn_qb_preloaded<1280, 320, 128, 4096>(args, worker);
         else
             panels_preloaded<1280, 256, 128, 4096>(args, worker);
         mega_sync::aic_forward_to_aiv<ATTN_AIC_HC_DONE, PROLOG_LOCAL_HC_READY, true, true>();
+#ifndef K7_SOURCE
         if (worker >= 16 && worker < 18) {
             // The second panel has retired both input banks. Only its FIX
             // reader still needs the accumulator before the next multiply.
@@ -458,6 +631,7 @@ __aicore__ inline void prolog_cube(Args args, int worker, int active, int source
             wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
             index_weight();
         }
+#endif
     } else {
         mega_sync::aic_signal<PROLOG_AIC_KV_DONE>();
         mega_sync::aic_signal<ATTN_AIC_QB_DONE>();
@@ -488,6 +662,9 @@ __aicore__ inline void prolog_cube(Args args, int worker, int active, int source
         mega_sync::aic_wait_aiv0<ATTN_LOCAL_QBNORM_READY, PIPE_MTE2>();
         panels_preloaded_split_bases<1280, 256, 128, 0, WQB_HC_BASE, HC_QB_X_BASE>(args, worker);
     }
+#ifdef K7_SOURCE
+    if (worker != 4 && worker != 6) mega_sync::aic_wait<WeightParts, PIPE_FIX>();
+#endif
     if (source_mode != 0)
         source_cmp_cube(args, worker, active, source_mode == 2);
     set_ctrl(saved);
@@ -498,7 +675,14 @@ __aicore__ inline void reduce_weight(Args args, int tile, int active) {
     constexpr int WEIGHT_ROUNDED = WEIGHT_SUM + 16 * 64 * 4;
     static_assert(WEIGHT_ROUNDED + 8 * 16 * 2 <= 240 * 1024);
     // Two groups of four rows cover MAX_T. The DMA below stores only the live rows.
+#ifdef K7_SOURCE
+    wait_intra_block(PIPE_MTE2, WEIGHT_FLAG);
+    Vec<float, PartRows, 64> parts;
+    load_vec<float, PartRows, 64>(parts, WEIGHT_SUM, data<float>(args, COLLAPSED) + tile * PartRows * 64);
+    loaded();
+#else
     wait_intra_block(PIPE_V, WEIGHT_FLAG);
+#endif
     __VEC_SCOPE__ {
         auto p = pset_b32(PAT_ALL);
         vector_s32 id, idx, within, mask;
@@ -659,10 +843,22 @@ __aicore__ inline void prolog_vector(Args args, int worker, int active) {
     const int lane = get_sub_block_id(args);
     const int v = worker * 2 + lane;
     auto mix = data<float>(args, MOE_MIX);
-    if (args[DO_MESH])
+#if defined(K7_SOURCE) && K7_SOURCE == 2
+    if (!args[DO_MESH])
+        mix = data<float>(args, static_cast<Arg>(source_task::FreshMix));
+#endif
+    if (args[DO_MESH]) {
+#ifdef K7_SOURCE
+        // Every incoming W2 except L14 owns a direct slot. Keep the
+        // 512/768-column collapse for Q-A/KV and compressor normalization.
+        direct_norm<28, 32, 28, ATTN_LOCAL_RESIDUAL_READY, ATTN_LOCAL_NORM_READY,
+                    mega_sync::AIV_MESH_DONE, mega_sync::AIV_NORM_DONE>(
+            args, v, mix, data<BF>(args, X_NORM_WS), 1);
+#else
         mesh_normalize_tickets<28, 32, 0, 28, ATTN_LOCAL_RESIDUAL_READY, ATTN_LOCAL_NORM_READY>(
             args, v, active, mix, mix + 64, mix + 128, data<BF>(args, X_NORM_WS));
-    else
+#endif
+    } else
         fresh_hc_normalize<16, true, ATTN_LOCAL_RESIDUAL_READY, ATTN_LOCAL_NORM_READY, true>(
             args, v, active, data<float>(args, RESIDUAL), mix, X_NORM_WS);
 
@@ -702,15 +898,22 @@ __aicore__ inline void prolog_vector(Args args, int worker, int active) {
         wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID7);
         set_ctrl(sbitset1(get_ctrl(), 60));
         index_query(args, v - 32, active);
+#ifndef K7_SOURCE
         if (worker >= 16 && worker < 18 && lane == 1)
             reduce_weight(args, worker - 16, active);
+#endif
     }
+#ifdef K7_SOURCE
+    // Neither V1 owns Q normalization, a rotary tail nor a window row.
+    if (v == 9 || v == 13) reduce_weight(args, (v - 9) / 4, active);
+#endif
     if (v < 60)
         wait_intra_block(PIPE_MTE3, PROLOG_LOCAL_HC_READY);
 }
 #endif
 } // namespace
 
+#ifndef K7_SOURCE
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     set_atomic_none();
     const int worker = get_block_idx(args);
@@ -731,3 +934,4 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
 #endif
     pipe_barrier(PIPE_ALL);
 }
+#endif
