@@ -187,9 +187,24 @@ def execute(args):
         if not (separate / "real-di/lookup/map.pt").is_file():
             cpu(separate, "bash", "real-di/prepare_lookup.sh", log="lookup.log")
         capture(separate, 4096, natural=True)
+        if args.continuation_command:
+            os.environ["PREFILL_HANDOFF"] = str((case / "prefill-handoff.pt").resolve())
         replay(separate, 4096)
+        if args.continuation_command:
+            continuation = args.continuation or (separate / "continuation.json")
+            handoff = case / "prefill-handoff.pt"
+            env = {
+                **os.environ,
+                "PREFILL_WORKDIR": str(separate.resolve()),
+                "PREFILL_HANDOFF": str(handoff.resolve()),
+                "PREFILL_CONTINUATION_OUT": str(continuation.resolve()),
+            }
+            subprocess.run(args.continuation_command, cwd=separate, env=env, shell=True, check=True)
     if action in ("accuracy", "run", "report"):
-        cpu(work, path("PREFILL_PTO_PYTHON"), HERE / "accuracy.py", "check")
+        command = [path("PREFILL_PTO_PYTHON"), HERE / "accuracy.py", "check"]
+        if args.continuation is not None:
+            command.extend(("--continuation", args.continuation))
+        cpu(work, *command)
     if action in ("run", "report"):
         report(work)
 
@@ -220,6 +235,15 @@ def main():
         "--dataset-dir",
         type=Path,
         help="Absolute path to a mirror of the pinned prompts. Defaults to the shared release.",
+    )
+    parser.add_argument(
+        "--continuation",
+        type=Path,
+        help="Same-Prefill-KV Decode continuation.json for accuracy and run.",
+    )
+    parser.add_argument(
+        "--continuation-command",
+        help="Command that consumes PREFILL_HANDOFF and writes PREFILL_CONTINUATION_OUT.",
     )
     args = parser.parse_args()
     if args.dataset_dir is not None and (

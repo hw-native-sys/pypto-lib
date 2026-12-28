@@ -10,6 +10,8 @@
 
 from pathlib import Path
 import sys
+import json
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -56,6 +58,75 @@ class AccuracyTests(unittest.TestCase):
         )
         self.assertEqual(bank.digest(manifest), bank.MANIFEST_SHA)
         self.assertEqual(bank.identity(manifest, 0)["expected_char"], "3")
+
+    @staticmethod
+    def _continuation(*, mismatch=False, eos=True):
+        digest = "a" * 64
+        ranks = []
+        tokens = [21, 2, 1] if eos else list(range(64))
+        for rank in range(8):
+            pypto = {
+                "token_ids": list(tokens),
+                "eos": eos,
+                "eos_index": 2 if eos else None,
+                "state_checks": {"passed": True, "position": True},
+                "text": "3 answer",
+            }
+            reference = json.loads(json.dumps(pypto))
+            if mismatch and rank == 3:
+                reference["token_ids"][1] += 1
+            ranks.append({"rank": rank, "pypto": pypto, "reference": reference})
+        return {
+            "format": accuracy.CONTINUATION_FORMAT,
+            "limit": 64,
+            "dataset_id": "dataset",
+            "question_index": 0,
+            "prefill_input_digest": digest,
+            "kv_provenance": {
+                "pypto": {"snapshot_id": "pypto-kv", "sha256": "b" * 64, "prefill_input_digest": digest},
+                "reference": {"snapshot_id": "reference-kv", "sha256": "c" * 64, "prefill_input_digest": digest},
+            },
+            "ranks": ranks,
+        }
+
+    def test_continuation_compares_eos_inclusive_prefix(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "continuation.json"
+            path.write_text(json.dumps(self._continuation()))
+            result = accuracy.compare_continuation(path, prefill_input_digest="a" * 64, dataset_id="dataset")
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["matched_tokens"], 24)
+        self.assertEqual(result["required_tokens"], 24)
+
+    def test_continuation_requires_all_64_without_eos(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "continuation.json"
+            path.write_text(json.dumps(self._continuation(eos=False)))
+            result = accuracy.compare_continuation(path, prefill_input_digest="a" * 64, dataset_id="dataset")
+        self.assertEqual(result["matched_tokens"], 8 * 64)
+
+    def test_continuation_rejects_token_mismatch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "continuation.json"
+            path.write_text(json.dumps(self._continuation(mismatch=True)))
+            with self.assertRaisesRegex(ValueError, "token mismatch"):
+                accuracy.compare_continuation(path, prefill_input_digest="a" * 64, dataset_id="dataset")
+
+    def test_continuation_requires_state_checks_and_provenance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "continuation.json"
+            data = self._continuation()
+            data["ranks"][0]["pypto"]["state_checks"] = {"passed": False}
+            path.write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, "state_checks"):
+                accuracy.compare_continuation(path, prefill_input_digest="a" * 64, dataset_id="dataset")
+
+    def test_continuation_missing_is_hard_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(ValueError, "Missing required Prefill continuation"):
+                accuracy.compare_continuation(
+                    Path(directory) / "missing.json", prefill_input_digest="a" * 64, dataset_id="dataset"
+                )
 
 
 if __name__ == "__main__":

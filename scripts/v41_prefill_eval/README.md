@@ -171,6 +171,17 @@ The expected first character is `3`. [accuracy.py](accuracy.py) verifies
 the full prompt hash and checks the terminal 4096 input IDs and positions
 again when reporting.
 
+The accuracy check also requires `natural/continuation.json`. The continuation
+producer must consume the KV state written by the same PyPTO Prefill replay and
+the matching reference KV state. Its `v41_prefill_continuation_v1` record has
+one row per rank, a `prefill_input_digest`, `kv_provenance` for both producers,
+and `pypto` and `reference` sides containing `token_ids`, `eos`, `eos_index`,
+`state_checks`, and UTF-8 `text`. The checker compares 64 token positions,
+including EOS when it occurs before position 64. It rejects missing provenance,
+failed state checks, invalid text, token mismatches, and a missing continuation
+record. Run `python3 eval.py accuracy --workdir "$WORK" --continuation PATH`
+to select an explicit record. A live Decode adapter can be wired with `--continuation-command 'decoder ...'`. The command receives `PREFILL_HANDOFF`, `PREFILL_CONTINUATION_OUT`, and `PREFILL_WORKDIR` and must consume the handoff written by the Prefill replay. Without this file, accuracy fails closed.
+
 The accuracy run uses the full checkpoint vocabulary for both the 126976
 prefix tokens and the 4096-token tail. [CPU preparation](real-di/real_engram.py)
 enumerates the actual n-grams, keeps each address on its original four-way

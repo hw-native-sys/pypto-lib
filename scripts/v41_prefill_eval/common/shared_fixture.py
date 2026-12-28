@@ -304,6 +304,10 @@ def main():
     if not result.passed:
         raise RuntimeError(result.error)
     validate_aligned(result.tensors, tensors, audit, DRAFT_CACHE_SENTINEL)
+    if Path("accuracy-only").exists():
+        from align import save_prefill_handoff
+
+        save_prefill_handoff(result.tensors)
 """
     )
     namespace.update(validate_aligned=validate_aligned, tensors=tensors, audit=audit)

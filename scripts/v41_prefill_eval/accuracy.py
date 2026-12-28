@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Verify one fixed 128K input and compare the first greedy character on the 4K replay."""
+"""Verify Prefill input alignment and its greedy Decode continuation."""
 
 import argparse
 import hashlib
@@ -25,6 +25,156 @@ from common.prompt_bank import (
     load_manifest,
     read_prompt,
 )
+
+CONTINUATION_FORMAT = "v41_prefill_continuation_v1"
+CONTINUATION_LIMIT = 64
+
+
+def _digest(value, name):
+    if type(value) is not str or len(value) != 64:
+        raise ValueError(f"{name} must be a SHA-256 hex digest")
+    try:
+        int(value, 16)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a SHA-256 hex digest") from exc
+    return value
+
+
+def _state_checks(value, name):
+    if not isinstance(value, dict) or value.get("passed") is not True:
+        raise ValueError(f"{name} must report passed=true")
+    failures = []
+
+    def walk(node, path):
+        if isinstance(node, bool):
+            if not node:
+                failures.append(path)
+        elif isinstance(node, dict):
+            for key, child in node.items():
+                if key in {"passed", "ok", "valid"} and child is False:
+                    failures.append(f"{path}.{key}")
+                else:
+                    walk(child, f"{path}.{key}")
+        elif isinstance(node, list):
+            for index, child in enumerate(node):
+                walk(child, f"{path}[{index}]")
+
+    walk(value, name)
+    if failures:
+        raise ValueError(f"{name} contains failed checks: {', '.join(failures)}")
+
+
+def _text(value, name):
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{name} must be non-empty text")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"{name} must be valid UTF-8 text") from exc
+    return value
+
+
+def _tokens(value, name):
+    if not isinstance(value, list) or any(type(token) is not int or token < 0 for token in value):
+        raise ValueError(f"{name} must be a list of nonnegative token IDs")
+    return value
+
+
+def _side(side, name):
+    if not isinstance(side, dict):
+        raise ValueError(f"Missing {name} continuation side")
+    tokens = _tokens(side.get("token_ids"), f"{name}.token_ids")
+    eos = side.get("eos")
+    if type(eos) is not bool:
+        raise ValueError(f"{name}.eos must be boolean")
+    eos_index = side.get("eos_index")
+    if eos:
+        if type(eos_index) is not int or not 0 <= eos_index < len(tokens):
+            raise ValueError(f"{name}.eos_index must point into token_ids")
+    elif eos_index is not None:
+        raise ValueError(f"{name}.eos_index must be null when eos=false")
+    _state_checks(side.get("state_checks"), f"{name}.state_checks")
+    _text(side.get("text"), f"{name}.text")
+    return tokens, eos, eos_index, side["text"]
+
+
+def _compare_token_prefix(actual, reference, *, limit, rank):
+    """Compare up to limit tokens, including EOS when it occurs in-range."""
+    a_tokens, a_eos, a_eos_index, a_text = _side(actual, f"rank {rank} pypto")
+    r_tokens, r_eos, r_eos_index, r_text = _side(reference, f"rank {rank} reference")
+    if a_eos != r_eos:
+        raise ValueError(f"rank {rank} EOS presence differs")
+    if a_eos and a_eos_index != r_eos_index and min(a_eos_index, r_eos_index) < limit:
+        raise ValueError(f"rank {rank} EOS position differs")
+    if a_eos and a_eos_index is not None and a_eos_index < limit:
+        required = a_eos_index + 1
+    else:
+        required = limit
+    if len(a_tokens) < required or len(r_tokens) < required:
+        raise ValueError(f"rank {rank} continuation has fewer than {required} tokens")
+    if a_tokens[:required] != r_tokens[:required]:
+        mismatch = next(i for i, (a, r) in enumerate(zip(a_tokens, r_tokens)) if a != r)
+        raise ValueError(f"rank {rank} token mismatch at offset {mismatch}")
+    if a_text != r_text:
+        raise ValueError(f"rank {rank} decoded text differs")
+    return {
+        "rank": rank,
+        "compared_tokens": required,
+        "matched_tokens": required,
+        "eos": a_eos,
+        "eos_index": a_eos_index,
+        "text": a_text,
+    }
+
+
+def compare_continuation(path, *, prefill_input_digest, dataset_id, question_index=0,
+                         limit=CONTINUATION_LIMIT):
+    """Validate a same-KV Prefill-to-Decode continuation artifact.
+
+    The artifact is intentionally separate from the Prefill sanity output. It must
+    identify the exact Prefill input and both KV producers, then provide one
+    PyPTO/reference Decode record per rank. A missing artifact is a hard failure.
+    """
+    path = Path(path)
+    if not path.is_file():
+        raise ValueError(f"Missing required Prefill continuation record: {path}")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if data.get("format") != CONTINUATION_FORMAT:
+        raise ValueError(f"Expected {CONTINUATION_FORMAT} continuation record")
+    if type(data.get("limit")) is not int or data["limit"] != limit:
+        raise ValueError(f"Continuation limit must be exactly {limit}")
+    if data.get("dataset_id") != dataset_id or data.get("question_index") != question_index:
+        raise ValueError("Continuation dataset identity differs from Prefill accuracy input")
+    if data.get("prefill_input_digest") != prefill_input_digest:
+        raise ValueError("Continuation Prefill input digest differs from accuracy input")
+    provenance = data.get("kv_provenance")
+    if not isinstance(provenance, dict):
+        raise ValueError("Missing kv_provenance")
+    for producer in ("pypto", "reference"):
+        item = provenance.get(producer)
+        if not isinstance(item, dict) or not item.get("snapshot_id"):
+            raise ValueError(f"Missing {producer} KV snapshot provenance")
+        _digest(item.get("sha256"), f"{producer} KV snapshot sha256")
+        if item.get("prefill_input_digest") != prefill_input_digest:
+            raise ValueError(f"{producer} KV provenance input digest differs")
+    ranks = data.get("ranks")
+    if not isinstance(ranks, list) or [row.get("rank") for row in ranks] != list(range(8)):
+        raise ValueError("Continuation must contain ranks 0 through 7 in order")
+    checks = [
+        _compare_token_prefix(row.get("pypto"), row.get("reference"), limit=limit, rank=row["rank"])
+        for row in ranks
+    ]
+    return {
+        "format": CONTINUATION_FORMAT,
+        "limit": limit,
+        "prefill_input_digest": prefill_input_digest,
+        "kv_provenance": provenance,
+        "passed": True,
+        "passed_ranks": len(checks),
+        "matched_tokens": sum(row["matched_tokens"] for row in checks),
+        "required_tokens": sum(row["compared_tokens"] for row in checks),
+        "ranks": checks,
+    }
 
 
 def first(tokenizer, token):
@@ -136,6 +286,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("prepare", "check"))
     parser.add_argument("--dataset-dir", type=Path)
+    parser.add_argument(
+        "--continuation",
+        type=Path,
+        help="Same-Prefill-KV Decode continuation.json. Required for check.",
+    )
     args = parser.parse_args()
     work = Path.cwd()
     tokenizer = Tokenizer.from_file(str(Path(os.environ["PREFILL_CHECKPOINT"]) / "tokenizer.json"))
@@ -183,6 +338,13 @@ def main():
     result = compare(separate, tokenizer, ids, manifest=manifest)
     result["routing"] = "natural"
     result["engram_checkpoint_rows"] = validate_lookup(separate, digest(ids))
+    continuation = args.continuation or (separate / "continuation.json")
+    result["continuation"] = compare_continuation(
+        continuation,
+        prefill_input_digest=digest(ids),
+        dataset_id=manifest["dataset_id"],
+        question_index=0,
+    )
     # Report the forced-route observation separately. Its expert choices
     # are intentionally unrelated to the model's logical gate decisions.
     if (work / "pypto-real-4k/sanity.json").exists():

@@ -264,6 +264,20 @@ def validate_aligned(outputs, tensors, audit, sentinel):
     print("[FWD] Aligned output sanity checks passed.", flush=True)
 
 
+def save_prefill_handoff(outputs, path=None):
+    """Persist the natural Prefill cache state for a continuation Decode runner."""
+    path = path or __import__("os").environ.get("PREFILL_HANDOFF", "prefill-handoff.pt")
+    names = (
+        "window_cache", "compressed_cache", "index_cache", "index_scales",
+        "state_cache", "draft_window_cache", "position_ids",
+    )
+    missing = [name for name in names if name not in outputs]
+    if missing:
+        raise ValueError(f"Prefill output is missing Decode handoff tensors: {missing}")
+    torch.save({name: outputs[name].detach().cpu().contiguous() for name in names}, path)
+    print(f"[HANDOFF] wrote {path} with {len(names)} tensors", flush=True)
+
+
 def protect_history(tensors, *, diagnostic):
     """Restore the captured KV before each timed call or diagnostic pass."""
     updates = []
