@@ -30,7 +30,7 @@ The public MegaKDA v2 interface specifies the storage contract, with
 Meta inference only in the available source. This implementation makes
 the following numerical choices for the intermediate computations.
 
-1. Project the external MXFP8 activation to a BF16 latent and FP32 V.
+1. Project the external MXFP8 activation to an FP32 latent and FP32 V.
    Apply latent RMSNorm with the supplied epsilon. Round to BF16 for
    the two decay matrices and beta. Quantize the normalized latent to
    MXFP8 for the FP32 Q/K and BF16 output-gate projections.
@@ -108,6 +108,17 @@ python -m models.kimi_k3_2_flash.decode --golden-data build_output/verify.pt --c
 
 The validation entry uses Torch CPU tensors and a private ACL stream.
 Omit `--padded` for all-live requests. The padded fixture exercises
-repeated null slots, extra history and gaps between blocks. The check
-compares all outputs with the Torch reference and requires exact
-preservation of the checkpoint, untouched slots, gaps and unused rows.
+repeated null slots, extra history and gaps between blocks. The checker
+requires exact preservation of the checkpoint, untouched slots, gaps,
+unused rows and zero output for padding.
+
+Validation keeps an independent Torch reference for the output, replay
+records and the relative L2 error of every updated tensor (limit 0.5%).
+A small FP32 reduction difference can cross both a BF16 rounding midpoint
+and an E4M3 quantization boundary. The elementwise check of Q/K history
+therefore also checks the normalized BF16 latent saved in scratch. Each
+value must be reachable by rounding the CPU FP32 value within ±5e-6.
+For rows that change MX codes, the host projects Q/K again from that
+verified latent using the unpacked weights. The history check uses
+atol 0.005 and rtol 0.01. This adjustment never uses the returned history
+as an input and does not change the end-to-end Torch outputs.

@@ -48,9 +48,9 @@ __global__ __aicore__ __mix__(1, 2) void mega(
         if (tile < 8) {
             int n = tile * 128;
             if (tile == 7)
-                project<Hidden, 64>(in, sf, wc + n * 32, wcs + n * (Hidden / 32), c + row * Latent + n, Latent);
+                project<Hidden, 64>(in, sf, wc + n * 32, wcs + n * (Hidden / 32), raw + row * 2 * P + n, Latent, 2 * P);
             else
-                project<Hidden, 128>(in, sf, wc + n * 32, wcs + n * (Hidden / 32), c + row * Latent + n, Latent);
+                project<Hidden, 128>(in, sf, wc + n * 32, wcs + n * (Hidden / 32), raw + row * 2 * P + n, Latent, 2 * P);
         } else {
             int n = (tile - 8) * DV;
             project<Hidden, DV>(in, sf, wv + n * 32, wvs + n * (Hidden / 32), raw + row * 2 * P + P + n, P, 2 * P);
@@ -59,7 +59,7 @@ __global__ __aicore__ __mix__(1, 2) void mega(
 #endif
     barrier();
 #ifdef __DAV_VEC__
-    normalize_latent(c, gain, z, zs, rows, eps);
+    normalize_latent(raw, 2 * P, c, gain, z, zs, rows, eps);
 #endif
     barrier();
 #ifdef __DAV_CUBE__

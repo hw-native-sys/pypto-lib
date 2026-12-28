@@ -15,6 +15,8 @@ from pathlib import Path
 
 import torch
 
+from models.kimi_k3_2_flash.config import LATENT
+
 
 def call(fn, *args):
     status = fn(*args)
@@ -90,7 +92,10 @@ class Kernel:
                 host = ct.c_void_p(t.data_ptr())
                 if name != "scratch":
                     call(acl.aclrtMemcpy, address, size, host, size, 1)
-                if name in ("out", "pool", "state", "u", "k", "d"):
+                if name == "scratch":
+                    latent_size = tensors["x"].size(0) * LATENT * torch.bfloat16.itemsize
+                    copies.append((host, ct.c_size_t(latent_size), address))
+                elif name in ("out", "pool", "state", "u", "k", "d"):
                     copies.append((host, size, address))
             self.launch(stream, *addresses, *scalars, workers)
             call(acl.aclrtSynchronizeStream, stream)

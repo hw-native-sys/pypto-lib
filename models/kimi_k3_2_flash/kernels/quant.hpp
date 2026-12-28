@@ -53,16 +53,17 @@ __simd_callee__ inline void encode(vector_f32 value, __ubuf__ uint8_t *dst, __ub
     vsts((vector_u16 &)a, scales, pair, ONEPT_B16, pset_b16(PAT_VL1));
 }
 
-__aicore__ inline void normalize_latent(__gm__ BF *c, __gm__ BF *gain, __gm__ uint8_t *payload,
+__aicore__ inline void normalize_latent(__gm__ float *projected, int stride, __gm__ BF *c, __gm__ BF *gain, __gm__ uint8_t *payload,
                                         __gm__ uint8_t *scales, int rows, float eps) {
     auto w = ub<BF>(0);
     auto x = ub<BF>(2048);
+    auto raw = ub<float>(6144);
     auto y = ub<uint8_t>(4096);
     auto codes = ub<uint16_t>(5120);
     load(w, gain, 1, Latent, Latent);
     int lane = get_block_idx() * 2 + get_subblockid();
     for (int row = lane; row < rows; row += get_block_num() * 2) {
-        load(x, c + row * Latent, 1, Latent, Latent);
+        load(raw, projected + row * stride, 1, Latent, Latent);
         sync<PIPE_MTE2, PIPE_V>();
         __VEC_SCOPE__ {
             auto all = pset_b32(PAT_ALL);
@@ -70,10 +71,8 @@ __aicore__ inline void normalize_latent(__gm__ BF *c, __gm__ BF *gain, __gm__ ui
             vbr(ss, 0.f);
             vbr(one, 1.f);
             for (uint16_t i = 0; i < static_cast<uint16_t>(Latent / 64); ++i) {
-                vector_bf16 val;
                 vector_f32 a;
-                vlds(val, x, i * 64, UNPK_B16);
-                vcvt(a, val, all, PART_EVEN);
+                vlds(a, raw, i * 64, NORM);
                 vmula(ss, a, a, all);
             }
             vcadd(total, ss, all, MODE_ZEROING);
@@ -83,11 +82,10 @@ __aicore__ inline void normalize_latent(__gm__ BF *c, __gm__ BF *gain, __gm__ ui
             vsqrt(inv, inv, all, MODE_ZEROING);
             vdiv(inv, one, inv, all, MODE_ZEROING);
             for (uint16_t i = 0; i < static_cast<uint16_t>(Latent / 64); ++i) {
-                vector_bf16 val, gamma, rounded;
+                vector_bf16 gamma, rounded;
                 vector_f32 a, b;
-                vlds(val, x, i * 64, UNPK_B16);
+                vlds(a, raw, i * 64, NORM);
                 vlds(gamma, w, i * 64, UNPK_B16);
-                vcvt(a, val, all, PART_EVEN);
                 vcvt(b, gamma, all, PART_EVEN);
                 vmul(a, a, inv, all, MODE_ZEROING);
                 vmul(a, a, b, all, MODE_ZEROING);

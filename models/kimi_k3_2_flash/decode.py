@@ -19,7 +19,6 @@ import torch.nn.functional as F
 
 from golden import validate_golden
 from models.kimi_k3_2_flash.config import DK, DV, HIDDEN, LATENT, TP1_BATCHES, TP8_BATCHES
-
 from models.kimi_k3_2_flash.utils import Kernel
 
 BF = torch.bfloat16
@@ -149,8 +148,9 @@ def reference(args, steps, scale, lower, eps):
         return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps) * gain.float()
 
     x = unpack(args["x"], args["xs"])
-    c = linear(x, "wc").bfloat16()
-    latent = norm(c.float(), args["gain"]).bfloat16()
+    c = linear(x, "wc")
+    normalized = norm(c, args["gain"])
+    latent = normalized.bfloat16()
     z = unpack(*quantize(latent))
     raw = torch.cat((linear(z, "wqk"), linear(x, "wv")), -1).view(batch, steps, 2 * width)
     conv = args["pool"].clone()
@@ -190,7 +190,7 @@ def reference(args, steps, scale, lower, eps):
     for name, value in (("u", torch.stack(updates, 1)), ("k", k.half()), ("d", d)):
         result[name] = args[name].clone()
         result[name][ids[live]] = value.transpose(1, 2)[live]
-    return result
+    return result, normalized
 
 
 def fixture(tp=8, requests=16, steps=4, seed=32, padded=False):
@@ -231,10 +231,43 @@ def fixture(tp=8, requests=16, steps=4, seed=32, padded=False):
     args["a"] = sample(heads, dtype=FP, std=0.1)
     args["bias"] = sample(heads, DK, dtype=FP, std=0.1)
     scalars = (DK**-0.5, -5.0, 1e-5)
-    expected = reference(args, steps, *scalars)
+    expected, normalized = reference(args, steps, *scalars)
     for name in ("wc", "wqk", "wv", "wa", "wb", "wbet", "wg", "wo"):
         args[name] = pack_nz(args[name])
-    return dict(args=args, expected=expected, scalars=scalars)
+    return dict(args=args, expected=expected, normalized=normalized, scalars=scalars)
+
+
+def convolution_reference(case, latent):
+    """Check latent rounding before projecting the Q/K history from that boundary.
+
+    A tiny FP32 reduction difference can flip BF16 rounding and then an
+    E4M3 code. Only rows with a changed MX value require another CPU GEMM.
+    The end-to-end reference for output, replay and relative L2 stays fixed.
+    """
+    args = case["args"]
+    ref = case["normalized"]
+    if latent.shape != ref.shape or latent.dtype != BF:
+        raise ValueError("Expected a BF16 normalized latent")
+    # Allow only BF16 codes reachable from a 5e-6 neighborhood of the
+    # FP32 reference, including either neighbor at a rounding midpoint.
+    low, high = (ref - 5e-6).bfloat16(), (ref + 5e-6).bfloat16()
+    if not ((latent >= low) & (latent <= high)).all():
+        raise AssertionError("Latent is outside the BF16 rounding interval")
+    validate_golden({"latent": latent.float()}, {"latent": ref}, atol=5e-6, rtol=2**-8)
+    predicted = unpack(*quantize(ref))
+    observed = unpack(*quantize(latent))
+    steps, width = args["u"].size(2), args["a"].numel() * DV
+    ids = args["ids"].long()
+    rows = (predicted != observed).any(-1).nonzero().flatten()
+    rows = rows[ids[rows // steps] != 0]
+    expected = case["expected"]["pool"]
+    if not rows.numel():
+        return expected
+    print(f"[RUN]   {len(rows)} rows cross an MXFP8 rounding boundary")
+    weight = unpack(args["wqk"].transpose(0, 1).flatten(1), args["wqks"])
+    corrected = expected.clone()
+    corrected[ids[rows // steps], 2 + rows % steps, :width] = F.linear(observed[rows], weight).bfloat16()
+    return corrected
 
 
 def validate(case, actual):
@@ -257,11 +290,13 @@ def validate(case, actual):
     torch.testing.assert_close(actual["pool"].cpu()[:, steps + 2 :], inputs["pool"][:, steps + 2 :], rtol=0, atol=0)
     torch.testing.assert_close(actual["out"].cpu().view(-1, steps, HIDDEN)[live == 0],
                                expected["out"].view(-1, steps, HIDDEN)[live == 0], rtol=0, atol=0)
+    conv = convolution_reference(case, actual["latent"].cpu())
     for name, target in expected.items():
         value = actual[name].cpu().float()
         ref = target.float()
-        atol = 5e-5 if name == "out" else 0.005
-        validate_golden({name: value}, {name: ref}, atol=atol, rtol=0.01)
+        atol = 5e-5 if name in ("out", "u") else 0.005
+        elementwise = conv.float() if name == "pool" else ref
+        validate_golden({name: value}, {name: elementwise}, atol=atol, rtol=0.01)
         if (value - ref).norm() > 0.005 * ref.norm():
             raise AssertionError(f"{name} relative L2 error exceeds 0.5%")
 
@@ -282,7 +317,8 @@ def run_case(kernel, case, device):
     out = torch.full((rows, HIDDEN), torch.nan, dtype=BF)
     scale, lower, eps = case["scalars"]
     verify(kernel, args, out, scratch, scale=scale, lower_bound=lower, eps=eps, host_device=device)
-    return {"out": out, **{name: args[name] for name in POOLS}}
+    latent = scratch[: rows * LATENT * BF.itemsize].view(BF).view(rows, LATENT).clone()
+    return {"out": out, "latent": latent, **{name: args[name] for name in POOLS}}
 
 
 def main():
