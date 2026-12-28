@@ -71,11 +71,13 @@ __aicore__ inline void pack_input(Feature x, Data q, int rows, int lane, int wor
 
 // Slot 0 is local. Each other virtual TP8 slot visits a physical peer
 // cyclically. Scatter reverses that permutation without mixing tokens.
-template <bool Scatter>
+template <bool Scatter, bool Early = false>
 __aicore__ inline void exchange(__gm__ uint64_t *ctx, Data x, int rank, int rows, int lane, int workers,
                                 int begin, int span, int first) {
+    static_assert(!Early || !Scatter);
     constexpr int BytesPerRow = Scatter ? Width * 2 : Width;
     constexpr int ScaleBytes = Width / 32;
+    int scale_base = TP * (Early ? first : rows) * Width;
     constexpr int Depth = 4;
     static_assert(Depth * 16384 <= 192 * 1024);
     for (int job = lane; job < TP * span; job += workers) {
@@ -88,7 +90,7 @@ __aicore__ inline void exchange(__gm__ uint64_t *ctx, Data x, int rank, int rows
         // all ranks of the second. Restore slot-major order on return.
         int packed = token < first ? slot * first + token
                                    : TP * first + slot * (rows - first) + token - first;
-        auto dest = shared_window(ctx, peer, rows);
+        auto dest = Early ? payload(ctx, peer) : shared_window(ctx, peer, rows);
         int bank = (job / workers) & (Depth - 1);
         auto ev = static_cast<event_t>(bank);
         auto tile = reinterpret_cast<Buffer>(bank * 16384);
@@ -101,7 +103,7 @@ __aicore__ inline void exchange(__gm__ uint64_t *ctx, Data x, int rank, int rows
         wait_flag(PIPE_MTE2, PIPE_MTE3, ev);
         write_rows(dest + (Scatter ? index : packed) * BytesPerRow, tile, 1, BytesPerRow, 0);
         if constexpr (!Scatter)
-            write_rows(dest + TP * rows * Width + packed * ScaleBytes, tile + Width, 1, ScaleBytes, 0);
+            write_rows(dest + scale_base + packed * ScaleBytes, tile + Width, 1, ScaleBytes, 0);
         if (job + Depth * workers < TP * span)
             set_flag(PIPE_MTE3, PIPE_MTE2, ev);
     }

@@ -59,7 +59,7 @@ __aicore__ inline Bytes payload(__gm__ uint64_t *ctx, int rank) {
 }
 
 // Each pair of ranks owns its arrival and publication counters. The
-// second publication epoch also supports a disjoint gather suffix.
+// second publication epoch covers either a gather suffix or the EP packets.
 // An entry fence protects all readers when reusing a window.
 enum class Stage { Acquire, Dispatch, Return };
 
@@ -122,10 +122,11 @@ __aicore__ inline void translate(__ubuf__ int *ids, __ubuf__ int *delta, uint16_
 }
 
 __aicore__ inline void dispatch(__gm__ uint64_t *ctx, __gm__ BF *latent, Bytes x, Bytes scale,
-                                __gm__ int *ids, int rank, int slots) {
+                                __gm__ int *ids, int rank, int slots, bool acquired = false) {
     int id = get_block_idx() * 2 + get_subblockid();
     int workers = get_block_num() * 2;
-    rendezvous(ctx, rank, Stage::Acquire);
+    if (!acquired)
+        rendezvous(ctx, rank, Stage::Acquire);
     // For small S the first lanes are busy packing tokens.
     int publisher = slots / Top <= 64 ? workers - id - 1 : id;
     if (publisher < World - 1) {
@@ -192,7 +193,7 @@ __aicore__ inline void dispatch(__gm__ uint64_t *ctx, __gm__ BF *latent, Bytes x
         if (token + 2 * workers < tokens)
             set_flag(PIPE_MTE3, PIPE_MTE2, ev);
     }
-    rendezvous(ctx, rank, Stage::Dispatch);
+    rendezvous(ctx, rank, acquired ? Stage::Return : Stage::Dispatch);
 }
 
 // Sum private histograms vertically. An input stripe needs the prefix of
@@ -345,11 +346,13 @@ __aicore__ inline void reorder(__gm__ uint64_t *ctx, Bytes x, Bytes scale, __gm_
         wait_flag(PIPE_MTE3, PIPE_MTE2, static_cast<event_t>(k));
     dsb(DSB_DDR);
 }
-template <bool Contiguous = false>
-__aicore__ inline void return_range(__gm__ uint64_t *ctx, Bytes x, __gm__ int *origin, int rank, int slots,
-                                    int active, int id, int step) {
+
+constexpr int ReturnDepth = 4;
+template <bool Contiguous = false, bool Stream = false>
+__aicore__ inline int return_range(__gm__ uint64_t *ctx, Bytes x, __gm__ int *origin, int rank, int slots,
+                                    int active, int id, int step, int issued = 0) {
     constexpr int Width = Hidden * 2;
-    constexpr int Depth = 4;
+    constexpr int Depth = ReturnDepth;
     // The stable sort places consecutive rows for the same peer
     // together. Give each sender a contiguous stripe so that different
     // senders can progress on different links at the same time.
@@ -361,23 +364,31 @@ __aicore__ inline void return_range(__gm__ uint64_t *ctx, Bytes x, __gm__ int *o
         id = 0;
         step = 1;
     }
-    for (int row = id; row < active && row < World * slots; row += step) {
+    int packet = Stream ? issued : 0;
+    for (int row = id; row < active && row < World * slots; row += step, ++packet) {
         int slot = ld_dev((Words)(origin + row), 0);
         auto dest = payload(ctx, (rank + slot / slots) % World) + return_offset(slots / Top);
         slot %= slots;
-        auto ev = static_cast<event_t>((row / step) & (Depth - 1));
-        auto tile = reinterpret_cast<Buffer>(((row / step) & (Depth - 1)) * Width);
-        if (row >= Depth * step)
+        auto ev = static_cast<event_t>(packet & (Depth - 1));
+        auto tile = reinterpret_cast<Buffer>((packet & (Depth - 1)) * Width);
+        if (packet >= Depth)
             wait_flag(PIPE_MTE3, PIPE_MTE2, ev);
         read_rows(tile, x + row * Width, 1, Width, 0);
         set_flag(PIPE_MTE2, PIPE_MTE3, ev);
         wait_flag(PIPE_MTE2, PIPE_MTE3, ev);
         if (slot >= 0 && slot < slots)
             write_rows(dest + slot * Width, tile, 1, Width, 0);
-        if (row + Depth * step < active)
+        if (Stream || row + Depth * step < active)
             set_flag(PIPE_MTE3, PIPE_MTE2, ev);
     }
-    pipe_barrier(PIPE_ALL);
+    if constexpr (Stream) {
+        // Release the source after the local reads. The next tile inherits pending peer writes.
+        order<PIPE_MTE2, PIPE_S>();
+        return packet;
+    } else {
+        pipe_barrier(PIPE_ALL);
+        return 0;
+    }
 }
 
 __aicore__ inline void send_back(__gm__ uint64_t *ctx, Bytes x, __gm__ int *origin, int rank, int slots) {

@@ -29,7 +29,7 @@ constexpr int FirstConsumerGroup = 16;
 template <int TileN>
 struct Panel {
     static_assert(TileN == 128 || TileN == 256);
-    static constexpr int TileM = TileN == 256 ? 96 : 272;
+    static constexpr int TileM = TileN == 256 ? 128 : 272;
     static constexpr int WeightBytes = TileN * TileK;
     static constexpr int L1Input = Banks * WeightBytes;
     static constexpr int L1Scales = L1Input + Banks * TileM * TileK;
@@ -45,6 +45,9 @@ template <pipe_t A, pipe_t B> __aicore__ inline void sync(int flag) {
     set_flag(A, B, tag);
     wait_flag(A, B, tag);
 }
+
+// One UB stage holds the same rows of Gate and Up for a single 128-column pair.
+constexpr int GateRows = ((Panel<128>::TileM + 31) / 32) * 16;
 
 #ifdef __DAV_VEC__
 // Build the two E2M1-to-E4M3 lookup tables once per grouped GEMM.
@@ -170,7 +173,7 @@ __aicore__ inline void stream_panel(Data packed, int lane, int panel, int sequen
     }
 }
 #else
-template <int K, int N, bool Concurrent, int TileN = 128>
+template <int K, int N, bool Concurrent, int TileN = 128, bool Epilogue = false>
 __aicore__ inline void compute(Data x, Data x_scale, Data w_scale, __gm__ BF *y, int m, int col,
                                int panel, int sequence, uint8_t hint) {
     constexpr int Depth = K / TileK;
@@ -250,9 +253,25 @@ __aicore__ inline void compute(Data x, Data x_scale, Data w_scale, __gm__ BF *y,
     set_flag(PIPE_MTE1, PIPE_MTE2, phase);
     sync<PIPE_M, PIPE_FIX>(side);
     constexpr uint64_t mode = uint64_t(QuantMode_t::F322BF16);
-    uint64_t shape = (uint64_t(N) << 32) | (uint64_t(m) << 16) | (uint64_t(TileN) << 4);
-    uint64_t control = (1ULL << 43) | ((mode & 31) << 34) | (((mode >> 5) & 1) << 29) | aligned;
-    copy_matrix_cc_to_gm(y + col * TileN, c, shape, control);
+    if constexpr (Epilogue) {
+        // FIX writes Gate then Up into the same AIV1 stage. Publish only complete pairs.
+        static_assert(TileN == 128 && TileM <= 2 * GateRows);
+        for (int off = 0; off < m; off += GateRows) {
+            int bank = off / GateRows;
+            int size = m - off > GateRows ? GateRows : m - off;
+            auto dst = reinterpret_cast<__ubuf__ BF *>((2 * bank + col) * GateRows * TileN * 2);
+            if (!col)
+                wait_intra_block(PIPE_FIX, 16 + bank);
+            copy_matrix_cc_to_ub(dst, c + off * 16, 0, TileN, size, TileN, aligned, 0, true, 0, 0,
+                                 mode, 0, false, true, 0, 0, false, false, 0, false, false, false, false, false, false);
+            if (col)
+                set_intra_block(PIPE_FIX, 16 + bank);
+        }
+    } else {
+        uint64_t shape = (uint64_t(N) << 32) | (uint64_t(m) << 16) | (uint64_t(TileN) << 4);
+        uint64_t control = (1ULL << 43) | ((mode & 31) << 34) | (((mode >> 5) & 1) << 29) | aligned;
+        copy_matrix_cc_to_gm(y + col * TileN, c, shape, control);
+    }
     if (extended)
         sync<PIPE_FIX, PIPE_M>(6);
     set_flag(PIPE_FIX, PIPE_M, static_cast<event_t>(side));
@@ -291,8 +310,7 @@ __aicore__ inline void publish_wave(int wave) {
 
 template <int K, int N, bool Concurrent, int TileN = 128, bool ShortTail = false>
 __aicore__ inline void grouped(Data x, Data xs, Data w, Data ws, __gm__ BF *y, __gm__ int64_t *counts,
-                               int num_experts, int core, int cores, bool staged = false,
-                               bool acknowledge = false) {
+                               int num_experts, int core, int cores, bool staged = false) {
     constexpr int TileM = Panel<TileN>::TileM;
     constexpr int Groups = N / TileN;
     int sequence = 0, row = 0;
@@ -328,10 +346,6 @@ __aicore__ inline void grouped(Data x, Data xs, Data w, Data ws, __gm__ BF *y, _
                 wait_intra_block(PIPE_S, expert ? 25 : 24);
                 ffts_cross_core_sync(PIPE_FIX, (3u << 8) | 1u);
                 wait_flag_dev(PIPE_S, 3);
-                // All local TP readers are finished. Let V1 publish
-                // that fact while the first four experts are computed.
-                if (acknowledge && !expert)
-                    set_intra_block(PIPE_S, 28);
                 sync<PIPE_S, PIPE_MTE2>(6);
             }
         }
@@ -373,12 +387,6 @@ __aicore__ inline void grouped(Data x, Data xs, Data w, Data ws, __gm__ BF *y, _
                 ffts_cross_core_sync(PIPE_FIX, (2u << 8) | 1u);
                 publish_wave(6);
             } else if ((expert + 1) % ExpertsPerWave == 0 || expert + 1 == num_experts) {
-                // Delay the first EP return until every peer retired
-                // its TP reads. The FIX fence distributes all acks.
-                if constexpr (K == 3072) {
-                    if (acknowledge && expert + 1 == ExpertsPerWave)
-                        wait_intra_block(PIPE_S, 29);
-                }
                 ffts_cross_core_sync(PIPE_FIX, (2u << 8) | 1u);
                 if (!Advance || (expert + 1) % (2 * ExpertsPerWave) == 0 || expert + 1 == num_experts)
                     publish_wave(ShortTail && expert + 1 == num_experts ? 7 : expert / ExpertsPerWave);

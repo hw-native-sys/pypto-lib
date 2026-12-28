@@ -50,23 +50,39 @@ uses separate rounding.
 
 ### Scheduling within a launch
 
-The two Vector workers paired with a Cube can run different work.
-For blocks of at least 128 rows with more than one Cube, the first
-worker expands MXFP4 weights. The other worker either reads and sums
-shared TP contributions or quantizes completed groups of expert rows.
-On an eight-rank, 32-Cube grid, 12 of these workers start with the TP
-reads and join the activation work after the first eight experts.
-The second grouped GEMM can consume the first 16 experts while Vector
-workers finish the remaining activations. The first EP return waits
-for all peers to release the shared TP window.
+Decode and prefill share one mixed kernel. Each block selects its
+schedule from the local input length, rank count and available cores.
+The SiTU rounding mode follows the caller's `prefill` argument, including
+on short final blocks.
 
-For eight ranks, the last four experts in the pipelined path are
-published as two pairs. Each sender takes a contiguous range of
-the sorted rows and writes each result to its original Top-16 slot.
-The order of the FP32 weighted sum stays fixed. With multiple input
-blocks, Cube can start the next latent down projection during EP
-return and the previous latent up projection during TP gather.
-All worker counts are derived from the actual launch grid.
+Short blocks share the Cube grid between the two projections in turn.
+Both Vector workers can expand weights for the first projection even
+when the second projection overlaps EP return. A single Cube pair
+also uses this schedule.
+
+With two or more Cube pairs, the expert pipeline starts at 64 local
+rows on two ranks, 128 on four ranks and 144 on eight ranks. A full
+32-Cube grid assigns 21 Cubes to Gate/Up and 11 to Down. Smaller grids
+scale the split and keep both groups active.
+
+* AIV0 streams MXFP4 weights, expands them to E4M3 and feeds L1 in
+  both groups. Gate/Up Cubes send paired 128-column BF16 tiles directly
+  from L0C to AIV1's UB. AIV1 applies SiTU and stores the quantized
+  activation and its scales in a ring.
+* A Down Cube can start a row tile as soon as its 24 activation panels
+  are ready. Its AIV1 reads and reduces the shared TP results. After
+  all peers release the TP window, these workers return each completed
+  row tile to its original Top-16 slots as later tiles are computed.
+  Each output slot is released only after all senders have read it.
+* The rings hold eight row tiles on two or eight ranks and sixteen on
+  four ranks. The host queries the compiled library for the largest
+  scratch layout needed across all blocks, including the tail.
+
+On eight ranks, workers that finish Gate/Up can gather the next full
+block's first TP slice into the retired dispatch region. Cube can start
+the next latent down projection during EP return and finish the previous
+latent up projection during the next gather. The FP32 reduction order
+and the size of the symmetric window stay fixed.
 
 ## Input and weight contracts
 

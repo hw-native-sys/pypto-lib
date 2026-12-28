@@ -116,7 +116,8 @@ class Experts:
         origin = ids.new_empty((limit + 1,))
         hist = ids.new_empty((cores * 2, 64))
         counts = ids.new_empty((LOCAL_EXPERTS,), dtype=torch.int64)
-        intermediate = x.new_empty((limit, 6144))
+        # Gate/Up stays in UB on the overlapping path. Short tails still use the full layout.
+        intermediate = x.new_empty((self.lib.megamoe_scratch(rows, cores),))
         tensors = (x, ids, probability, *dense, *experts, gamma, shared, latent, expanded,
                    factors, origin, hist, counts, intermediate, out)
         launch = self.lib.run_megamoe

@@ -25,7 +25,7 @@ static_assert(Pitch * sizeof(BF) * 2 <= 192 * 1024);
 // on the original gate. The split MC2 operators round each branch.
 // All supported widths are multiples of 128, including the last tile.
 // Count pairs of 64-element vectors so the unrolled loop has no tail.
-template <bool Split = true>
+template <bool Split = true, int Gap = TileSlots, int Result = 2 * TileSlots>
 __aicore__ inline void activate(__ubuf__ BF *src, uint16_t pairs) {
     __VEC_SCOPE__ {
         auto all = pset_b32(PAT_ALL);
@@ -36,7 +36,7 @@ __aicore__ inline void activate(__ubuf__ BF *src, uint16_t pairs) {
             vector_bf16 a, b, packed;
             vector_f32 gate, up, g, u, exp_g, exp_u, denom_g, denom_u, sigmoid;
             vlds(a, src, i * 64, UNPK_B16);
-            vlds(b, src, TileSlots + i * 64, UNPK_B16);
+            vlds(b, src, Gap + i * 64, UNPK_B16);
             vcvt(gate, a, all, PART_EVEN);
             vcvt(up, b, all, PART_EVEN);
             if constexpr (Split) {
@@ -90,7 +90,7 @@ __aicore__ inline void activate(__ubuf__ BF *src, uint16_t pairs) {
             }
             vmul(g, g, u, all, MODE_ZEROING);
             vcvt(packed, g, all, ROUND_R, RS_DISABLE, PART_EVEN);
-            vsts(packed, src, 2 * TileSlots + i * 64, PK_B32, all);
+            vsts(packed, src, Result + i * 64, PK_B32, all);
         }
     }
 }

@@ -17,9 +17,9 @@ using namespace kimi_pair;
 // Round after SiTU and form two independent group-32 scales per register.
 // Store a compact row of exponent bytes alongside the E4M3 payload.
 template <int K, bool AfterActivation = false>
-__aicore__ inline void pack(__ubuf__ BF *src, Buffer dst, __ubuf__ uint16_t *codes) {
-    constexpr uint16_t Pairs = K / 64;
-    static_assert(K % (4 * 64) == 0);
+__aicore__ inline void pack(__ubuf__ BF *src, Buffer dst, __ubuf__ uint16_t *codes, uint16_t rows = 1) {
+    static_assert(K % 128 == 0);
+    uint16_t pairs = rows * (K / 64);
     __VEC_SCOPE__ {
         // The compiler can combine SiTU and packing into one vector function.
         // Finish the BF16 stores before reading the activation from UB.
@@ -30,7 +30,7 @@ __aicore__ inline void pack(__ubuf__ BF *src, Buffer dst, __ubuf__ uint16_t *cod
         vector_bool second;
         pnot(second, first, all);
 #pragma unroll 4
-        for (uint16_t j = 0; j < Pairs; ++j) {
+        for (uint16_t j = 0; j < pairs; ++j) {
             vector_bf16 raw;
             vector_f32 value, magnitude, low, high;
             vlds(raw, src, j * 64, UNPK_B16);
