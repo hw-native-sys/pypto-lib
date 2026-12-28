@@ -398,7 +398,7 @@ def _score_verify_rows(
 
 
 @pl.jit.inline(auto_scope=False)
-def quantize_index_query(
+def _pack_query_rows(
     source: pl.Tensor[[T_DYN, INDEX_QUERY_WIDTH], pl.BF16],
     cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
@@ -483,6 +483,105 @@ def quantize_index_query(
             pl.store(payload, [t, 0], output)
             codes = pl.cast(pl.reshape(exponent, [1, INDEX_QUERY_SCALE_WIDTH]), pl.UINT8)
             pl.store(codes, [t, 0], output_scale)
+    return quant_tid
+
+
+_QUERY_STRIPES = 4 if INDEX_H == 32 and INDEX_DIM == 128 and ROPE_DIM == 64 and INDEX_CACHE_GROUP == 32 else 1
+_STRIPE_HEADS = INDEX_H // _QUERY_STRIPES
+_STRIPE_WIDTH = _STRIPE_HEADS * INDEX_DIM
+_STRIPE_SCALES = _STRIPE_WIDTH // 32
+
+
+@pl.jit.inline(auto_scope=False)
+def _pack_query_stripes(
+    source: pl.Tensor[[T_DYN, INDEX_QUERY_WIDTH], pl.BF16],
+    cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
+    sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
+    output: pl.Tensor,
+    output_scale: pl.Tensor[[T_DYN, INDEX_QUERY_SCALE_WIDTH], pl.UINT8],
+    num_tokens: pl.Scalar[pl.INT32],
+    ready: pl.Scalar[pl.TASK_ID],
+):
+    """Take the lower envelope of three nearest-even E2M1 ramps, adding offsets only after rounding."""
+    entry_deps = pl.array.create(1, pl.TASK_ID)
+    entry_deps[0] = ready
+    query_workers = pl.max(1, pl.min(pl.min(num_tokens * _QUERY_STRIPES, 32), pl.system.available_aiv_count()))
+    with pl.spmd(query_workers, name_hint="idx_q_fp4_stripes", deps=[entry_deps[0]]) as quant_tid:
+        worker = pl.tile.get_block_idx()
+        for job in pl.range(worker, num_tokens * _QUERY_STRIPES, query_workers):
+            t = job // _QUERY_STRIPES
+            stripe = job % _QUERY_STRIPES
+            raw = pl.load(source, [t, stripe * _STRIPE_WIDTH], [1, _STRIPE_WIDTH])
+            heads = pl.reshape(raw, [_STRIPE_HEADS, INDEX_DIM])
+            tail = pl.cast(heads[:, INDEX_DIM - ROPE_DIM:INDEX_DIM], pl.FP32)
+            even = pl.tile.gather_mask(tail, mask_pattern=pl.tile.MaskPattern.P0101)
+            odd = pl.tile.gather_mask(tail, mask_pattern=pl.tile.MaskPattern.P1010)
+            cosine = pl.load(cos, [t, 0], [1, ROPE_DIM // 2])
+            sine = pl.mul(pl.load(sin, [t, 0], [1, ROPE_DIM // 2]), 1.0)
+            even_cos = pl.col_expand_mul(even, cosine)
+            odd_sin = pl.col_expand_mul(odd, sine)
+            real = pl.sub(even_cos, odd_sin)
+            even_sin = pl.col_expand_mul(even, sine)
+            odd_cos = pl.col_expand_mul(odd, cosine)
+            imag = pl.add(even_sin, odd_cos)
+            real_lanes = pl.tile.full([_STRIPE_HEADS, ROPE_DIM], dtype=pl.FP32, value=0.0)
+            real_lanes = pl.tile.scatter_mask(real_lanes, real, mask_pattern=pl.tile.MaskPattern.P0101)
+            imag_lanes = pl.tile.full([_STRIPE_HEADS, ROPE_DIM], dtype=pl.FP32, value=0.0)
+            imag_lanes = pl.tile.scatter_mask(imag_lanes, imag, mask_pattern=pl.tile.MaskPattern.P1010)
+            real_bits = pl.reinterpret_view(real_lanes, pl.INT16)
+            imag_bits = pl.reinterpret_view(imag_lanes, pl.INT16)
+            rotated_bits = pl.or_(real_bits, imag_bits)
+            rotated = pl.reinterpret_view(rotated_bits, pl.FP32)
+            rounded_tail = pl.cast(rotated, pl.BF16, mode="rint")
+            rotated_heads = pl.tile.assemble(heads, rounded_tail, [0, INDEX_DIM - ROPE_DIM])
+            values = pl.reshape(pl.cast(rotated_heads, pl.FP32), [_STRIPE_SCALES, 32])
+            reduce_tmp = pl.tile.create([_STRIPE_SCALES, 32], dtype=pl.FP32)
+            raw_maximum = pl.row_max(pl.abs(values), tmp_tile=reduce_tmp)
+            maximum = pl.maximum(raw_maximum, 7.052966104933725e-38)
+            bits = pl.reinterpret_view(pl.mul(maximum, 1.0 / 6.0), pl.INT32)
+            exponent = pl.shrs(pl.add(bits, 8388607), 23)
+            scale = pl.reinterpret_view(pl.shls(exponent, 23), pl.FP32)
+            normalized = pl.minimum(pl.maximum(pl.row_expand_div(values, scale), -6.0), 6.0)
+            magnitude = pl.abs(normalized)
+            zero = pl.tile.full([_STRIPE_SCALES, 32], dtype=pl.FP32, value=0.0)
+            select_tmp = pl.tile.create([1, 16], dtype=pl.UINT32)
+            nonzero = pl.tile.cmps(magnitude, 0.25, cmp_type=4)
+            active = pl.tile.sel(nonzero, magnitude, zero, select_tmp)
+            half_steps = pl.cast(pl.mul(active, 2.0), pl.INT32, mode="rint")
+            unit_steps = pl.cast(active, pl.INT32, mode="rint")
+            double_steps = pl.cast(pl.mul(active, 0.5), pl.INT32, mode="rint")
+            lower = pl.minimum(half_steps, pl.add(unit_steps, 2))
+            codes = pl.minimum(lower, pl.add(double_steps, 4))
+            sign = pl.mul(pl.shrs(pl.reinterpret_view(normalized, pl.INT32), 31), -8)
+            codes = pl.reshape(pl.add(codes, sign), [1, _STRIPE_WIDTH])
+            low = pl.tile.gather_mask(codes, mask_pattern=pl.tile.MaskPattern.P0101, output_dtype=pl.INT32)
+            high = pl.tile.gather_mask(codes, mask_pattern=pl.tile.MaskPattern.P1010, output_dtype=pl.INT32)
+            packed = pl.add(low, pl.mul(high, 16))
+            signed_bytes = pl.sub(packed, pl.mul(pl.shrs(packed, 7), 256))
+            payload = pl.reinterpret_view(pl.cast(signed_bytes, pl.INT8), pl.UINT8)
+            pl.store(payload, [t, stripe * (_STRIPE_WIDTH // 2)], output)
+            codes = pl.cast(pl.reshape(exponent, [1, _STRIPE_SCALES]), pl.UINT8)
+            pl.store(codes, [t, stripe * _STRIPE_SCALES], output_scale)
+    return quant_tid
+
+
+@pl.jit.inline(auto_scope=False)
+def quantize_index_query(
+    source: pl.Tensor[[T_DYN, INDEX_QUERY_WIDTH], pl.BF16],
+    cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
+    sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
+    output: pl.Tensor,
+    output_scale: pl.Tensor[[T_DYN, INDEX_QUERY_SCALE_WIDTH], pl.UINT8],
+    num_tokens: pl.Scalar[pl.INT32],
+    ready: pl.Scalar[pl.TASK_ID],
+):
+    """Rotate query heads and pack group-32 E2M1 values with E8M0 scales."""
+    if num_tokens == 1 and _QUERY_STRIPES > 1:
+        striped_tid = _pack_query_stripes(source, cos, sin, output, output_scale, num_tokens, ready)
+        quant_tid = pl.yield_(striped_tid)
+    else:
+        rows_tid = _pack_query_rows(source, cos, sin, output, output_scale, num_tokens, ready)
+        quant_tid = pl.yield_(rows_tid)
     return quant_tid
 
 
@@ -1384,31 +1483,19 @@ def prepare_reindex(
     tokens = pl.tensor.dim(pool_block_ids, 0)
     capacity = pl.tensor.dim(pool_block_ids, 1)
     prefix = pl.create_tensor([3, tokens + 1], dtype=pl.INT32)
-    workers = pl.max(1, pl.min(pl.min(num_tokens, 4), pl.system.available_aiv_count()))
-    chunk_rows = (num_tokens + workers - 1) // workers
-    # Worker scratch rows occupy separate 128-byte-aligned regions.
-    prefix_width = (tokens + 31) // 32 * 32
-    partial_prefix = pl.create_tensor([workers * 3, prefix_width], dtype=pl.INT32)
-    partial_route = pl.create_tensor([workers, 32], dtype=pl.INT32)
-    with pl.spmd(workers, name_hint="idx_plan_pool", deps=[pool_ready]) as partial_tid:
-        worker = pl.tile.get_block_idx()
-        begin = worker * chunk_rows
-        end = pl.min(begin + chunk_rows, num_tokens)
-        small = pl.cast(0, pl.INT32)
-        block = pl.cast(0, pl.INT32)
-        macro = pl.cast(0, pl.INT32)
-        dense = pl.cast(1, pl.INT32)
-        mismatch_sums = pl.tile.full([1, 64], dtype=pl.FP32, value=0.0)
-        for token in pl.range(begin, end):
-            count = pl.max(0, pl.min(pl.read(pool_block_counts, [token]), capacity))
-            visible = pl.max(0, pl.read(lengths, [token]))
-            request = pl.read(request_ids, [token])
+    if num_tokens == 1 and capacity > 0 and capacity <= 2048 and capacity * 8 <= C1A_REQUEST_GROUP_SCORE_WIDTH:
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="idx_plan_single_pool", deps=[pool_ready]) as single_tid:
+            dense = pl.cast(1, pl.INT32)
+            mismatch_sums = pl.tile.full([1, 64], dtype=pl.FP32, value=0.0)
+            count = pl.max(0, pl.min(pl.read(pool_block_counts, [0]), capacity))
+            visible = pl.max(0, pl.read(lengths, [0]))
+            request = pl.read(request_ids, [0])
             if request < 0 or request >= pl.tensor.dim(block_table, 0):
                 dense = pl.cast(0, pl.INT32)
             if count != (visible + 7) // 8 or visible > pl.tensor.dim(block_table, 1) * 128:
                 dense = pl.cast(0, pl.INT32)
             if dense == 1 and count > 0:
-                pool_raw = pl.load(pool_block_ids, [token, 0], [1, 2048], valid_shape=[1, capacity])
+                pool_raw = pl.load(pool_block_ids, [0, 0], [1, 2048], valid_shape=[1, capacity])
                 pool = pl.tile.fillpad(pool_raw, pad_value=pl.PadValue.zero)
                 lanes = pl.tile.arange(0, [1, 2048], dtype=pl.INT32)
                 difference = pl.cast(pl.sub(pool, lanes), pl.FP32)
@@ -1427,44 +1514,107 @@ def prepare_reindex(
                 page_errors = pl.tile.select(page_active, page_errors, 0.0)
                 page_sums = pl.col_sum(pl.reshape(page_errors, [2, 64]))
                 mismatch_sums = pl.add(mismatch_sums, page_sums)
-            small = pl.cast(small + (count + 15) // 16, pl.INT32)
-            block = pl.cast(block + (count + 31) // 32, pl.INT32)
-            macro = pl.cast(macro + (count + 63) // 64, pl.INT32)
-            pl.write(partial_prefix, [worker * 3 + 0, token - begin], pl.cast(small, pl.INT32))
-            pl.write(partial_prefix, [worker * 3 + 1, token - begin], pl.cast(block, pl.INT32))
-            pl.write(partial_prefix, [worker * 3 + 2, token - begin], pl.cast(macro, pl.INT32))
-        sums8 = pl.col_sum(pl.reshape(mismatch_sums, [8, 8]))
-        for lane in pl.unroll(8):
-            if pl.tile.read(sums8, [0, lane]) > 0.0:
-                dense = pl.cast(0, pl.INT32)
-        values = pl.tile.full([1, 8], dtype=pl.INT32, value=0)
-        pl.tile.write(values, [0, 0], pl.cast(small, pl.INT32))
-        pl.tile.write(values, [0, 1], pl.cast(block, pl.INT32))
-        pl.tile.write(values, [0, 2], pl.cast(macro, pl.INT32))
-        pl.tile.write(values, [0, 3], dense)
-        pl.store(values, [worker, 0], partial_route)
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="idx_merge_pool", deps=[partial_tid]) as plan_tid:
-        totals = pl.tile.full([1, 8], dtype=pl.INT32, value=0)
-        dense = pl.cast(1, pl.INT32)
-        zero_prefix = pl.tile.full([1, 16], dtype=pl.INT32, value=0)
-        for kind in pl.unroll(3):
-            pl.store(pl.set_validshape(zero_prefix, 1, 1), [kind, 0], prefix)
-        for worker in pl.range(workers):
-            begin = worker * chunk_rows
-            rows = pl.max(0, pl.min(chunk_rows, num_tokens - begin))
-            summary = pl.load(partial_route, [worker, 0], [1, 8])
-            if pl.tile.read(summary, [0, 3]) == 0:
-                dense = pl.cast(0, pl.INT32)
+            small = pl.cast((count + 15) // 16, pl.INT32)
+            block = pl.cast((count + 31) // 32, pl.INT32)
+            macro = pl.cast((count + 63) // 64, pl.INT32)
+            sums8 = pl.col_sum(pl.reshape(mismatch_sums, [8, 8]))
+            for lane in pl.unroll(8):
+                if pl.tile.read(sums8, [0, lane]) > 0.0:
+                    dense = pl.cast(0, pl.INT32)
+            values = pl.tile.full([1, 8], dtype=pl.INT32, value=0)
+            pl.tile.write(values, [0, 0], pl.cast(small, pl.INT32))
+            pl.tile.write(values, [0, 1], pl.cast(block, pl.INT32))
+            pl.tile.write(values, [0, 2], pl.cast(macro, pl.INT32))
+            pl.tile.write(values, [0, 3], dense)
             for kind in pl.unroll(3):
-                offset = pl.tile.read(totals, [0, kind])
-                for start in pl.range(0, rows, 128):
-                    prefix_rows = pl.min(128, rows - start)
-                    local = pl.load(partial_prefix, [worker * 3 + kind, start], [1, 128], valid_shape=[1, prefix_rows])
-                    adjusted = pl.add(local, offset)
-                    pl.store(adjusted, [kind, begin + start + 1], prefix)
-            totals = pl.add(totals, summary)
-        pl.tile.write(totals, [0, 3], dense)
-        pl.store(totals, [0, 0], route)
+                pair = pl.tile.full([1, 8], dtype=pl.INT32, value=0)
+                pl.tile.write(pair, [0, 1], pl.tile.read(values, [0, kind]))
+                pl.store(pl.set_validshape(pair, 1, 2), [kind, 0], prefix)
+            pl.store(values, [0, 0], route)
+        plan_tid = pl.yield_(single_tid)
+    else:
+        workers = pl.max(1, pl.min(pl.min(num_tokens, 4), pl.system.available_aiv_count()))
+        chunk_rows = (num_tokens + workers - 1) // workers
+        # Worker scratch rows occupy separate 128-byte-aligned regions.
+        prefix_width = (tokens + 31) // 32 * 32
+        partial_prefix = pl.create_tensor([workers * 3, prefix_width], dtype=pl.INT32)
+        partial_route = pl.create_tensor([workers, 32], dtype=pl.INT32)
+        with pl.spmd(workers, name_hint="idx_plan_pool", deps=[pool_ready]) as partial_tid:
+            worker = pl.tile.get_block_idx()
+            begin = worker * chunk_rows
+            end = pl.min(begin + chunk_rows, num_tokens)
+            small = pl.cast(0, pl.INT32)
+            block = pl.cast(0, pl.INT32)
+            macro = pl.cast(0, pl.INT32)
+            dense = pl.cast(1, pl.INT32)
+            mismatch_sums = pl.tile.full([1, 64], dtype=pl.FP32, value=0.0)
+            for token in pl.range(begin, end):
+                count = pl.max(0, pl.min(pl.read(pool_block_counts, [token]), capacity))
+                visible = pl.max(0, pl.read(lengths, [token]))
+                request = pl.read(request_ids, [token])
+                if request < 0 or request >= pl.tensor.dim(block_table, 0):
+                    dense = pl.cast(0, pl.INT32)
+                if count != (visible + 7) // 8 or visible > pl.tensor.dim(block_table, 1) * 128:
+                    dense = pl.cast(0, pl.INT32)
+                if dense == 1 and count > 0:
+                    pool_raw = pl.load(pool_block_ids, [token, 0], [1, 2048], valid_shape=[1, capacity])
+                    pool = pl.tile.fillpad(pool_raw, pad_value=pl.PadValue.zero)
+                    lanes = pl.tile.arange(0, [1, 2048], dtype=pl.INT32)
+                    difference = pl.cast(pl.sub(pool, lanes), pl.FP32)
+                    active = pl.tile.cmps(pl.cast(lanes, pl.FP32), pl.cast(pl.cast(count, pl.INT32), pl.FP32), cmp_type=2)
+                    mismatch = pl.tile.select(active, pl.abs(difference), 0.0)
+                    sums64 = pl.col_sum(pl.reshape(mismatch, [32, 64]))
+                    mismatch_sums = pl.add(mismatch_sums, sums64)
+                    page_count = (visible + 127) // 128
+                    table_columns = pl.min(128, pl.tensor.dim(block_table, 1))
+                    pages_raw = pl.load(block_table, [request, 0], [1, 128], valid_shape=[1, table_columns])
+                    pages = pl.tile.fillpad(pages_raw, pad_value=pl.PadValue.zero)
+                    page_lanes = pl.tile.arange(0, [1, 128], dtype=pl.INT32)
+                    bad_page = pl.tile.cmps(pl.cast(pages, pl.FP32), pl.cast(pl.cast(pl.tensor.dim(index_cache, 0), pl.INT32), pl.FP32), cmp_type=5)
+                    page_errors = pl.tile.select(bad_page, pl.tile.full([1, 128], dtype=pl.FP32, value=1.0), 0.0)
+                    page_active = pl.tile.cmps(pl.cast(page_lanes, pl.FP32), pl.cast(pl.cast(page_count, pl.INT32), pl.FP32), cmp_type=2)
+                    page_errors = pl.tile.select(page_active, page_errors, 0.0)
+                    page_sums = pl.col_sum(pl.reshape(page_errors, [2, 64]))
+                    mismatch_sums = pl.add(mismatch_sums, page_sums)
+                small = pl.cast(small + (count + 15) // 16, pl.INT32)
+                block = pl.cast(block + (count + 31) // 32, pl.INT32)
+                macro = pl.cast(macro + (count + 63) // 64, pl.INT32)
+                pl.write(partial_prefix, [worker * 3 + 0, token - begin], pl.cast(small, pl.INT32))
+                pl.write(partial_prefix, [worker * 3 + 1, token - begin], pl.cast(block, pl.INT32))
+                pl.write(partial_prefix, [worker * 3 + 2, token - begin], pl.cast(macro, pl.INT32))
+            sums8 = pl.col_sum(pl.reshape(mismatch_sums, [8, 8]))
+            for lane in pl.unroll(8):
+                if pl.tile.read(sums8, [0, lane]) > 0.0:
+                    dense = pl.cast(0, pl.INT32)
+            values = pl.tile.full([1, 8], dtype=pl.INT32, value=0)
+            pl.tile.write(values, [0, 0], pl.cast(small, pl.INT32))
+            pl.tile.write(values, [0, 1], pl.cast(block, pl.INT32))
+            pl.tile.write(values, [0, 2], pl.cast(macro, pl.INT32))
+            pl.tile.write(values, [0, 3], dense)
+            pl.store(values, [worker, 0], partial_route)
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="idx_merge_pool", deps=[partial_tid]) as merged_tid:
+            totals = pl.tile.full([1, 8], dtype=pl.INT32, value=0)
+            dense = pl.cast(1, pl.INT32)
+            zero_prefix = pl.tile.full([1, 16], dtype=pl.INT32, value=0)
+            for kind in pl.unroll(3):
+                pl.store(pl.set_validshape(zero_prefix, 1, 1), [kind, 0], prefix)
+            for worker in pl.range(workers):
+                begin = worker * chunk_rows
+                rows = pl.max(0, pl.min(chunk_rows, num_tokens - begin))
+                summary = pl.load(partial_route, [worker, 0], [1, 8])
+                if pl.tile.read(summary, [0, 3]) == 0:
+                    dense = pl.cast(0, pl.INT32)
+                for kind in pl.unroll(3):
+                    offset = pl.tile.read(totals, [0, kind])
+                    for start in pl.range(0, rows, 128):
+                        prefix_rows = pl.min(128, rows - start)
+                        local = pl.load(partial_prefix, [worker * 3 + kind, start], [1, 128], valid_shape=[1, prefix_rows])
+                        adjusted = pl.add(local, offset)
+                        pl.store(adjusted, [kind, begin + start + 1], prefix)
+                totals = pl.add(totals, summary)
+            pl.tile.write(totals, [0, 3], dense)
+            pl.store(totals, [0, 0], route)
+        plan_tid = pl.yield_(merged_tid)
     small = pl.read(route, [0, 0])
     block = pl.read(route, [0, 1])
     macro = pl.read(route, [0, 2])
@@ -1515,24 +1665,28 @@ def score_reindex(
 ):
     """Score fresh queries against the read-only candidate rows of this step."""
     width = pl.tensor.dim(output, 1)
-    output_panels = (width + 127) // 128
-    clear_workers = pl.max(1, pl.min(pl.min(num_tokens * output_panels, 32), pl.system.available_aiv_count()))
-    with pl.spmd(clear_workers, name_hint="idx_clear_pool", deps=[pool_ready]) as clear_tid:
-        worker = pl.tile.get_block_idx()
-        for work in pl.range(worker, num_tokens * output_panels, clear_workers):
-            token = work // output_panels
-            begin = (work % output_panels) * 128
-            invalid = pl.reinterpret_view(pl.tile.full([1, 128], dtype=pl.INT32, value=-8388608), pl.FP32)
-            pl.store(pl.set_validshape(invalid, 1, pl.min(128, width - begin)), [token, begin], output)
-    ready = pl.system.task_dummy(deps=[query_ready, weights_ready, pool_ready, clear_tid])
     small = pl.read(route, [0, 0])
     dense = pl.read(route, [0, 3])
+    if num_tokens == 1 and small > 0 and dense == 1 and width > 0 and width <= C1A_REQUEST_GROUP_SCORE_WIDTH:
+        ready, query_dep, weights_dep = pl.yield_(pool_ready, query_ready, weights_ready)
+    else:
+        output_panels = (width + 127) // 128
+        clear_workers = pl.max(1, pl.min(pl.min(num_tokens * output_panels, 32), pl.system.available_aiv_count()))
+        with pl.spmd(clear_workers, name_hint="idx_clear_pool", deps=[pool_ready]) as clear_tid:
+            worker = pl.tile.get_block_idx()
+            for work in pl.range(worker, num_tokens * output_panels, clear_workers):
+                token = work // output_panels
+                begin = (work % output_panels) * 128
+                invalid = pl.reinterpret_view(pl.tile.full([1, 128], dtype=pl.INT32, value=-8388608), pl.FP32)
+                pl.store(pl.set_validshape(invalid, 1, pl.min(128, width - begin)), [token, begin], output)
+        joined = pl.system.task_dummy(deps=[query_ready, weights_ready, pool_ready, clear_tid])
+        ready, query_dep, weights_dep = pl.yield_(joined, joined, joined)
     if small == 0:
         result = ready
     elif dense == 1:
         result = score_full(
             query, query_scale, weights, index_cache, index_cache_scale,
-            block_table, request_ids, lengths, output, num_tokens, ready, ready, ready,
+            block_table, request_ids, lengths, output, num_tokens, ready, query_dep, weights_dep,
         )
     else:
         tokens = pl.tensor.dim(query, 0)
@@ -1826,8 +1980,65 @@ def _select_scored_c1a_topk(
         long_tid = _select_long_index_topk(scores, table, requests, output, active, ready, lengths, False)
         selected = pl.yield_(long_tid)
     else:
-        standard_tid = select_index_topk(scores, table, requests, output, active, ready)
-        selected = pl.yield_(standard_tid)
+        if width > INDEX_TOPK and width <= 2 * INDEX_TOPK:
+            workers = pl.max(1, pl.min(pl.min(active, 32), pl.system.available_aiv_count()))
+            with pl.spmd(workers, name_hint="idx_c1a_local", deps=[ready]) as done:
+                worker = pl.tile.get_block_idx()
+                for token in pl.range(worker, active, workers):
+                    raw = pl.load(scores, [token, 0], [1, 2 * INDEX_TOPK], valid_shape=[1, width])
+                    padded = pl.tile.fillpad(raw, pad_value=pl.PadValue.min)
+                    index_tmp = pl.create_tile([1, 192], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec)
+                    lanes = pl.tile.arange(0, [1, 2 * INDEX_TOPK], dtype=pl.INT32, tmp=index_tmp)
+                    upper = pl.tile.shrs(pl.reinterpret_view(padded, pl.INT32), 16)
+                    negative = pl.tile.cmps(padded, 0.0, cmp_type=2)
+                    zero = pl.tile.cmps(padded, 0.0, cmp_type=0)
+                    rank = pl.tile.select(negative, pl.sub(pl.mul(upper, -1), 1), pl.add(upper, 32768))
+                    rank = pl.tile.select(zero, 32768, rank)
+                    priority = pl.add(pl.mul(lanes, -1), 16383)
+                    key_bits = pl.add(pl.add(pl.shls(rank, 14), priority), 8388608)
+                    key = pl.reinterpret_view(key_bits, pl.FP32)
+                    admitted = pl.tile.cmps(padded, _TOPK_SORT_FLOOR, cmp_type=4)
+                    in_row = pl.tile.cmps(pl.cast(lanes, pl.FP32), pl.cast(pl.cast(width, pl.INT32), pl.FP32), cmp_type=2)
+                    keys = pl.tile.select(in_row, pl.tile.select(admitted, key, 0.0), 0.0)
+                    keys = pl.tile.fillpad(keys, pad_value=pl.PadValue.zero)
+                    runs = pl.tile.sort32(keys, pl.reinterpret_view(lanes, pl.UINT32))
+                    runs = pl.tile.mrgsort(runs, block_len=64)
+                    runs = pl.tile.mrgsort(runs, block_len=256)
+                    left = pl.tile.slice(runs, [1, _TOPK_PAIR_WIDTH], [0, 0])
+                    right = pl.tile.slice(runs, [1, _TOPK_PAIR_WIDTH], [0, _TOPK_PAIR_WIDTH])
+                    merge_tmp = pl.tile.create([1, 2 * _TOPK_PAIR_WIDTH], dtype=pl.FP32)
+                    merged = pl.tile.mrgsort(left, right, tmp=merge_tmp)
+                    root = pl.tile.slice(merged, [1, _TOPK_PAIR_WIDTH], [0, 0])
+                    root_keys = pl.tile.gather_mask(root, mask_pattern=pl.tile.MaskPattern.P0101)
+                    ids = pl.tile.gather_mask(root, mask_pattern=pl.tile.MaskPattern.P1010, output_dtype=pl.INT32)
+                    valid = pl.tile.cmps(root_keys, 0.0, cmp_type=4)
+                    winners = pl.tile.select(valid, ids, -1)
+                    order_keys = pl.tile.select(valid, pl.mul(pl.cast(ids, pl.FP32), -1.0), _TOPK_SORT_FLOOR)
+                    ordered = pl.tile.sort32(order_keys, pl.reinterpret_view(winners, pl.UINT32))
+                    ordered = pl.tile.mrgsort(ordered, block_len=64)
+                    ordered = pl.tile.mrgsort(ordered, block_len=256)
+                    logical = pl.tile.gather_mask(ordered, mask_pattern=pl.tile.MaskPattern.P1010, output_dtype=pl.INT32)
+                    present = pl.tile.cmps(pl.cast(logical, pl.FP32), -1.0, cmp_type=4)
+                    safe = pl.tile.select(present, logical, 0)
+                    request_count = pl.tensor.dim(table, 0)
+                    page_count = pl.min(pl.tensor.dim(table, 1), 2 * INDEX_TOPK // _TOPK_PAGE)
+                    if request_count > 0 and page_count > 0:
+                        request = pl.max(0, pl.min(pl.cast(pl.read(requests, [token]), pl.INDEX), request_count - 1))
+                        raw_pages = pl.load(table, [request, 0], [1, 2 * INDEX_TOPK // _TOPK_PAGE], valid_shape=[1, page_count])
+                        pages = pl.tile.fillpad(raw_pages, pad_value=pl.PadValue.zero)
+                        page = pl.tile.shrs(safe, 7)
+                        tmp = pl.tile.create([1, INDEX_TOPK], dtype=pl.INT32)
+                        page_ids = pl.tile.gather(pages, page, tmp)
+                        offsets = pl.sub(safe, pl.mul(page, _TOPK_PAGE))
+                        physical = pl.add(pl.mul(page_ids, _TOPK_PAGE), offsets)
+                        pl.store(pl.tile.select(present, physical, -1), [token, 0], output)
+                    else:
+                        pl.store(pl.tile.full([1, INDEX_TOPK], dtype=pl.INT32, value=-1), [token, 0], output)
+            leaf_result = pl.yield_(done)
+        else:
+            standard_tid = select_index_topk(scores, table, requests, output, active, ready)
+            leaf_result = pl.yield_(standard_tid)
+        selected = pl.yield_(leaf_result)
     return selected
 
 
