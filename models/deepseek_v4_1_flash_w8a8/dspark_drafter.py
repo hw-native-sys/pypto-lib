@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Execute three BF16/W8A8 drafter blocks with independent TP4/EP16 windows."""
+"""Execute three BF16/W8A8 drafter blocks with independent TP/EP16 windows."""
 
 import pypto.language as pl
 import pypto.language.distributed as pld
@@ -16,7 +16,7 @@ from dspark_attention import draft_attention
 from hc import hc_decode_mixes, hc_head, hc_head_norm_qkv_decode
 from lm_head import GROUP_LOGIT_ROWS, MAX_LOGIT_ROWS, SAMPLED_IDS_PAD, _final_norm, lm_head_with_sampling
 from moe import clear_moe_signals, moe_sublayer, prefill_ffn_restore
-from o_proj import decode_o_proj_nz, decode_tp_output_post, retire_prefill_signals
+from o_proj import ATTN_PARTIAL_WIDTH, decode_o_proj_nz, decode_tp_output_post, retire_prefill_signals
 from qkv_proj_rope import decode_qkv_proj_rope
 
 D = M.hidden_size
@@ -75,7 +75,7 @@ def draft_sublayer(
     window_slots: pl.Tensor[[T_DYN], pl.INT64],
     window_indices: pl.Tensor[[T_DYN, S.attention_indices], pl.INT32],
     window_cache: pl.Tensor[[CACHE_ROWS, HEAD_DIM], pl.BF16],
-    attention_output: pl.Tensor[[LOCAL_T_DYN, D], pl.BF16],
+    attention_output: pl.Tensor[[LOCAL_T_DYN, ATTN_PARTIAL_WIDTH], pl.BF16],
     attention_hidden: pl.Tensor[[LOCAL_T_DYN, HC_MULT, D], pl.FP32],
     attention_pre_mix: pl.Tensor[[LOCAL_T_DYN, HC_MULT], pl.FP32],
     ffn_input: pl.Tensor[[LOCAL_T_DYN, D], pl.BF16],
@@ -169,7 +169,7 @@ def l2_drafter(
     shared_w1_scale: pl.Tensor[[N_LAYERS * 1, MOE_INTER], pl.FP32],
     shared_w2_scale: pl.Tensor[[N_LAYERS * 1, D], pl.FP32],
     shared_w3_scale: pl.Tensor[[N_LAYERS * 1, MOE_INTER], pl.FP32],
-    output_window: pld.DistributedTensor[[DECODE_CAPACITY, D], pl.BF16],
+    output_window: pld.DistributedTensor[[DECODE_CAPACITY, ATTN_PARTIAL_WIDTH], pl.BF16],
     output_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     ffn_window: pld.DistributedTensor[[DECODE_CAPACITY, D], pl.BF16],
     ffn_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
@@ -193,14 +193,14 @@ def l2_drafter(
     source_mask = pl.cast(0, pl.INDEX)
     for peer in pl.range(EP_SIZE):
         source = EP_SIZE - 1 - peer
-        active_source = pl.cast(pl.read(moe_num_tokens, [source]) > 0, pl.INDEX)
+        active_source = pl.cast(pl.read(moe_num_tokens, [source]) > source % TP_SIZE, pl.INDEX)
         source_mask = source_mask * 2 + active_source
     local_gate_inputs = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
     local_gate_indices = pl.create_tensor([MOE_TOKENS, GATE_TOPK], dtype=pl.INT32)
     local_gate_weights = pl.create_tensor([MOE_TOKENS, GATE_TOPK], dtype=pl.FP32)
     attention_hidden = pl.create_tensor([tokens, HC_MULT, D], dtype=pl.FP32)
     attention_pre_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
-    attention_output = pl.create_tensor([tokens, D], dtype=pl.BF16)
+    attention_output = pl.create_tensor([tokens, ATTN_PARTIAL_WIDTH], dtype=pl.BF16)
     ffn_input = pl.create_tensor([tokens, D], dtype=pl.BF16)
     ffn_owned = pl.create_tensor([tokens, D], dtype=pl.BF16)
     ffn_post = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
@@ -342,7 +342,7 @@ def l3_drafter(
     data_arrived_buffer = pld.alloc_window_buffer([EP_SIZE, N_LOCAL_EXPERTS, SIGNAL_PAD], dtype=pl.INT32)
     routed_output_buffer = pld.alloc_window_buffer([MOE_TOKENS * TOPK, D], dtype=pl.BF16)
     combine_arrived_buffer = pld.alloc_window_buffer([EP_SIZE, N_LOCAL_EXPERTS, SIGNAL_PAD], dtype=pl.INT32)
-    output_window_buffer = pld.alloc_window_buffer([DECODE_CAPACITY, D], dtype=pl.BF16)
+    output_window_buffer = pld.alloc_window_buffer([DECODE_CAPACITY, ATTN_PARTIAL_WIDTH], dtype=pl.BF16)
     output_arrived_buffer = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
     ffn_window_buffer = pld.alloc_window_buffer([DECODE_CAPACITY, D], dtype=pl.BF16)
     ffn_arrived_buffer = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
@@ -358,7 +358,7 @@ def l3_drafter(
         data_arrived = pld.window(data_arrived_buffer, [EP_SIZE, N_LOCAL_EXPERTS, SIGNAL_PAD], dtype=pl.INT32)
         routed_output = pld.window(routed_output_buffer, [MOE_TOKENS * TOPK, D], dtype=pl.BF16)
         combine_arrived = pld.window(combine_arrived_buffer, [EP_SIZE, N_LOCAL_EXPERTS, SIGNAL_PAD], dtype=pl.INT32)
-        output_window = pld.window(output_window_buffer, [DECODE_CAPACITY, D], dtype=pl.BF16)
+        output_window = pld.window(output_window_buffer, [DECODE_CAPACITY, ATTN_PARTIAL_WIDTH], dtype=pl.BF16)
         output_arrived = pld.window(output_arrived_buffer, [TP_SIZE, 1], dtype=pl.INT32)
         ffn_window = pld.window(ffn_window_buffer, [DECODE_CAPACITY, D], dtype=pl.BF16)
         ffn_arrived = pld.window(ffn_arrived_buffer, [TP_SIZE, 1], dtype=pl.INT32)

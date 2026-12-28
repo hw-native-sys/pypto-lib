@@ -16,7 +16,7 @@ import torch
 
 from config import PACKED_ROUTED_WEIGHTS, PREFILL_MAX_TOKENS, SP_T_DYN, T_DYN, TP_SIZE, FLASH as M
 from gemm import PREFILL_BF16_K_SUBTILE, make_gemm_bf16_native
-from hc import hc_post_collapse, hc_post_collapse_tile, hc_post_token_tile
+from hc import hc_post_collapse_tile, hc_post_token_tile
 from qkv_proj_rope import _rotate_rope, golden_rope_interleave as rope_interleave, make_pipelined_rope
 
 
@@ -795,7 +795,7 @@ def decode_tp_output_post_token(
 
 
 @pl.jit.inline(auto_scope=False)
-def decode_tp_owned_rows_post(
+def decode_tp_rows_post(
     output_partial: pl.Tensor,
     output_window: pld.DistributedTensor,
     output_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
@@ -806,39 +806,65 @@ def decode_tp_owned_rows_post(
     residual: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
     post_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
     residual_mix: pl.Tensor[[T_DYN, HC_MULT, HC_MULT], pl.FP32],
+    incoming: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
     output: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
     secondary: pl.Tensor[[T_DYN, D], pl.BF16],
+    owner_rows: pl.constexpr,
 ):
-    """Read the TP owner's BF16 row and run mHC Post in the same task."""
+    """Fuse multi-row TP reduction or owner gather with Decode mHC Post over aligned active rows."""
     wait_tid = _tp_output_publish(
         output_partial, output_window, output_arrived, group_base, tp_rank,
-        num_tokens, attention_epoch, True, 1, TP_COLUMNS,
+        num_tokens, attention_epoch, owner_rows, 1 if owner_rows else TP_ROW_TILE, TP_COLUMNS,
     )
     tokens = pl.tensor.dim(output, 0)
     residual_flat = pl.reshape(residual, [tokens, HC_DIM])
     residual_mix_flat = pl.reshape(residual_mix, [tokens, HC_MULT * HC_MULT])
     output_flat = pl.reshape(output, [tokens, HC_DIM])
     panels = D // TP_COLUMNS
-    work = tokens * panels
-    workers = pl.min(work, pl.system.available_aiv_count())
-    with pl.spmd(workers, name_hint="decode_tp_owned_rows_post", deps=[wait_tid]) as reduce_tid:
+    aligned_rows = pl.min(tokens, ((pl.max(pl.cast(num_tokens, pl.INDEX), 1) + 15) // 16) * 16)
+    work = aligned_rows * panels
+    workers = pl.max(1, pl.min(work, pl.system.available_aiv_count()))
+    with pl.spmd(workers, name_hint="decode_tp_rows_post", deps=[wait_tid]) as reduce_tid:
         worker = pl.tile.get_block_idx()
         for tile in pl.range(worker, work, workers):
             row = tile // panels
             col = tile % panels * TP_COLUMNS
-            acc = pl.tile.full([1, TP_COLUMNS], dtype=pl.FP32, value=0.0)
             if row < num_tokens:
-                owner = group_base + row % TP_SIZE
-                values = pld.tile.remote_load(
-                    output_window, peer=owner, offsets=[row, col], shape=[1, TP_COLUMNS],
-                )
-                acc = pl.add(acc, pl.cast(values, pl.FP32))
-            reduced = pl.cast(acc, pl.BF16, mode="rint")
-            pl.store(reduced, [row, col], secondary)
-            hc_post_token_tile(
-                pl.tile.cast(reduced, pl.FP32), residual_flat, post_mix, residual_mix_flat,
-                output_flat, row, col, TP_COLUMNS,
-            )
+                acc = pl.tile.full([1, TP_COLUMNS], dtype=pl.FP32, value=0.0)
+                if owner_rows:
+                    owner = group_base + row % TP_SIZE
+                    values = pld.tile.remote_load(
+                        output_window, peer=owner, offsets=[row, col], shape=[1, TP_COLUMNS],
+                    )
+                    acc = pl.add(acc, pl.cast(values, pl.FP32))
+                else:
+                    for shard in pl.range(TP_SIZE * ATTN_SHARDS_PER_RANK):
+                        peer = shard // ATTN_SHARDS_PER_RANK
+                        shard_col = col + (shard % ATTN_SHARDS_PER_RANK) * D
+                        values = pld.tile.remote_load(
+                            output_window, peer=group_base + peer, offsets=[row, shard_col],
+                            shape=[1, TP_COLUMNS],
+                        )
+                        acc = pl.add(acc, pl.cast(values, pl.FP32))
+                reduced = pl.cast(acc, pl.BF16, mode="rint")
+                reduced_f32 = pl.tile.cast(reduced, pl.FP32)
+                if owner_rows:
+                    pl.store(reduced, [row, col], secondary)
+                    hc_post_token_tile(
+                        reduced_f32, residual_flat, post_mix, residual_mix_flat,
+                        output_flat, row, col, TP_COLUMNS,
+                    )
+                else:
+                    hc_post_collapse_tile(
+                        reduced_f32, residual_flat, post_mix, residual_mix_flat,
+                        output_flat, row, col, incoming, secondary, TP_COLUMNS,
+                    )
+            else:
+                zero_bf16 = pl.tile.full([1, TP_COLUMNS], dtype=pl.BF16, value=0.0)
+                zero_f32 = pl.tile.full([1, TP_COLUMNS], dtype=pl.FP32, value=0.0)
+                pl.store(zero_bf16, [row, col], secondary)
+                for stream in pl.unroll(HC_MULT):
+                    pl.store(zero_f32, [row, stream * D + col], output_flat)
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="prefill_tp_release", deps=[reduce_tid]) as release_tid:
         for peer in pl.range(TP_SIZE):
             pld.system.notify(
@@ -953,8 +979,7 @@ def decode_tp_output_post(
     collapsed: pl.Tensor[[T_DYN, D], pl.BF16],
     local_b4: pl.Scalar[pl.BOOL] = False,
 ):
-    """Keep multi-row TP1 output local and preserve the specialized single-token path."""
-    tokens = pl.tensor.dim(output_partial, 0)
+    """Keep multi-row TP1 output local and fuse multi-row TP reduction with mHC Post."""
     if TP_SIZE == 1 and num_tokens >= 2:
         decode_local_tp_post(output_partial, residual, post_mix, residual_mix, incoming,
                              output, collapsed, num_tokens, False)
@@ -969,12 +994,10 @@ def decode_tp_output_post(
                 residual, post_mix, residual_mix, incoming, output, collapsed, False,
             )
     else:
-        reduced = pl.create_tensor([tokens, D], dtype=pl.BF16)
-        prefill_tp_output_all_reduce(
-            output_partial, output_window, output_arrived, reduced,
-            group_base, tp_rank, num_tokens, attention_epoch, owner_rows=False,
+        decode_tp_rows_post(
+            output_partial, output_window, output_arrived, group_base, tp_rank, num_tokens, attention_epoch,
+            residual, post_mix, residual_mix, incoming, output, collapsed, False,
         )
-        hc_post_collapse(reduced, residual, post_mix, residual_mix, incoming, output, collapsed)
     return output
 
 

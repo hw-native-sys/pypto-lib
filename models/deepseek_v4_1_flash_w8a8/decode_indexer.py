@@ -1133,7 +1133,7 @@ def make_index_scores(skip_short=False, request_workers=32, query_tile=6):
     if query_tile not in (2, 6):
         raise ValueError("query_tile must be 2 or 6")
     skip_threshold = INDEX_TOPK if skip_short else 0
-    share_keys = TP_SIZE == 1 and request_workers > 16
+    share_keys = TP_SIZE in (1, 2) and request_workers > 16
 
     @pl.jit.inline
     def score(
@@ -1165,7 +1165,7 @@ def make_index_scores(skip_short=False, request_workers=32, query_tile=6):
         # Whole-page Cube scoring pays for expanding FP4 keys on long histories.
         # Bound the page-aligned key scratch by the number of live rows, not batch capacity.
         expanded_key_bytes = pl.cast(num_tokens, pl.INDEX) * ((width + 127) // 128 * 128) * INDEX_DIM * 2
-        if (TP_SIZE == 1 or (TP_SIZE == 4 and skip_short)) and (
+        if (TP_SIZE == 1 or TP_SIZE == 2 or (TP_SIZE == 4 and skip_short)) and (
             width > LONG_TOPK_MIN_WIDTH and expanded_key_bytes <= EXPANDED_KEY_MAX_BYTES
         ):
             score_tid = _score_expanded_request_pages(
