@@ -253,6 +253,10 @@ def prefill_c2a_full(
             kv_write_slots, kv_token_count, kv_work, Q_LORA, pl.cast(pl.system.available_aiv_count(), pl.INDEX),
             rope_positions=rope_positions,
         )
+        # Prepare the shared Index-Q and main Q-B input alongside the compressor projection.
+        _latent, qb_payload, qb_scales = prefill_q_norm(
+            projected, wq_norm, 0, kv_token_count, write_latent=False,
+        )
         latent, pair_count, compressed = prefill_c2a_compressor(
             kv_hidden, w_compressor_kv, w_compressor_gate, w_compressor_norm,
             kv_query_start, kv_position_ids, kv_request_ids, state_block_table, state_cache,
@@ -268,9 +272,6 @@ def prefill_c2a_full(
         index_kv, index_kv_sf = load_prefill_kv_native(
             main_slots, index_cache, index_total_k, sparse=False,
             index_scales=index_scales,
-        )
-        _latent, qb_payload, qb_scales = prefill_q_norm(
-            projected, wq_norm, 0, kv_token_count, write_latent=False,
         )
         score_ready, _logits_done = prefill_c2a_index_chunk(
             qb_payload, qb_scales, kv_hidden, kv_rope_cos, kv_rope_sin,
