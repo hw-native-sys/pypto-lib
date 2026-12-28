@@ -67,7 +67,8 @@ KEY_TILE = 64
 LANE_WIDTH = HEAD_TILE * HEAD_DIM
 SUM_LANES = 8
 MAX_TRIM_JOBS = 64
-SCAN_ROWS = 32
+# Each lane scans alternate queries. Sixteen rows occupy 40 KiB of the idle PV tile.
+SCAN_BATCH = 16
 FLAG_OFFSET = HEAD_TILE * (3 + SUM_LANES)
 PREV_ALPHA = FLAG_OFFSET + HEAD_TILE
 # A5 loads a full FP32 register, with only HEAD_TILE active heads.
@@ -78,6 +79,7 @@ STATE_SIZE = ANGLE_BASE + KEY_TILE
 KV_EVENT = 2
 PV_EVENT = 7
 QK_EVENT = 8
+PLAN_EVENT = 9
 QUERY_READY = 10
 RESCALE_EVENT = 12
 QUERY_FREE = 13
@@ -121,100 +123,109 @@ def _query_range(active: pl.Scalar[pl.INT32], packed: pl.constexpr):
 
 
 @pl.jit.inline(auto_scope=False)
-def _scan_tail_tiles(indices: pl.Tensor, bounds: pl.Tensor, active: pl.Scalar[pl.INT32],
-                     workers: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX]):
-    """Find the last live panel and dense ranges that the AIC can load without an AIV gather."""
-    pl.static_assert(KEY_TILE == 64 and PANEL_COUNT < 16, "The two panel counts must fit in four bits")
-    pl.static_assert(WINDOW_KEYS == 2 * KEY_TILE, "The window occupies two consecutive L1 slots")
-    with pl.spmd(workers, name_hint="flash_mla_live_ends"):
-        worker = pl.tile.get_block_idx()
-        limit = pl.cast(rows, pl.UINT32)
-        # Read consecutive tokens together and write one aligned bound per token.
-        for first in pl.range(worker * SCAN_ROWS, active, workers * SCAN_ROWS):
-            count_rows = pl.min(SCAN_ROWS, active - first)
-            end = pl.tile.create([SCAN_ROWS * 8], dtype=pl.INT32, target_memory=pl.Mem.Vec)
-            if active <= workers * MAX_TRIM_JOBS:
-                raw = pl.tile.create([SCAN_ROWS, WINDOW_KEYS + INDEX_TOPK], dtype=pl.INT32, target_memory=pl.Mem.Vec)
-                raw = pl.tile.gather_row(raw, indices, [0, 0], [first, 0], [SCAN_ROWS, WINDOW_KEYS + INDEX_TOPK],
-                                         valid_shape=[count_rows, pl.tensor.dim(indices, 1)])
-                ids = pl.tile.reshape(raw, [SCAN_ROWS * (WINDOW_KEYS + INDEX_TOPK)])
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 6)
-                pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 6)
-                with pl.reg_scope(auto_sync=False):
-                    for row in pl.hardware_loop(count_rows):
-                        mask = pl.reg.full_mask(lanes=KEY_TILE)
-                        last = pl.reg.broadcast(WINDOW_KEYS, lanes=KEY_TILE, dtype=pl.INT32)
-                        item = row * (WINDOW_KEYS + INDEX_TOPK)
-                        first_id = pl.reg.load(ids, item + WINDOW_KEYS, lanes=1)
-                        origin = pl.reg.broadcast(first_id, lanes=KEY_TILE, dtype=pl.INT32)
-                        positions = pl.reg.index_gen(0, lanes=KEY_TILE, dtype=pl.INT32)
-                        first_w = pl.reg.load(ids, item, lanes=1)
-                        window_origin = pl.reg.broadcast(first_w, lanes=KEY_TILE, dtype=pl.INT32)
-                        window_ok = mask
-                        for t0 in pl.unroll(WINDOW_KEYS // KEY_TILE):
-                            w_ids = pl.reg.load(ids, item + t0 * KEY_TILE, lanes=KEY_TILE)
-                            w_live = pl.reg.compares(pl.reg.interpret_cast(w_ids, dtype=pl.UINT32), limit, mask, predicate="lt")
-                            w_offsets = pl.reg.adds(positions, pl.cast(t0 * KEY_TILE, pl.INT32), mask)
-                            w_base = pl.reg.sub(w_ids, w_offsets, mask)
-                            w_match = pl.reg.compare(w_base, window_origin, w_live, predicate="eq")
-                            window_ok = pl.reg.mask_and(window_ok, w_match)
-                        on = pl.reg.broadcast(DIRECT_WINDOW, lanes=KEY_TILE, dtype=pl.INT32)
-                        off = pl.reg.broadcast(0, lanes=KEY_TILE, dtype=pl.INT32)
-                        direct_window = pl.reg.reduce_min(pl.reg.select(window_ok, on, off), mask)
-                        # Once any lane breaks the consecutive run, later panels stay on the gather path.
-                        prefix = last
-                        contiguous = mask
-                        for t in pl.unroll(INDEX_TOPK // KEY_TILE):
-                            slots = pl.reg.load(ids, item + WINDOW_KEYS + t * KEY_TILE, lanes=KEY_TILE)
-                            idx = pl.reg.interpret_cast(slots, dtype=pl.UINT32)
-                            live = pl.reg.compares(idx, limit, mask, predicate="lt")
-                            bound = pl.cast(WINDOW_KEYS + (t + 1) * KEY_TILE, pl.INT32)
-                            value = pl.reg.broadcast(bound, lanes=KEY_TILE, dtype=pl.INT32)
-                            last = pl.reg.select(live, value, last)
-                            offsets = pl.reg.adds(positions, pl.cast(t * KEY_TILE, pl.INT32), mask)
-                            bases = pl.reg.sub(slots, offsets, mask)
-                            match = pl.reg.compare(bases, origin, live, predicate="eq")
-                            contiguous = pl.reg.mask_and(contiguous, match)
-                            prefix = pl.reg.select(contiguous, value, prefix)
-                        count = pl.reg.reduce_max(last, mask)
-                        stop = pl.reg.reduce_min(prefix, mask)
-                        # A larger cache row still works through the ordinary sparse gather.
-                        one = pl.reg.full_mask(lanes=1)
-                        zero = pl.reg.broadcast(0, lanes=1, dtype=pl.INT32)
-                        unsigned_id = pl.reg.interpret_cast(first_id, dtype=pl.UINT32)
-                        fits = pl.reg.compares(unsigned_id, pl.cast(DIRECT_ROW_LIMIT, pl.UINT32), one, predicate="lt")
-                        safe_start = pl.reg.select(fits, first_id, zero)
-                        safe_stop = pl.reg.select(fits, stop, zero)
-                        step_count = pl.reg.shift_rights(count, 6, one)
-                        step_stop = pl.reg.shift_rights(safe_stop, 6, one)
-                        low = pl.reg.add(step_count, pl.reg.shift_lefts(step_stop, 4, one), one)
-                        packed_start = pl.reg.add(low, pl.reg.shift_lefts(safe_start, 8, one), one)
-                        packed_end = pl.reg.add(packed_start, direct_window, one)
-                        _end = pl.reg.store(end, row * 8, pl.reg.broadcast(packed_end, lanes=8, dtype=pl.INT32))
-            else:
-                with pl.reg_scope(auto_sync=False):
-                    full = pl.reg.broadcast(PANEL_COUNT, lanes=64, dtype=pl.INT32)
-                    for chunk in pl.hardware_loop(SCAN_ROWS * 8 // 64):
-                        _all = pl.reg.store(end, chunk * 64, full)
+def _scan_tail_tiles(
+    mailbox: pl.Tile[[HEAD_TILE, HEAD_DIM], pl.FP32, pl.Mem.Vec],
+    indices: pl.Tensor, flags: pl.Tensor, first: pl.Scalar[pl.INDEX], step: pl.Scalar[pl.INDEX],
+    last: pl.Scalar[pl.INDEX], lane: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX],
+):
+    """Each lane classifies alternate jobs of this cluster before the main loop."""
+    pl.static_assert(KEY_TILE == 64 and PANEL_COUNT < 16, "Both panel counts must fit in four bits")
+    pl.static_assert(WINDOW_KEYS == 2 * KEY_TILE, "The two window panels occupy adjacent slots")
+    pl.static_assert(MAX_TRIM_JOBS <= 2 * PANEL_COUNT * 8, "One plan word per job must fit in the two lane rows")
+    limit = pl.cast(rows, pl.UINT32)
+    start = first + lane * step
+    if start < last:
+        count_rows = (last - 1 - start) // (2 * step) + 1
+        window = pl.tensor.view(indices, [count_rows, pl.tensor.dim(indices, 1)],
+                                offsets=[start, 0], steps=[2 * step, 1])
+        for begin in pl.range(0, count_rows, SCAN_BATCH):
+            batch_rows = pl.min(SCAN_BATCH, count_rows - begin)
+            # FIX waits for the initial PV credit before it can write this tile.
+            pl.static_assert(SCAN_BATCH * (WINDOW_KEYS + INDEX_TOPK) <= LANE_WIDTH, "Scan needs the idle PV tile")
+            backing = pl.tile.reshape(mailbox, [1, LANE_WIDTH])
+            region = pl.tile.slice(backing, [1, SCAN_BATCH * (WINDOW_KEYS + INDEX_TOPK)], [0, 0])
+            raw = pl.tile.reinterpret_view(region, pl.INT32, shape=[SCAN_BATCH, WINDOW_KEYS + INDEX_TOPK])
+            _read = pl.tile.gather_row(raw, window, [0, 0], [begin, 0], [SCAN_BATCH, WINDOW_KEYS + INDEX_TOPK],
+                                        valid_shape=[batch_rows, WINDOW_KEYS + INDEX_TOPK])
+            ids = pl.tile.reshape(raw, [SCAN_BATCH * (WINDOW_KEYS + INDEX_TOPK)])
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 6)
+            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 6)
+            end = pl.tile.create([SCAN_BATCH], dtype=pl.INT32, target_memory=pl.Mem.Vec)
+            with pl.reg_scope(auto_sync=False):
+                for row in pl.hardware_loop(batch_rows):
+                    mask = pl.reg.full_mask(lanes=KEY_TILE)
+                    last_live = pl.reg.broadcast(WINDOW_KEYS, lanes=KEY_TILE, dtype=pl.INT32)
+                    item = row * (WINDOW_KEYS + INDEX_TOPK)
+                    first_id = pl.reg.load(ids, item + WINDOW_KEYS, lanes=1)
+                    origin = pl.reg.broadcast(first_id, lanes=KEY_TILE, dtype=pl.INT32)
+                    positions = pl.reg.index_gen(0, lanes=KEY_TILE, dtype=pl.INT32)
+                    first_w = pl.reg.load(ids, item, lanes=1)
+                    window_origin = pl.reg.broadcast(first_w, lanes=KEY_TILE, dtype=pl.INT32)
+                    window_ok = mask
+                    for t0 in pl.unroll(WINDOW_KEYS // KEY_TILE):
+                        w_ids = pl.reg.load(ids, item + t0 * KEY_TILE, lanes=KEY_TILE)
+                        w_live = pl.reg.compares(pl.reg.interpret_cast(w_ids, dtype=pl.UINT32), limit, mask, predicate="lt")
+                        w_offsets = pl.reg.adds(positions, pl.cast(t0 * KEY_TILE, pl.INT32), mask)
+                        w_base = pl.reg.sub(w_ids, w_offsets, mask)
+                        w_match = pl.reg.compare(w_base, window_origin, w_live, predicate="eq")
+                        window_ok = pl.reg.mask_and(window_ok, w_match)
+                    on = pl.reg.broadcast(DIRECT_WINDOW, lanes=KEY_TILE, dtype=pl.INT32)
+                    off = pl.reg.broadcast(0, lanes=KEY_TILE, dtype=pl.INT32)
+                    direct_window = pl.reg.reduce_min(pl.reg.select(window_ok, on, off), mask)
+                    # Once any lane breaks the consecutive run, later panels stay on the gather path.
+                    prefix = last_live
+                    contiguous = mask
+                    for t in pl.unroll(INDEX_TOPK // KEY_TILE):
+                        slots = pl.reg.load(ids, item + WINDOW_KEYS + t * KEY_TILE, lanes=KEY_TILE)
+                        idx = pl.reg.interpret_cast(slots, dtype=pl.UINT32)
+                        live = pl.reg.compares(idx, limit, mask, predicate="lt")
+                        bound = pl.cast(WINDOW_KEYS + (t + 1) * KEY_TILE, pl.INT32)
+                        value = pl.reg.broadcast(bound, lanes=KEY_TILE, dtype=pl.INT32)
+                        last_live = pl.reg.select(live, value, last_live)
+                        offsets = pl.reg.adds(positions, pl.cast(t * KEY_TILE, pl.INT32), mask)
+                        bases = pl.reg.sub(slots, offsets, mask)
+                        match = pl.reg.compare(bases, origin, live, predicate="eq")
+                        contiguous = pl.reg.mask_and(contiguous, match)
+                        prefix = pl.reg.select(contiguous, value, prefix)
+                    count = pl.reg.reduce_max(last_live, mask)
+                    stop = pl.reg.reduce_min(prefix, mask)
+                    # A larger cache row still works through the ordinary sparse gather.
+                    one = pl.reg.full_mask(lanes=1)
+                    zero = pl.reg.broadcast(0, lanes=1, dtype=pl.INT32)
+                    unsigned_id = pl.reg.interpret_cast(first_id, dtype=pl.UINT32)
+                    fits = pl.reg.compares(unsigned_id, pl.cast(DIRECT_ROW_LIMIT, pl.UINT32), one, predicate="lt")
+                    safe_start = pl.reg.select(fits, first_id, zero)
+                    safe_stop = pl.reg.select(fits, stop, zero)
+                    step_count = pl.reg.shift_rights(count, 6, one)
+                    step_stop = pl.reg.shift_rights(safe_stop, 6, one)
+                    low = pl.reg.add(step_count, pl.reg.shift_lefts(step_stop, 4, one), one)
+                    packed_start = pl.reg.add(low, pl.reg.shift_lefts(safe_start, 8, one), one)
+                    packed_end = pl.reg.add(packed_start, direct_window, one)
+                    _end = pl.reg.store(end, row, packed_end)
             pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 6)
             pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 6)
-            tile = pl.set_validshape(pl.tile.reshape(end, [SCAN_ROWS, 8]), count_rows, 8)
-            pl.store(tile, [first, 0], bounds)
+            tile = pl.set_validshape(pl.tile.reshape(end, [1, SCAN_BATCH]), 1, batch_rows)
+            pl.store(tile, [2 * step + first * 2 + lane, begin], flags)
             pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.S, 6)
             pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.S, 6)
-    return bounds
+    # Both lanes signal, including an idle odd lane. The cube acknowledges
+    # both stores before any peer reads the other lane's plan words.
+    pl.system.set_intra_block(PLAN_EVENT, pipe=pl.PipeType.S)
+    return flags
 
 
 @pl.jit.inline(auto_scope=False)
-def _panel_plan(bounds: pl.Tensor, token: pl.Scalar[pl.INDEX], keys: pl.Scalar[pl.INDEX], packed: pl.constexpr):
+def _panel_plan(flags: pl.Tensor, job: pl.Scalar[pl.INDEX], active: pl.Scalar[pl.INT32], keys: pl.Scalar[pl.INDEX], packed: pl.constexpr):
     """Return the live key count, compressed prefix end, its first row and the window flag."""
     count = keys
     direct_end = pl.cast(0, pl.INDEX)
     direct_base = pl.cast(0, pl.INDEX)
     direct_window = pl.cast(0, pl.INDEX)
     if not packed:
-        if keys == WINDOW_KEYS + INDEX_TOPK:
-            header = pl.cast(pl.tensor.read(bounds, [token, 0], cache=pl.CachePolicy.DCACHE_BYPASS), pl.INDEX)
+        workers = pl.tile.get_block_num()
+        if keys == WINDOW_KEYS + INDEX_TOPK and active <= workers * MAX_TRIM_JOBS:
+            bank = pl.tile.get_block_idx() * 2 + (job & 1)
+            header = pl.cast(pl.tensor.read(flags, [2 * workers + bank, job // 2], cache=pl.CachePolicy.DCACHE_BYPASS), pl.INDEX)
             count = (header & 15) * KEY_TILE
             direct_end = ((header >> 4) & 15) * KEY_TILE
             direct_base = (header >> 8) & (DIRECT_ROW_LIMIT - 1)
@@ -435,7 +446,7 @@ def _mla_cube(
     kv: pl.Tensor,
     indices: pl.Tensor,
     ci: pl.Tensor,
-    bounds: pl.Tensor,
+    plan_indices: pl.Tensor,
     flags: pl.Tensor,
     active: pl.Scalar[pl.INT32],
     keys: pl.Scalar[pl.INDEX],
@@ -479,9 +490,14 @@ def _mla_cube(
         plan_base = pl.cast(0, pl.INDEX)
         plan_window = pl.cast(0, pl.INDEX)
         if first < last:
-            plan_count, plan_end, plan_base, plan_window = _panel_plan(bounds, first, keys, packed)
+            if keys == WINDOW_KEYS + INDEX_TOPK and active <= step * MAX_TRIM_JOBS:
+                pl.system.wait_intra_block(PLAN_EVENT, pipe=pl.PipeType.S)
+                pl.system.wait_intra_block(PLAN_EVENT + LANE_EVENT_OFFSET, pipe=pl.PipeType.S)
+                pl.system.set_intra_block(PLAN_EVENT, pipe=pl.PipeType.S)
+                pl.system.set_intra_block(PLAN_EVENT + LANE_EVENT_OFFSET, pipe=pl.PipeType.S)
+            plan_count, plan_end, plan_base, plan_window = _panel_plan(flags, pl.cast(0, pl.INDEX), active, keys, packed)
             if plan_window > 0:
-                plan_src = pl.cast(pl.tensor.read(indices, [first, 0], cache=pl.CachePolicy.DCACHE_BYPASS), pl.INDEX)
+                plan_src = pl.cast(pl.tensor.read(plan_indices, [first, 0], cache=pl.CachePolicy.DCACHE_BYPASS), pl.INDEX)
                 _plan_load = pl.tile.gather_row(kv_ring, kv, [0, 0], [plan_src, 0], [WINDOW_KEYS, HEAD_DIM])
             pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 1)
             if plan_end > WINDOW_KEYS:
@@ -595,9 +611,9 @@ def _mla_cube(
                                             [(token + step) * LOCAL_H, 0], [LOCAL_H, HEAD_DIM - 64],
                                             cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
                 pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0)
-                plan_count, plan_end, plan_base, plan_window = _panel_plan(bounds, token + step, keys, packed)
+                plan_count, plan_end, plan_base, plan_window = _panel_plan(flags, epoch + 1, active, keys, packed)
                 if plan_window > 0:
-                    plan_src = pl.cast(pl.tensor.read(indices, [token + step, 0], cache=pl.CachePolicy.DCACHE_BYPASS), pl.INDEX)
+                    plan_src = pl.cast(pl.tensor.read(plan_indices, [token + step, 0], cache=pl.CachePolicy.DCACHE_BYPASS), pl.INDEX)
                     _plan_load = pl.tile.gather_row(kv_ring, kv, [(2 - first_slot) * KEY_TILE, 0], [plan_src, 0], [WINDOW_KEYS, HEAD_DIM])
                 pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 1)
             panels = count // KEY_TILE
@@ -1699,7 +1715,7 @@ def _mla_vector(
     rope_positions: pl.Tensor,
     extra: pl.Tensor,
     ci: pl.Tensor,
-    bounds: pl.Tensor,
+    plan_indices: pl.Tensor,
     flags: pl.InOut[pl.Tensor],
     payload: pl.Out[pl.Tensor],
     scratch: pl.Out[pl.Tensor],
@@ -1724,10 +1740,17 @@ def _mla_vector(
     pl.system.aiv_initialize_pipe(v2c_consumer_buf=prob_buf, dir_mask=2, slot_size=PROB_BYTES, slot_num=1, id=2)
     worker = pl.tile.get_block_idx()
     lane = pl.tile.get_subblock_idx()
-    pl.system.set_intra_block(QK_EVENT, pipe=pl.PipeType.V)
-    pl.system.set_intra_block(PV_EVENT, pipe=pl.PipeType.V)
+    if packed:
+        pl.system.set_intra_block(QK_EVENT, pipe=pl.PipeType.V)
+        pl.system.set_intra_block(PV_EVENT, pipe=pl.PipeType.V)
     sinks = pl.load(sink, [lane * HEAD_TILE], [HEAD_TILE], target_memory=pl.Mem.Vec)
     first, last, step = _query_range(active, packed)
+    if not packed:
+        if first < last and keys == WINDOW_KEYS + INDEX_TOPK and active <= step * MAX_TRIM_JOBS:
+            _scan = _scan_tail_tiles(pv_box, plan_indices, flags, first, step, last, lane, pl.tensor.dim(kv, 0))
+    if not packed:
+        pl.system.set_intra_block(QK_EVENT, pipe=pl.PipeType.V)
+        pl.system.set_intra_block(PV_EVENT, pipe=pl.PipeType.V)
     # Both the prologue and the lookahead write these same three allocations.
     # Rebinding the tiles across the loop makes the compiler copy them at each join.
     ids = pl.tile.create([INDEX_TOPK + WINDOW_KEYS], dtype=pl.INT32, target_memory=pl.Mem.Vec)
@@ -1744,11 +1767,13 @@ def _mla_vector(
             [HEAD_TILE, 64], pl.BF16, target_memory=pl.Mem.Vec,
         )
     if first < last:
-        if not packed:
-            next_count, next_end, _first_row, next_window = _panel_plan(bounds, first, keys, packed)
         _prime_kv(
             kv_ring, pending, trig, ids, bases, query_ring, pl.cast(0, pl.INDEX), q, cos, sin, rope_positions, kv, indices, extra, ci, first, lane, keys, packed,
         )
+        if not packed:
+            if keys == WINDOW_KEYS + INDEX_TOPK and active <= step * MAX_TRIM_JOBS:
+                pl.system.wait_intra_block(PLAN_EVENT, pipe=pl.PipeType.S)
+            next_count, next_end, _first_row, next_window = _panel_plan(flags, pl.cast(0, pl.INDEX), active, keys, packed)
         if not packed:
             _post_first_kv(kv_ring, kv, ids, bases, lane, pl.cast(0, pl.INDEX), next_window, packed)
         if packed:
@@ -2002,7 +2027,7 @@ def _mla_vector(
                     _qt = pl.tile.gather_row(tail, qrows, [0, 0], [future * LOCAL_H + lane * HEAD_TILE, HEAD_DIM - 64],
                                              [HEAD_TILE, 64], cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
                     pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 5)
-                    next_count, next_end, _next_row, next_window = _panel_plan(bounds, token + step, keys, packed)
+                    next_count, next_end, _next_row, next_window = _panel_plan(flags, epoch + 1, active, keys, packed)
                     index_space = pl.tile.reinterpret_view(raw0, pl.INT32, shape=[1, LANE_WIDTH // 2])
                     staged = pl.tile.slice(index_space, [1, INDEX_TOPK + WINDOW_KEYS], [0, 0])
                     _read_next = pl.tile.gather_row(staged, indices, [0, 0], [future, 0], [1, INDEX_TOPK + WINDOW_KEYS],
@@ -2303,7 +2328,7 @@ def _mla_group(
     rope_positions: pl.Tensor,
     extra: pl.Tensor,
     ci: pl.Tensor,
-    bounds: pl.Tensor,
+    plan_indices: pl.Tensor,
     flags: pl.InOut[pl.Tensor],
     payload: pl.Out[pl.Tensor],
     scratch: pl.Out[pl.Tensor],
@@ -2312,9 +2337,9 @@ def _mla_group(
     packed: pl.constexpr,
 ):
     # The query and index shapes identify the matching vector peer in multi-layer graphs.
-    _mla_cube(q, kv, indices, ci, bounds, flags, active, keys, packed)
+    _mla_cube(q, kv, indices, ci, plan_indices, flags, active, keys, packed)
     flags, payload, scratch = _mla_vector(
-        q, sink, kv, indices, cos, sin, rope_positions, extra, ci, bounds, flags, payload, scratch, active, keys, packed,
+        q, sink, kv, indices, cos, sin, rope_positions, extra, ci, plan_indices, flags, payload, scratch, active, keys, packed,
     )
     return flags, payload, scratch
 
@@ -2423,12 +2448,7 @@ def _flash_mla(
         cache = kv
         compressed = kv
     workers = pl.min(pl.system.available_cluster_count(), pl.system.available_aiv_count() // 2)
-    if packed:
-        bounds = indices
-    else:
-        bounds = pl.create_tensor([pl.max(1, active), 8], dtype=pl.INT32)
-        if keys == WINDOW_KEYS + INDEX_TOPK:
-            _ends = _scan_tail_tiles(indices, bounds, active, workers, pl.tensor.dim(kv, 0))
+    plan_indices = indices
     pitch = pl.tensor.dim(scales, 1)
     if packed:
         capacity = (pitch + 15) // 16 * 16
@@ -2437,10 +2457,15 @@ def _flash_mla(
     scratch = pl.create_tensor([capacity * 4, LOCAL_H * 2], dtype=pl.INT16)
     # PyPTO has no SSBUF control tile. Each worker alternates two banks,
     # with a 32-byte atomic update per panel only when a lane must rescale.
-    flags = pl.create_tensor([workers * 2, PANEL_COUNT * 8], dtype=pl.INT32)
+    if packed:
+        flags = pl.create_tensor([workers * 2, PANEL_COUNT * 8], dtype=pl.INT32)
+    else:
+        # Each worker has two counter rows followed, in a separate bank,
+        # by two plan rows. Lane 0 scans even jobs and lane 1 scans odd jobs.
+        flags = pl.create_tensor([workers * 4, PANEL_COUNT * 8], dtype=pl.INT32)
     with pl.spmd(workers, sync_start=True, name_hint="flash_mla"):
         _flags, quantized, row_pairs = _mla_group(
-            q, sink, cache, indices, cos, sin, rope_positions, compressed, ci, bounds, flags, payload, scratch, active, keys, packed,
+            q, sink, cache, indices, cos, sin, rope_positions, compressed, ci, plan_indices, flags, payload, scratch, active, keys, packed,
         )
 
     # The dispatch boundary makes all scratch stores visible before the transpose.
