@@ -135,6 +135,8 @@ MOE_INTER = M.moe_intermediate_size
 MX_GROUP = M.weight_block_size[0]
 
 
+# No physical replicas. The fused FFN must never read the placeholder tables.
+FFN_NO_REPLICA_TABLE = -1
 BALANCED_ROUTING = "--balanced-routing" in sys.argv
 # The balanced gate uses the decode projection's accumulation order and
 # a vector quotient for up to eight peers. Keep the general map otherwise.
@@ -173,7 +175,7 @@ def _decode_ffn_abi(
 def decode_ffn_kernel(
     name: str, rows: int, experts: int, local: int, topk: int, *, fixed_rows: int,
 ):
-    """Specialize the shared HC, EPLB gate and expert kernel for one decode slab."""
+    """Specialize the shared HC, routing and expert kernel for one decode slab."""
     source = materialize_kernel_source(
         '#define MEGA_MHC_GATE\n#define MEGA_MHC_FFN\n'
         + (f"#define MHC_FIXED_ROWS {fixed_rows}\n" if fixed_rows else "")

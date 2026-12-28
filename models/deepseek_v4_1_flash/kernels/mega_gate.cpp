@@ -1614,8 +1614,7 @@ __simd_vf__ inline void vf_score_and_select(
     int32_t peer_recip
 ) {
 #ifdef MEGA_MHC_FFN
-    const uint32_t shape_n = kCompactFfn ? kFfnExperts : active_columns;
-    const uint32_t num_topk = kCompactFfn ? kFfnTopK : active_topk;
+    constexpr uint32_t shape_n = kFfnExperts, num_topk = kFfnTopK;
 #else
     const uint32_t shape_n = active_columns, num_topk = active_topk;
 #endif
@@ -1695,7 +1694,7 @@ __simd_vf__ inline void vf_score_and_select(
         asc_div(weights, weights, denominator, top_mask);
         asc_mul(weights, weights, route_scale, top_mask);
 
-        {
+        if (replicas) {
             vector_int32_t count, seed, quotient, replica, offset;
             asc_gather(count, replica_count, reinterpret_cast<vector_uint32_t&>(selected), top_mask);
             asc_max_scalar(count, count, 1, top_mask);
@@ -1776,6 +1775,17 @@ __aicore__ inline TilingConfig select_tiling(
     uint32_t active, uint32_t shape_n, uint32_t full_k,
     uint32_t num_cores, uint64_t scratch_elems, bool replay
 ) {
+#ifdef MEGA_MHC_FFN
+    constexpr bool target = kFfnExperts == 384 && kFfnTopK == 6;
+    constexpr bool draft = kFfnExperts == 128 && kFfnTopK == 3;
+    if constexpr (kFfnRows <= 64 && (target || draft)) {
+        if (replay) {
+            if (scratch_elems < uint64_t(active) * kFfnExperts * 8)
+                trap();
+            return {aligned(kFfnRows, 16u), kFfnExperts / 4, 8u, 3u, false};
+        }
+    }
+#endif
     const uint32_t m_eff = active > 0 ? active : 1u;
     const uint32_t m_pad = (m_eff + 15u) & ~15u;
     const uint32_t n_pad = (shape_n + 15u) & ~15u;
@@ -2151,7 +2161,7 @@ __aicore__ inline void run_mega_gate(
             const uint32_t row_begin = min_val(end_tok, begin_tok + aiv_idx * rows_per_aiv);
             const uint32_t row_end = min_val(end_tok, row_begin + rows_per_aiv);
 
-            if (row_begin < row_end && !tables_loaded) {
+            if (replicas && row_begin < row_end && !tables_loaded) {
                 asc_copy_gm2ub_align(ub_counts, replica_count, 1, shape_n * sizeof(int32_t),
                                      0, 0, false, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM, 0, 0);
                 asc_copy_gm2ub_align(ub_l2p, l2p, 1, shape_n * replicas * sizeof(int32_t),
@@ -2268,10 +2278,12 @@ __aicore__ inline void project_gate(__gm__ int64_t* slots) {
         requested < 0 || static_cast<uint32_t>(requested) > max_token)
         trap();
     constexpr uint32_t capacity = kFfnRows;
+    constexpr uint32_t bias_rows = 1;
     constexpr uint32_t num_topk = kFfnTopK;
     auto* out_indices = reinterpret_cast<__gm__ int32_t*>(ffn_routes(slots));
     auto* out_weights = reinterpret_cast<__gm__ float*>(ffn_routes(slots) + capacity * num_topk);
 #else
+    const uint32_t bias_rows = bias_rows_raw <= 0 ? 0u : static_cast<uint32_t>(bias_rows_raw);
     const int64_t scratch_raw = gate_dim(slots, scratch, 0);
     const uint32_t capacity = static_cast<uint32_t>(gate_dim(slots, scratch + 1, 0));
     const uint32_t num_topk = static_cast<uint32_t>(gate_dim(slots, scratch + 1, 1));
@@ -2286,8 +2298,16 @@ __aicore__ inline void project_gate(__gm__ int64_t* slots) {
     __gm__ int32_t* counts = nullptr;
     uint32_t replicas = 0;
     int32_t seed = 0;
+    const int32_t start = static_cast<int32_t>(slots[active_arg + 1]);
+#ifdef MEGA_MHC_FFN
+    // Without EPLB each logical expert owns one physical slot. The two
+    // table arguments are placeholders and must not be dereferenced.
+    if (start == -1) {
+        if (kFfnExperts != kFfnPeers * kFfnLocal)
+            trap();
+    } else
+#endif
     {
-        const int32_t start = static_cast<int32_t>(slots[active_arg + 1]);
         seed = static_cast<int32_t>(slots[active_arg + 2]);
         replicas = static_cast<uint32_t>(gate_dim(slots, replica_table, 1));
         if (start < 0 || seed < 0 || capacity > 1024 || !replicas || replicas > 8 ||
@@ -2303,7 +2323,6 @@ __aicore__ inline void project_gate(__gm__ int64_t* slots) {
     if (x_rows >= 0 && static_cast<uint32_t>(x_rows) < limit)
         limit = static_cast<uint32_t>(x_rows);
     const uint32_t active = requested <= 0 ? 0u : (static_cast<uint32_t>(requested) > limit ? limit : static_cast<uint32_t>(requested));
-    const uint32_t bias_rows = bias_rows_raw <= 0 ? 0u : static_cast<uint32_t>(bias_rows_raw);
     const uint64_t scratch_elems = scratch_raw <= 0 ? 0ull : static_cast<uint64_t>(scratch_raw);
     const uint32_t stride = deep_gemm::mega_gate_pypto::aligned(shape_n, deep_gemm::mega_gate_pypto::FRAC_MN);
 

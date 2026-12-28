@@ -74,7 +74,7 @@ from mega_moe import (
     forward_routed_weight_spec, megamoe, use_packed_decode_weights, workspace_layout,
 )
 from decode_moe import (
-    BALANCED_ROUTING, EP_SIZE, N_LOCAL_EXPERTS, NATIVE_EPLB_DECODE,
+    BALANCED_ROUTING, EP_SIZE, N_LOCAL_EXPERTS, FFN_NO_REPLICA_TABLE, NATIVE_EPLB_DECODE,
     REQUESTED_LOGICAL_EXPERTS, decode_ffn_kernel, initialize_balanced_routes, resolve_logical_experts,
     route_decode_megamoe, route_decode_megamoe_eplb, validate_eplb_tables,
 )
@@ -215,6 +215,13 @@ _decode_target_ffn = decode_ffn_kernel(
 
 
 @pl.jit.inline(auto_scope=False)
+def _can_fuse_target_ffn(rows: pl.Scalar[pl.INDEX]):
+    return (not NATIVE_W13 and FUSE_TARGET_FFN and rows > 0
+            and (PADDED_TARGET_FFN or rows == MOE_TOKENS) and rows <= MOE_TOKENS
+            and pl.system.available_cluster_count() == 32)
+
+
+@pl.jit.inline(auto_scope=False)
 def _target_ffn(
     attention: pl.Tensor, residual: pl.Tensor, pre: pl.Tensor, post: pl.Tensor, mix: pl.Tensor,
     function: pl.Tensor, scale: pl.Tensor, base: pl.Tensor, norm_weight: pl.Tensor,
@@ -231,17 +238,19 @@ def _target_ffn(
     shared_w3: pl.Tensor, shared_w3_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
     shared_w2: pl.Tensor, shared_w2_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
     output: pl.Out[pl.Tensor], use_eplb: pl.constexpr, native_layer: pl.Scalar[pl.INDEX],
+    fused_ffn: pl.Scalar[pl.BOOL],
 ):
     """Normalize, route and exchange one target layer on each participating rank."""
-    if (not NATIVE_W13 and use_eplb and FUSE_TARGET_FFN and rows > 0
-            and (PADDED_TARGET_FFN or rows == MOE_TOKENS) and rows <= MOE_TOKENS
-            and pl.system.available_cluster_count() == 32):
+    if fused_ffn:
         hc_size = (rows + 63) // 64 * 64 * 8 * (MIX_HC + 2)
         gate_size = MOE_TOKENS * MEGA_GATE_MAX_SPLITS * ((N_EXPERTS + 15) // 16 * 16)
         scratch_size = pl.max(hc_size, gate_size) + 2 * MOE_TOKENS * TOPK
         scratch = pl.create_tensor([scratch_size], dtype=pl.FP32)
         gate_bias = pl.reshape(correction_bias, [1, N_EXPERTS])
-        offset = pl.cast((layer % WEIGHT_BANK_SIZE) * N_EXPERTS, pl.INT32)
+        if use_eplb:
+            offset = pl.cast((layer % WEIGHT_BANK_SIZE) * N_EXPERTS, pl.INT32)
+        else:
+            offset = pl.cast(FFN_NO_REPLICA_TABLE, pl.INT32)
         route_seed = pl.cast(rank * 7 + layer * 11, pl.INT32)
         attention_input = attention[:rows, :]
         with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="decode_target_ffn"):
@@ -491,8 +500,9 @@ def _decode_encoder_impl(
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="decode_idle_entry_barrier", allow_early_resolve=False):
             x_anchor = pl.read(x_hc, [0, 0, 0])
             pl.write(ffn_input, [0, 0], x_anchor)
+    fused_ffn = _can_fuse_target_ffn(mhc_tokens)
     force_topk = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
-    if BALANCED_ROUTING and not use_eplb:
+    if BALANCED_ROUTING and not use_eplb and not fused_ffn:
         initialize_balanced_routes(force_topk, local_moe_tokens, rank, N_LOCAL_EXPERTS, TOPK)
     # Only layer 1 creates a second Engram projection. Reuse one no-op
     # predecessor for the other layers instead of creating it in each scope.
@@ -674,7 +684,7 @@ def _decode_encoder_impl(
                     eplb_l2p, eplb_rc, rank, layer,
                     ffn_routed_w1, ffn_routed_w1_scale, ffn_routed_w3, ffn_routed_w3_scale, ffn_routed_w2, ffn_routed_w2_scale,
                     ffn_shared_w1, ffn_shared_w1_scale, ffn_shared_w3, ffn_shared_w3_scale, ffn_shared_w2, ffn_shared_w2_scale,
-                    moe_output, use_eplb, native_layer,
+                    moe_output, use_eplb, native_layer, fused_ffn,
                 )
 
 
@@ -791,8 +801,9 @@ def decode_decoder(
     mhc_tokens = pl.cast(0, pl.INDEX)
     if has_local_work:
         mhc_tokens = max_token
+    fused_ffn = _can_fuse_target_ffn(mhc_tokens)
     force_topk = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
-    if BALANCED_ROUTING and not use_eplb:
+    if BALANCED_ROUTING and not use_eplb and not fused_ffn:
         initialize_balanced_routes(force_topk, local_moe_tokens, rank, N_LOCAL_EXPERTS, TOPK)
     c1a_table_stride = pl.tensor.dim(c1a_index_block_table, 1)
     c1a_table_width = pl.tensor.dim(c1a_index_block_table, 1)
@@ -974,7 +985,7 @@ def decode_decoder(
                     eplb_l2p, eplb_rc, rank, layer,
                     ffn_routed_w1, ffn_routed_w1_scale, ffn_routed_w3, ffn_routed_w3_scale, ffn_routed_w2, ffn_routed_w2_scale,
                     ffn_shared_w1, ffn_shared_w1_scale, ffn_shared_w3, ffn_shared_w3_scale, ffn_shared_w2, ffn_shared_w2_scale,
-                    moe_output, use_eplb, native_layer,
+                    moe_output, use_eplb, native_layer, fused_ffn,
                 )
     if has_local_work:
         hc_post(
