@@ -1100,31 +1100,17 @@ __simt_callee__ __aicore__ constexpr uint32_t get_src_m_stride(uint32_t num_toke
     }
 }
 
-template <typename pred_t, typename print_timeout_t>
-__aicore__ __forceinline__ void wait_until(const pred_t& pred, const print_timeout_t& print_timeout) {
+// Do not call device printf before trap(): persistent .text-only AICore images have
+// no loaded .rodata/.bss, so format strings fail ELF extraction (see pypto-lib#2219).
+template <typename pred_t>
+__aicore__ __forceinline__ void wait_until(const pred_t& pred) {
     constexpr uint64_t kNumTimeoutCycles = 60ull * 1'000'000'000;
     const auto start_cycle = static_cast<uint64_t>(asc_get_system_cycle());
     while (not pred()) {
         if (static_cast<uint64_t>(asc_get_system_cycle()) - start_cycle >= kNumTimeoutCycles) {
-            print_timeout();
             trap();
         }
     }
-}
-
-__aicore__ inline void print_local_timeout(uint32_t rank_idx) {
-    // Do not call __asc_aicore::printf on AICore: persistent .text-only kernel images
-    // have no loaded .rodata/.bss, so format strings fail ELF extraction before trap().
-    (void)rank_idx;
-}
-
-__aicore__ inline void print_peer_timeout(uint32_t rank_idx, uint32_t aiv_idx, uint32_t peer_idx,
-                                          uint64_t prefix, bool wait_done) {
-    (void)rank_idx;
-    (void)aiv_idx;
-    (void)peer_idx;
-    (void)prefix;
-    (void)wait_done;
 }
 
 template <uint32_t kNumTopk>
@@ -1149,18 +1135,18 @@ __aicore__ __forceinline__ void backoff(uint64_t cycles = 64u) {
 template <uint32_t kNumTopk>
 __aicore__ __attribute__((always_inline)) inline void wait_for_block(
     const layout::Workspace<kNumTopk>& kWorkspace, __gm__ uint8_t* buffer,
-    uint32_t rank_idx, layout::ProgressStage stage,
+    uint32_t /*rank_idx*/, layout::ProgressStage stage,
     uint32_t progress_slot_idx, uint32_t num_expected_completions) {
     wait_until([&]() __aicore__ {
         if (is_block_ready(kWorkspace, buffer, stage, progress_slot_idx, num_expected_completions))
             return true;
         backoff();
         return false;
-    }, [&]() __aicore__ { print_local_timeout(rank_idx); });
+    });
 }
 
 // Partial-cohort software barrier when fewer than 32 clusters are launched.
-__aicore__ inline void partial_cohort_sync(__gm__ uint32_t* counter_ptr, uint32_t rank_idx,
+__aicore__ inline void partial_cohort_sync(__gm__ uint32_t* counter_ptr, uint32_t /*rank_idx*/,
                                            uint32_t worker_idx, uint32_t num_workers) {
     if (num_workers <= 1)
         return;
@@ -1174,7 +1160,7 @@ __aicore__ inline void partial_cohort_sync(__gm__ uint32_t* counter_ptr, uint32_
             return true;
         backoff();
         return false;
-    }, [&]() __aicore__ { print_local_timeout(rank_idx); });
+    });
     asc_sync_data_barrier(DSB_DDR);
 }
 
@@ -2692,14 +2678,6 @@ __aicore__ __forceinline__ void combine_reduce(const layout::Workspace<kNumTopk>
                 comm::backoff();
         }
         return false;
-    }, [&]() __aicore__ {
-        if (ConfigT::num_shared_experts > 0 and not reduce.shared_output_ready) {
-            comm::print_local_timeout(rank_idx);
-            return;
-        }
-        const uint32_t peer_idx = reduce.blocking_rank_idx;
-        comm::print_peer_timeout(rank_idx, aiv_idx, peer_idx,
-            asc_load_dev(kWorkspace.combine_ready_prefix.get_ptr(buffer, peer_idx)), false);
     });
 
 #if defined(MOE_HC_POST) && defined(__DAV_VEC__)
@@ -2721,8 +2699,6 @@ __aicore__ __forceinline__ void combine_reduce(const layout::Workspace<kNumTopk>
                 return true;
             comm::backoff();
             return false;
-        }, [&]() __aicore__ {
-            comm::print_peer_timeout(rank_idx, aiv_idx, peer_idx, asc_load_dev(ready_prefix_ptr), true);
         });
     }
 }
@@ -3284,7 +3260,7 @@ __aicore__ __attribute__((always_inline)) inline void aiv1_epilogue_comm(
                         return true;
                     comm::backoff();
                     return false;
-                }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+                });
                 asc_store_dev(metadata_ptr, uint64_t{0});
                 token_metadata &= ~uint64_t{layout::kRecordArrivalBit};
             } else {
@@ -3622,7 +3598,7 @@ __aicore__ __attribute__((always_inline)) inline void aiv1_epilogue_comm(
                 comm::backoff();
         }
         return false;
-    }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+    });
 
     if constexpr (split_b) {
         wait<PIPE_V, PIPE_MTE2, aux_raw_stages>(kAuxRawEmpty);
