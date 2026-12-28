@@ -38,7 +38,7 @@ STEPS = 1 + 7  # Current token and DSpark's next_n=7 proposals.
 NORM_EPS = 1e-6  # Default in the main model configuration.
 BF = torch.bfloat16
 
-_EXTERN = Path(__file__).parent / "decode" / "extern.cpp"
+_EXTERN = Path(__file__).resolve().parent / "decode" / "extern.cpp"
 
 
 @pl.jit.extern(
