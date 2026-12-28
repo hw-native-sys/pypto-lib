@@ -818,6 +818,7 @@ def decode_c1a_reindex(
     moe_hc_mix: pl.Tensor = None,
     attn_hc_mix: pl.Tensor = None,
     rope_cs: pl.Tensor = None,
+    sort_attention_indices: pl.constexpr = True,
 ):
     tokens = pl.tensor.dim(x_hc, 0)
     if not fuse_moe_mesh:
@@ -860,7 +861,7 @@ def decode_c1a_reindex(
     score_reindex_pool(
         index_query, index_query_scale, index_weights, index_cache, index_cache_scale,
         index_block_table, request_ids, compressed_lens, pool_block_ids, pool_block_counts,
-        pool_runs, pool_dense_width, topk_indices, num_tokens,
+        pool_runs, pool_dense_width, topk_indices, num_tokens, sort_attention_indices,
     )
 
     if not fuse_moe_mesh:

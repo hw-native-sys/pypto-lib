@@ -3073,13 +3073,15 @@ __simd_vf__ inline void map_indices(__ubuf__ uint32_t* indices, __ubuf__ uint32_
     auto all = asc_create_mask_b32(PAT_ALL);
     asc_duplicate_scalar(invalid, uint32_t(-1), all);
     asc_duplicate_scalar(page_mask, page_rows - 1, all);
-    const int16_t page_shift = page_rows == 64 ? 6 : 7;
+    const int16_t page_shift = page_rows == 8 ? 3 : (page_rows == 64 ? 6 : 7);
     for (uint16_t chunk = 0; chunk < 8; ++chunk) {
         asc_loadalign(position, indices + chunk * 64);
         asc_lt_scalar(valid, position, visible, all);
         asc_shiftright_scalar(page_index, position, page_shift, all);
         vgather2(page, pages, page_index, valid);
-        asc_shiftleft_scalar(physical, page, page_shift, all);
+        // Reindex supplies row bases for its eight-token blocks.
+        if (page_rows == 8) physical = page;
+        else asc_shiftleft_scalar(physical, page, page_shift, all);
         asc_and(offset, position, page_mask, all);
         asc_add(physical, physical, offset, all);
         asc_select(physical, physical, invalid, valid);
@@ -3151,7 +3153,7 @@ struct DirectOutputStore {
                 wait_flag(PIPE_MTE2, PIPE_V, event_t(7));
             } else if (visible > 0) {
                 table_row = reinterpret_cast<__ubuf__ int32_t*>(0);
-                uint32_t pages = (visible + page_rows - 1) >> (page_rows == 64 ? 6 : 7);
+                uint32_t pages = (visible + page_rows - 1) / page_rows;
                 set_flag(PIPE_V, PIPE_MTE2, event_t(7));
                 wait_flag(PIPE_V, PIPE_MTE2, event_t(7));
                 copy_gm_to_ubuf_align_v2(
@@ -3195,7 +3197,17 @@ static __aicore__ __attribute__((noinline)) void select_rows(__gm__ int64_t* arg
         }
         int32_t request = -1;
         if constexpr (kAttentionOutput) {
-            request = visible > 0 ? read_scalar(tensor_row<int32_t>(args, kRequestsArg, row)) : 0;
+            if (args[kPageRowsArg] == 8) {
+                // L20 always keeps the newest block and sorts the pool, so
+                // only its last block can have fewer than eight live rows.
+                request = row;
+                if (visible > 0) {
+                    const int32_t count = read_scalar(tensor_row<int32_t>(args, kCountsArg, row));
+                    visible = count > 0 ? (count - 1) * 8 + ((visible - 1) & 7) + 1 : 0;
+                }
+            } else {
+                request = visible > 0 ? read_scalar(tensor_row<int32_t>(args, kRequestsArg, row)) : 0;
+            }
         }
         auto row_scores = scores + row * score_stride;
         auto row_indices = indices + row * index_stride;
@@ -3208,7 +3220,7 @@ static __aicore__ __attribute__((noinline)) void select_rows(__gm__ int64_t* arg
                 ? LowerPlan::kUbEnd : UpperPlan::kUbEnd;
             constexpr uint32_t kTableCapacity = (TOPK_UB_LIMIT_BYTES - kTableOffset) / sizeof(int32_t);
             const uint32_t page_rows = args[kPageRowsArg];
-            uint32_t pages = (visible + page_rows - 1) >> (page_rows == 64 ? 6 : 7);
+            uint32_t pages = (visible + page_rows - 1) / page_rows;
             if (pages > 0 && pages <= kTableCapacity) {
                 auto table = reinterpret_cast<__gm__ Tensor*>(args[kTableArg]);
                 prefetched_table = reinterpret_cast<__ubuf__ int32_t*>(kTableOffset);

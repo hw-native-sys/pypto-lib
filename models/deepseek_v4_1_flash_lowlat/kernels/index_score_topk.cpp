@@ -16,6 +16,7 @@ using namespace pto;
 
 namespace {
 namespace score_core {
+constexpr int kCompactScores = -2;  // REINDEX_COMPACT_SCORES in decode_indexer.py
 using F4 = float4_e2m1x2_t;
 using S = float8_e8m0_t;
 
@@ -1080,6 +1081,35 @@ namespace {
         }
 #endif
 
+#if defined(__DAV_VEC__)
+        // Emit each shard into its disjoint range in the compact score row.
+        // The first shard also publishes the physical base of each eight-row block.
+        __aicore__ inline void store_pool_scores(__gm__ int64_t* args, int token, int first_panel,
+                                                  int panels, int capacity) {
+            if (first_panel == 0) {
+                set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                const int stride = reinterpret_cast<__gm__ Tensor*>(args[13])->strides[0];
+                copy_ubuf_to_gm_align_v2(data<uint32_t>(args, 13) + token * stride, ub<uint32_t>(82944),
+                                         0, 1, capacity * sizeof(uint32_t), 0, 0, 0);
+            }
+            Vec<bfloat16_t, 1, 256> rounded;
+            TASSIGN(rounded, 51200);
+            // Capacity is a multiple of 32 blocks, including the half-panel tail.
+            const int width = capacity * 8;
+            const int begin = first_panel * 512;
+            for (int column = 0; column < minimum(panels * 512, width - begin); column += 256) {
+                unpack_scores(rounded.data(), ub<uint16_t>(98304) + column);
+                set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                store_value((GM<bfloat16_t, 1, 256, 1, 256>(
+                    data<bfloat16_t>(args, 11) + token * width + begin + column)), rounded);
+                set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+                wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+            }
+        }
+#endif
+
         // Each worker owns two 34 KiB gather slots and 12 KiB of sanitized pool metadata.
         // AIV0 gathers the first 256 tokens; AIV1 gathers the second half and reduces scores.
         __aicore__ inline void run_pool(__gm__ int64_t* args) {
@@ -1333,7 +1363,11 @@ namespace {
                     wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID4);
                 if (gathered_slot1)
                     wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID5);
-                if (get_subblockid() == 1) {
+                if (get_subblockid() == 1 && args[19] == kCompactScores) {
+                    store_pool_scores(args, token, first_panel, panels, capacity);
+                    pipe_barrier(PIPE_ALL);
+                    set_intra_block(PIPE_MTE3, 6);
+                } else if (get_subblockid() == 1) {
                     CandidateKeys keys;
                     CandidateIndices indices;
                     TASSIGN(keys, 51200);
@@ -1755,6 +1789,11 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     set_ctrl(sbitset0(get_ctrl(), pto::MAD_MODE_BIT));
 #endif
     int gathered_rows = args[19];
+    if (gathered_rows == kCompactScores) {
+        fused::run_pool(args);
+        pipe_barrier(PIPE_ALL);
+        return;
+    }
     // Reindex publishes the batch-wide mode after the four dense run rows.
     if (gathered_rows < 0 && read(data<int32_t>(args, 8) + 4 * args[16]) == 0) {
         fused::run_pool(args);

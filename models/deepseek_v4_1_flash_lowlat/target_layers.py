@@ -1147,7 +1147,7 @@ def decode_decoder(
                     skip_mesh=FUSE_ATTN_MESH_MOE, out_partial=attn_partial,
                     out_post_mix=attn_post_mix, out_residual_mix=attn_residual_mix,
                     fuse_moe_mesh=FUSE_MOE_MESH_REUSE_ATTN, moe_hc_mix=moe_hc_mix, attn_hc_mix=attn_hc_mix,
-                    rope_cs=token_rope_cs,
+                    rope_cs=token_rope_cs, sort_attention_indices=sort_attention_indices,
                 )
             else:
                 if FUSE_MOE_MESH_REUSE_ATTN and layer == DSPARK_TARGET_LAYER_IDS[0]:

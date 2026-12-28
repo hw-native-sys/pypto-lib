@@ -33,6 +33,7 @@ HEAD_DIM = FLASH.head_dim
 INDEX_H = FLASH.index_n_heads
 INDEX_DIM = FLASH.index_head_dim
 INDEX_TOPK = FLASH.index_topk
+CANDIDATE_TOPK_BLOCKS = FLASH.candidate_topk_blocks
 Q_LORA = FLASH.q_lora_rank
 ROPE_DIM = FLASH.qk_rope_head_dim
 
@@ -50,6 +51,7 @@ INDEX_KEY_ROW_TILE = 8
 INDEX_KEY_SLOT_TILE = 32
 SCORE_TILE = 256
 SCORE_SHARD_CACHE = 25600
+REINDEX_COMPACT_SCORES = -2
 
 
 @pl.jit.extern(core_type="mixed", aic_source=Path(__file__).parent / "kernels" / "index_score_topk.cpp",
@@ -476,29 +478,50 @@ def score_reindex_pool(
     dense_width: pl.Scalar[pl.INDEX],
     output: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
     num_tokens: pl.Scalar[pl.INT32],
+    sort_attention_indices: pl.constexpr = True,
 ):
-    """Score the planned pool using a single mixed-core dispatch."""
+    """Use the same compact DeepSelect scan as standard decode for verified requests."""
     tokens = pl.tensor.dim(output, 0)
     stride = pl.tensor.dim(runs, 1)
     table_width = pl.tensor.dim(block_table, 1)
     workers = pl.max(1, pl.min(32, pl.system.available_cluster_count()))
-    shards = workers
-    if dense_width > SCORE_SHARD_CACHE:
-        # Bound the scratch by one request run per active query for oversized input pools.
-        panels = (dense_width + SCORE_TILE - 1) // SCORE_TILE
-        wave_panels = workers * (SCORE_SHARD_CACHE // SCORE_TILE)
-        waves = (num_tokens * panels + wave_panels - 1) // wave_panels
-        shards = workers * pl.max(1, waves)
     ring = pl.create_tensor([workers, 20480], dtype=pl.FP32)
-    candidate_keys = pl.create_tensor([tokens, shards * INDEX_TOPK], dtype=pl.UINT16)
-    candidate_indices = pl.create_tensor([tokens, shards * INDEX_TOPK], dtype=pl.INT32)
-    with pl.spmd(workers, name_hint="idx_reindex_score_topk", sync_start=True):
-        _idx_score_topk(
-            query, query_scale, weights, index_cache, index_cache_scale,
-            block_table, request_ids, lengths, runs, pool_block_ids, pool_block_counts, output,
-            candidate_keys, candidate_indices, ring, dense_width, stride, table_width, num_tokens, -1,
-            pl.cast(0, pl.INT32), shards, pl.cast(0, pl.INT32),
-        )
+    if sort_attention_indices:
+        # Local TopK discards tied keys before the global page scan. Preserve
+        # all BF16 scores in candidate order until DeepSelect breaks ties.
+        capacity = pl.tensor.dim(pool_block_ids, 1)
+        scores = pl.create_tensor([tokens, capacity * 8], dtype=pl.BF16)
+        bases = pl.create_tensor([tokens, CANDIDATE_TOPK_BLOCKS], dtype=pl.INT32)
+        unused = pl.create_tensor([1], dtype=pl.UINT16)
+        with pl.spmd(workers, name_hint="idx_reindex_scores", sync_start=True):
+            _idx_score_topk(
+                query, query_scale, weights, index_cache, index_cache_scale,
+                block_table, request_ids, lengths, runs, pool_block_ids, pool_block_counts, scores,
+                unused, bases, ring, dense_width, stride, table_width, num_tokens, REINDEX_COMPACT_SCORES,
+                pl.cast(0, pl.INT32), workers, pl.cast(0, pl.INT32),
+            )
+        with pl.spmd(pl.min(tokens, 64), name_hint="idx_reindex_select"):
+            _deepseek_select(
+                scores, lengths, bases, request_ids, pool_block_counts, output,
+                ATTENTION, pl.cast(num_tokens, pl.INT64), 1, 8,
+            )
+    else:
+        shards = workers
+        if dense_width > SCORE_SHARD_CACHE:
+            # Bound the scratch by one request run per active query for oversized input pools.
+            panels = (dense_width + SCORE_TILE - 1) // SCORE_TILE
+            wave_panels = workers * (SCORE_SHARD_CACHE // SCORE_TILE)
+            waves = (num_tokens * panels + wave_panels - 1) // wave_panels
+            shards = workers * pl.max(1, waves)
+        candidate_keys = pl.create_tensor([tokens, shards * INDEX_TOPK], dtype=pl.UINT16)
+        candidate_indices = pl.create_tensor([tokens, shards * INDEX_TOPK], dtype=pl.INT32)
+        with pl.spmd(workers, name_hint="idx_reindex_score_topk", sync_start=True):
+            _idx_score_topk(
+                query, query_scale, weights, index_cache, index_cache_scale,
+                block_table, request_ids, lengths, runs, pool_block_ids, pool_block_counts, output,
+                candidate_keys, candidate_indices, ring, dense_width, stride, table_width, num_tokens, -1,
+                pl.cast(0, pl.INT32), shards, pl.cast(0, pl.INT32),
+            )
     return output
 
 
