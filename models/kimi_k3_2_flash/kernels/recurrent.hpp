@@ -117,8 +117,8 @@ __aicore__ inline void prepare(__ubuf__ BF *qkv, __ubuf__ BF *g, __ubuf__ BF *be
 // Expand the recurrence over the proposal window. The two triangular
 // matrices describe the contributions of earlier updates to K and Q.
 template <int S>
-__aicore__ inline void coefficients(__ubuf__ float *unit, __ubuf__ float *d, __ubuf__ float *p,
-                                    __ubuf__ float *kk, __ubuf__ float *kq) {
+__aicore__ inline void coefficients(__ubuf__ float *unit, __ubuf__ float *d, __ubuf__ float *p, __ubuf__ float *kk,
+                                    __ubuf__ float *kq) {
     __VEC_SCOPE__ {
         mem_bar(VST_VLD);
         auto all = pset_b32(PAT_ALL);
@@ -221,8 +221,8 @@ __aicore__ inline void triangular_solve(__ubuf__ float *dots, __ubuf__ float *kk
 }
 
 template <int S>
-__aicore__ inline void gate_output(__ubuf__ float *value, __ubuf__ BF *g, __ubuf__ float *w, __ubuf__ uint8_t *y, __ubuf__ uint16_t *codes,
-                                   float eps) {
+__aicore__ inline void gate_output(__ubuf__ float *value, __ubuf__ BF *g, __ubuf__ float *w, __ubuf__ uint8_t *y,
+                                   __ubuf__ uint16_t *codes, float eps) {
     __VEC_SCOPE__ {
         mem_bar(VST_VLD);
         auto all = pset_b32(PAT_ALL);
@@ -259,17 +259,46 @@ __aicore__ inline void gate_output(__ubuf__ float *value, __ubuf__ BF *g, __ubuf
     }
 }
 
+// Each MTE transfer begins at a datablock boundary. The Vector
+// stores for padded scale rows clear a full 256-byte register.
+template <int S, int BetaWidth> struct HeadScratch {
+    float state[DV * DK];
+    float projections[S * (2 * DK + DV)];
+    BF history[(S + 3) * (2 * DK + DV)];
+    float filter[4 * (2 * DK + DV)];
+    BF gate[S * DV];
+    BF raw_decay[S * DK];
+    BF beta[S * BetaWidth];
+    float log_a[8];
+    float bias[DK];
+    float weight[8];
+    BF qkv[S * (2 * DK + DV)];
+    float unit[2 * S * DK];
+    float decay[S * DK];
+    float dots[2 * S * DV];
+    float updates[S * DV];
+    half key[S * DK];
+    float weighted[2 * S * DK];
+    float kk[S * S];
+    float kq[S * S];
+    uint8_t output[S * DV];
+    uint16_t codes[128];
+};
+
 // A worker owns all positions of a single request and head. The five
 // state tensors share a block number and have independent block pitches.
 template <int Heads, int S>
-__aicore__ inline void scan(
-    __gm__ float *raw, __gm__ BF *g, __gm__ BF *beta, __gm__ BF *gate, __gm__ float *filter,
-    __gm__ BF *pool, __gm__ float *checkpoint, __gm__ float *u, __gm__ half *key, __gm__ float *decay,
-    __gm__ int *ids, __gm__ int *accepted, __gm__ float *log_a, __gm__ float *bias, __gm__ float *norm,
-    __gm__ uint8_t *out, __gm__ uint8_t *scales, int batch, int blocks, int64_t conv_pitch, int64_t state_pitch,
-    int64_t u_pitch, int64_t k_pitch, int64_t d_pitch, float scale, float lower, float eps) {
+__aicore__ inline void scan(__gm__ float *raw, __gm__ BF *g, __gm__ BF *beta, __gm__ BF *gate, __gm__ float *filter,
+                            __gm__ BF *pool, __gm__ float *checkpoint, __gm__ float *u, __gm__ half *key,
+                            __gm__ float *decay, __gm__ int *ids, __gm__ int *accepted, __gm__ float *log_a,
+                            __gm__ float *bias, __gm__ float *norm, __gm__ uint8_t *out, __gm__ uint8_t *scales,
+                            int batch, int blocks, int64_t conv_pitch, int64_t state_pitch, int64_t u_pitch,
+                            int64_t k_pitch, int64_t d_pitch, float scale, float lower, float eps) {
     constexpr int P = Heads * DV, Q = Heads * DK, BN = Heads < 16 ? 16 : Heads;
-    constexpr int Bank = 112 * 1024;
+    using Buffers = HeadScratch<S, BN>;
+    constexpr int Bank = sizeof(Buffers);
+    static_assert(DV == 2 * DK && (S == 4 || S == 8));
+    static_assert(Bank % 32 == 0 && 2 * Bank + DV * sizeof(float) <= 248 * 1024);
     auto gain = ub<float>(2 * Bank);
     load(gain, norm, 1, DV, DV);
     int worker = get_block_idx() * 2 + get_subblockid();
@@ -280,37 +309,20 @@ __aicore__ inline void scan(
         bool live = slot > 0 && slot < blocks && n >= 0 && n <= S;
         int bank = (job / workers) % 2, base = bank * Bank;
         auto ev = static_cast<event_t>(bank);
-        auto state = ub<float>(base);
-        auto x = ub<float>(base + 32768);
-        auto hist = ub<BF>(base + 40960);
-        auto f = ub<float>(base + 47104);
-        auto go = ub<BF>(base + 51200);
-        auto raw_g = ub<BF>(base + 53248);
-        auto br = ub<BF>(base + 54272);
-        auto alpha = ub<float>(base + 55296);
-        auto dt = ub<float>(base + 55328);
-        auto weight = ub<float>(base + 55584);
-        auto qkv = ub<BF>(base + 55616);
-        auto unit = ub<float>(base + 59712);
-        auto d = ub<float>(base + 63808);
-        auto dots = ub<float>(base + 65856);
-        auto updates = ub<float>(base + 74048);
-        auto kp = ub<half>(base + 78144);
-        auto weighted = ub<float>(base + 79168);
-        auto kk = ub<float>(base + 83264);
-        auto kq = kk + S * S;
-        auto y = ub<uint8_t>(base + 83776);
-        auto codes = ub<uint16_t>(base + 84800);
-        static_assert(S <= 8 && BN <= 64 && Bank >= 84800 + S * 32);
+        auto work = ub<Buffers>(base);
+        auto x = work->projections;
+        auto hist = work->history;
+        auto f = work->filter;
+        auto qkv = work->qkv;
         if (job >= 2 * workers)
             wait_flag(PIPE_MTE3, PIPE_MTE2, ev);
         if (live) {
-            load(state, checkpoint + slot * state_pitch + h * DV * DK, 1, DV * DK, DV * DK);
-            load(alpha, log_a + h, 1, 1, 1);
-            load(dt, bias + h * DK, 1, DK, DK);
-            load(go, gate + row * P + h * DV, S, DV, P);
-            load(raw_g, g + row * Q + h * DK, S, DK, Q);
-            load(br, beta + row * BN, 1, S * BN, S * BN);
+            load(work->state, checkpoint + slot * state_pitch + h * DV * DK, 1, DV * DK, DV * DK);
+            load(work->log_a, log_a + h, 1, 1, 1);
+            load(work->bias, bias + h * DK, 1, DK, DK);
+            load(work->gate, gate + row * P + h * DV, S, DV, P);
+            load(work->raw_decay, g + row * Q + h * DK, S, DK, Q);
+            load(work->beta, beta + row * BN, 1, S * BN, S * BN);
             int start = n > 0 ? n - 1 : 0;
 #pragma unroll
             for (int z = 0; z < 3; ++z) {
@@ -330,34 +342,35 @@ __aicore__ inline void scan(
 #pragma unroll
             for (int z = 0; z < 3; ++z) {
                 int width = z == 2 ? DV : DK;
-                store(pool + slot * conv_pitch + z * Q + h * width, hist + z * (S + 3) * DK + width,
-                      S + 2, width, 2 * P);
+                store(pool + slot * conv_pitch + z * Q + h * width, hist + z * (S + 3) * DK + width, S + 2, width,
+                      2 * P);
             }
-            prepare<S, BN>(qkv, raw_g, br + h, dt, alpha, d, weight, unit, kp, scale, lower);
-            coefficients<S>(unit, d, weighted, kk, kq);
-            project_state<S>(state, weighted, dots);
-            triangular_solve<S>(dots, kk, kq, weight, qkv + S * DV, updates);
-            gate_output<S>(dots + S * DV, go, gain, y, codes, eps);
+            prepare<S, BN>(qkv, work->raw_decay, work->beta + h, work->bias, work->log_a, work->decay, work->weight,
+                           work->unit, work->key, scale, lower);
+            coefficients<S>(work->unit, work->decay, work->weighted, work->kk, work->kq);
+            project_state<S>(work->state, work->weighted, work->dots);
+            triangular_solve<S>(work->dots, work->kk, work->kq, work->weight, qkv + S * DV, work->updates);
+            gate_output<S>(work->dots + S * DV, work->gate, gain, work->output, work->codes, eps);
             set_flag(PIPE_V, PIPE_MTE3, ev);
             wait_flag(PIPE_V, PIPE_MTE3, ev);
-            store(u + slot * u_pitch + h * S * DV, updates, 1, S * DV, S * DV);
-            store(key + slot * k_pitch + h * S * DK, kp, 1, S * DK, S * DK);
-            store(decay + slot * d_pitch + h * S * DK, d, 1, S * DK, S * DK);
+            store(u + slot * u_pitch + h * S * DV, work->updates, 1, S * DV, S * DV);
+            store(key + slot * k_pitch + h * S * DK, work->key, 1, S * DK, S * DK);
+            store(decay + slot * d_pitch + h * S * DK, work->decay, 1, S * DK, S * DK);
         } else {
             sync<PIPE_MTE2, PIPE_V>();
             __VEC_SCOPE__ {
                 vector_u8 zeros;
                 vbr(zeros, (uint8_t)0);
                 for (uint16_t t = 0; t < static_cast<uint16_t>(S / 2); ++t)
-                    vsts(zeros, y, t * 256, NORM_B8, pset_b8(PAT_ALL));
-                vsts(zeros, (__ubuf__ uint8_t *)codes, 0, NORM_B8, pset_b8(PAT_ALL));
+                    vsts(zeros, work->output, t * 256, NORM_B8, pset_b8(PAT_ALL));
+                vsts(zeros, (__ubuf__ uint8_t *)work->codes, 0, NORM_B8, pset_b8(PAT_ALL));
             }
             set_flag(PIPE_V, PIPE_MTE3, ev);
             wait_flag(PIPE_V, PIPE_MTE3, ev);
         }
-        store(out + row * P + h * DV, y, S, DV, P);
-        copy_ubuf_to_gm_align_v2(scales + row * (P / 32) + h * 4, (__ubuf__ uint8_t *)codes,
-                                 0, S, 4, 0, P / 32, 32);
+        store(out + row * P + h * DV, work->output, S, DV, P);
+        copy_ubuf_to_gm_align_v2(scales + row * (P / 32) + h * 4, (__ubuf__ uint8_t *)work->codes, 0, S, 4, 0,
+                                 P / 32, 32);
         if (job + 2 * workers < batch * Heads)
             set_flag(PIPE_MTE3, PIPE_MTE2, ev);
     }

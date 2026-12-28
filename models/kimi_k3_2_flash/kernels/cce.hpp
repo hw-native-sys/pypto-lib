@@ -11,7 +11,9 @@
 
 using BF = bfloat16_t;
 
-template <class T> __aicore__ inline __ubuf__ T *ub(int offset) { return (__ubuf__ T *)(uintptr_t)offset; }
+template <class T> __aicore__ inline __ubuf__ T *ub(int offset) {
+    return (__ubuf__ T *)(uintptr_t)offset;
+}
 
 template <pipe_t From, pipe_t To> __aicore__ inline void sync() {
     set_flag(From, To, EVENT_ID0);
@@ -29,7 +31,6 @@ template <class T> __aicore__ inline void store(__gm__ T *dst, __ubuf__ T *src, 
 }
 
 constexpr int Hidden = 4352, Latent = 960, DK = 64, DV = 128;
-constexpr int Rows = 64;
 
 // Arrive from both Vector subblocks, synchronize all Cube workers and
 // release both subblocks. Idle workers participate in every barrier.

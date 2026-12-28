@@ -10,8 +10,8 @@
 #include "cce.hpp"
 
 // OCP MXFP8. Each half of the register has its own group-32 exponent.
-__simd_callee__ inline void encode(vector_f32 value, __ubuf__ uint8_t *dst, __ubuf__ uint16_t *scales,
-                                   uint16_t i, uint16_t pair) {
+__simd_callee__ inline void encode(vector_f32 value, __ubuf__ uint8_t *dst, __ubuf__ uint16_t *scales, uint16_t i,
+                                   uint16_t pair) {
     auto all = pset_b32(PAT_ALL);
     auto low = pset_b32(PAT_VL32);
     vector_bool high;
@@ -53,8 +53,8 @@ __simd_callee__ inline void encode(vector_f32 value, __ubuf__ uint8_t *dst, __ub
     vsts((vector_u16 &)a, scales, pair, ONEPT_B16, pset_b16(PAT_VL1));
 }
 
-__aicore__ inline void normalize_latent(__gm__ float *projected, int stride, __gm__ BF *c, __gm__ BF *gain, __gm__ uint8_t *payload,
-                                        __gm__ uint8_t *scales, int rows, float eps) {
+__aicore__ inline void normalize_latent(__gm__ float *projected, int stride, __gm__ BF *c, __gm__ BF *gain,
+                                        __gm__ uint8_t *payload, __gm__ uint8_t *scales, int rows, float eps) {
     auto w = ub<BF>(0);
     auto x = ub<BF>(2048);
     auto raw = ub<float>(6144);
