@@ -43,7 +43,9 @@ def dense_golden(x, local, peer):
 
 
 def router_golden(x, matrix, bias):
-    score = (x.float() @ matrix.float().t()).sigmoid()
+    # Round the accumulated router logits once before FP32 scoring and Top-16 selection.
+    logits = (x.double() @ matrix.double().t()).float()
+    score = logits.sigmoid()
     ids = (score + bias).topk(TOP_K, dim=-1).indices
     selected = score.gather(1, ids)
     return ids.int(), selected / selected.sum(1, keepdim=True)

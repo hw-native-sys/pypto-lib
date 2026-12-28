@@ -145,40 +145,58 @@ Build with the Kimi TP source present. Separate worktrees can share a
 build directory by setting `PYPTO_PROG_BUILD_DIR`, adding both roots
 to `PYTHONPATH`, and setting `KIMI_TP_DIR` to the TP source directory.
 Use the Simpler A5 onboard host runtime and a CANN-compatible torch_npu.
+The router needs a Torch build that supports `torch.mm(..., out_dtype=torch.float32)`.
+Set `KIMI_HOST_RUNTIME` to the A5 onboard `libhost_runtime.so` when it is
+installed outside the Simpler source tree.
 The build generates `megamoe.so`, `megamoe_ep4.so` and `megamoe_ep8.so`.
-Prepare the fixtures on the host before requesting devices. Use a
-separate directory for each group size. Use the same number of ranks
-in the preparation step and the subsequent scheduled device command.
+Prepare the inputs, packed weights and Torch references on the CPU before
+requesting devices. Use a separate fixture directory for each group size
+and a fresh output directory for each run.
 
 ```bash
-bash models/Kimi/tp/build.sh
+bash "${KIMI_TP_DIR:-models/Kimi/tp}/build.sh"
 bash models/Kimi/megamoe/build.sh
-export TASK_QUEUE_ENABLE=0
-python -m models.Kimi.megamoe.validate --prepare "$FIXTURE_DIR" --world-size 2 --rounds 100
+export TASK_QUEUE_ENABLE=0 TORCH_DEVICE_BACKEND_AUTOLOAD=0
+RANKS=2  # 2, 4 or 8
+python -m models.Kimi.megamoe.validate --prepare "$FIXTURE_DIR" --world-size "$RANKS"
 ```
 
-Run the following command inside the allocation. Omit the timing options
-for a correctness-only run. The default invocation without `--prepared`
-can also construct the bounded fixture locally.
+The default checks cover five routing cases and the complete FFN on
+8 Verify rows and 401 Prefill rows. Add `--check-limits` to `--prepare`
+to include 256 Verify rows and 3200 Prefill rows per rank. Both CPU steps
+work without the TP module or torch_npu.
+
+Inside a matching allocation, run the following command once. Each worker
+maps its fixture and saves its device results for later comparison.
 
 ```bash
 python -m models.Kimi.megamoe.validate --device "$TASK_DEVICE" --prepared "$FIXTURE_DIR" \
-    --rounds 100 --output build_output/Kimi/ffn.json
+    --save-outputs "$OUTPUT_DIR"
 ```
 
-The preparation step creates the CPU goldens, packed projections, packed
-expert panels and inputs. The device worker maps its own fixture and
-uploads those tensors. Timing excludes the upload and graph capture.
-Both public entry points must agree bit for bit, including the one-row
-tail of a 401-row prompt. The independent CPU reference now quantizes the
-inputs and weights of each dense projection in groups of 32, matching
-the MXFP8 computation of the mixed kernel.
+After releasing the devices, check every rank on the host. Only this step
+reports the numerical verdict for a saved run.
+
+```bash
+python -m models.Kimi.megamoe.validate --prepared "$FIXTURE_DIR" --world-size "$RANKS" \
+    --check-outputs "$OUTPUT_DIR"
+```
+
+Both public entry points must agree bit for bit. Each complete FFN result
+and each block of a multi-block prompt must have relative L2 error below
+1%, including the one-row tail of the 401-row case. The CPU reference
+accumulates the router dot products in FP64 and rounds to FP32 before
+sigmoid and bias correction. The Top-16 expert set must match exactly.
+Dense projection inputs and weights use group-32 MXFP8 quantization.
 
 The CPU reference uses distinct expert prototypes and repeats output
 channels while retaining all K columns. It checks expert row counts,
-stable order, weighted outputs and complete FFN deltas, including a
-401-row chip-local input with a one-row tail. The optional benchmark
-uses the same fixture, MXFP8 shared and latent weights, and the median
+stable order, weighted outputs and complete FFN deltas.
+
+Omit `--save-outputs` for inline validation. For the optional benchmark,
+pass `--rounds 100` to both preparation and inline validation and add
+`--output build_output/Kimi/ffn.json` to the latter. Timing excludes
+upload and graph capture. It uses MXFP8 shared and latent weights and the median
 of the per-replay maxima across ranks. Its contents and folded routing
 are synthetic. Production topology, expert diversity and load balance
 require a separate full-scale evaluation.
