@@ -79,43 +79,41 @@ __aicore__ inline void compute_verify(Grid grid, __gm__ BF *c,
     for (int stage = 0; stage < waves + 2; ++stage) {
         barrier();
 #ifdef __DAV_CUBE__
-        constexpr int InTiles = 2 * Heads + 1, OutTiles = 32;
+        // TP8 uses 8 Q/K, 7 gate and 1 auxiliary job per panel. TP1
+        // splits the 4096-channel decay expansion across 4 workers.
+        constexpr int Parts = Heads == 64 ? 4 : 1;
+        constexpr int QkTiles = Heads - Parts / 2, GateTiles = Heads - (Parts + 1) / 2;
+        constexpr int InTiles = QkTiles + GateTiles + Parts, OutTiles = 32;
+        static_assert(Wave / Rows * InTiles % 32 == 0);
         int inputs = stage < waves ? Wave / Rows * InTiles : 0;
         int outputs = stage >= 2 ? Wave / Rows * OutTiles : 0;
         int job = lane;
         for (; job < inputs; job += workers) {
             int row = stage * Wave + job / InTiles * Rows, tile = job % InTiles;
             int height = Heads == 64 && rows - row < Rows ? rows - row : Rows;
-            int n = tile % Heads * DV;
             auto in = z + row * Latent;
             auto sf = zs + row * (Latent / 32);
-            if (tile < Heads)
-                project<Latent, DV, Rows>(in, sf, wqk + n * 32, wqks + n * (Latent / 32), raw + row * 2 * P + n, P,
-                                          2 * P, height);
-            else if (tile < 2 * Heads)
-                project<Latent, DV, Rows>(in, sf, wg + n * 32, wgs + n * (Latent / 32), gate + row * P + n, P, P,
-                                          height);
-            else if (height < Rows)
-                auxiliary<Heads, Rows / 2>(c + row * Latent, wa, wb, wbet, g + row * Q, beta + row * BN);
-            else
-                auxiliary<Heads, Rows>(c + row * Latent, wa, wb, wbet, g + row * Q, beta + row * BN);
+            if (tile < QkTiles)
+                project_strip<Latent, P, QkTiles, Rows>(in, sf, wqk, wqks, raw + row * 2 * P, tile, 2 * P, height);
+            else if (tile < QkTiles + GateTiles)
+                project_strip<Latent, P, GateTiles, Rows>(in, sf, wg, wgs, gate + row * P, tile - QkTiles, P,
+                                                          height);
+            else {
+                int part = tile - QkTiles - GateTiles;
+                if (height < Rows)
+                    auxiliary<Heads, Rows / 2, Parts>(c + row * Latent, wa, wb, wbet, g + row * Q, beta + row * BN,
+                                                      part);
+                else
+                    auxiliary<Heads, Rows, Parts>(c + row * Latent, wa, wb, wbet, g + row * Q, beta + row * BN,
+                                                  part);
+            }
         }
         job -= inputs;
         for (; job < outputs; job += workers) {
             int row = (stage - 2) * Wave + job / OutTiles * Rows;
             int height = Heads == 64 && rows - row < Rows ? rows - row : Rows;
-            // Eight 160-column and 24 128-column strips cover all 4352 channels.
-            int tile = job % OutTiles;
-            int n = tile < 8 ? tile * 160 : 8 * 160 + (tile - 8) * 128;
-            static_assert(8 * 160 + (OutTiles - 8) * 128 == Hidden);
-            auto in = y + row * P;
-            auto sf = ys + row * (P / 32);
-            if (tile < 8)
-                project<P, 160, Rows>(in, sf, wo + n * 32, wos + n * (P / 32), out + row * Hidden + n, Hidden,
-                                      Hidden, height);
-            else
-                project<P, 128, Rows>(in, sf, wo + n * 32, wos + n * (P / 32), out + row * Hidden + n, Hidden,
-                                      Hidden, height);
+            project_strip<P, Hidden, OutTiles, Rows>(y + row * P, ys + row * (P / 32), wo, wos, out + row * Hidden,
+                                                     job % OutTiles, Hidden, height);
         }
 #elif defined(__DAV_VEC__)
         if (stage > 0 && stage <= waves) {
