@@ -18,7 +18,7 @@ from .config import (
     DECODE_SEQ,
     DSPARK_DRAFT_LAYERS,
     DSPARK_QUERY_WIDTH,
-    FIXED_ACCEPT,
+    REPLAY_DRAFTS,
     MIN_DRAFT_TABLE_PAGES,
     MIN_WINDOW_TABLE_PAGES,
     FLASH,
@@ -36,6 +36,7 @@ C1A_TABLE_DYN = pl.dynamic("DECODE_C1A_TABLE_DYN")
 
 # model config
 ROWS = DECODE_SEQ
+EOS_TOKEN_ID = FLASH.eos_token_id
 STATE_VALID = 0
 STATE_GENERATION = 1
 STATE_ANCHOR = 2
@@ -51,6 +52,7 @@ STATE_PROPOSAL_START = 16
 REJECTION_STATE_META_WIDTH = STATE_PROPOSAL_START + DSPARK_QUERY_WIDTH * VOCAB
 PROPOSAL_COPY_TILE = 1280
 STATE_TOKEN_WIDTH = ROWS
+STATE_TOKEN_TILE = (STATE_TOKEN_WIDTH + 3) // 4 * 4
 ROPE_HALF = FLASH.qk_rope_head_dim // 2
 TARGET_ROWS = DECODE_BATCH * ROWS
 D = FLASH.hidden_size
@@ -213,6 +215,95 @@ def decode_prepare(
 
 
 @pl.jit.inline(auto_scope=False)
+def _accept_prefix(
+    sampled_ids: pl.Tensor, request: pl.Scalar[pl.INDEX], count: pl.Scalar[pl.INT32],
+    latency_replay: pl.constexpr,
+):
+    """Keep the first rejection, bonus or verified EOS as the next pending anchor."""
+    if latency_replay:
+        matched = pl.cast(pl.min(count, REPLAY_DRAFTS), pl.INT32)
+    else:
+        matched = pl.cast(0, pl.INT32)
+        for offset in pl.range(DSPARK_QUERY_WIDTH):
+            if offset < count and offset == matched:
+                row = request * ROWS + offset
+                decision = pl.read(sampled_ids, [row, 1])
+                token = pl.read(sampled_ids, [row, 0])
+                if decision == 1 and token != EOS_TOKEN_ID:
+                    matched = pl.cast(offset + 1, pl.INT32)
+    boundary = pl.read(sampled_ids, [request * ROWS + matched, 0])
+    return matched, boundary
+
+
+@pl.jit.inline(auto_scope=False)
+def _commit_prefix(
+    sampled_ids: pl.Tensor, state_tokens: pl.Tensor, state_meta: pl.Tensor,
+    request: pl.Scalar[pl.INDEX], slot: pl.Scalar[pl.INT32], width: pl.Scalar[pl.INT32],
+    expected: pl.Scalar[pl.INT32], latency_replay: pl.constexpr,
+):
+    """Advance one slot through the accepted prefix, leaving its final token pending."""
+    accepted = pl.cast(0, pl.INT32)
+    anchor = pl.cast(0, pl.INT32)
+    can_draft = pl.cast(0, pl.INT32)
+    next_token = pl.cast(0, pl.INT64)
+    if slot >= 0 and slot < DECODE_BATCH and width > 0 and width <= ROWS:
+        header = pl.load(state_meta, [slot, 0], [1, STATE_PROPOSAL_START])
+        valid = pl.tile.read(header, [0, STATE_VALID])
+        generation = pl.tile.read(header, [0, STATE_GENERATION])
+        if valid == 1 and generation == expected:
+            anchor = pl.cast(pl.tile.read(header, [0, STATE_ANCHOR]), pl.INT32)
+            limit = pl.tile.read(header, [0, STATE_LIMIT])
+            count = pl.tile.read(header, [0, STATE_DRAFT_COUNT])
+            count = pl.max(pl.min(count, width - 1), 0)
+            matched, boundary = _accept_prefix(sampled_ids, request, count, latency_replay)
+            accepted = pl.cast(matched + 1, pl.INT32)
+            next_token = pl.cast(boundary, pl.INT64)
+
+            # Shift newest-first history backwards before replacing the old anchor.
+            # Keep the K5 row's six live int64 values in a 32-byte-aligned tile.
+            tokens = pl.load(state_tokens, [slot, 0], [1, STATE_TOKEN_TILE], valid_shape=[1, STATE_TOKEN_WIDTH])
+            for reverse in pl.unroll(STATE_ENGRAM_HISTORY_WIDTH):
+                h = STATE_ENGRAM_HISTORY_WIDTH - 1 - reverse
+                if matched >= h:
+                    token = pl.cast(pl.tile.read(tokens, [0, matched - h]), pl.INT32)
+                else:
+                    token = pl.tile.read(header, [0, STATE_ENGRAM_HISTORY_START + h - matched - 1])
+                pl.tile.write(header, [0, STATE_ENGRAM_HISTORY_START + h], token)
+            pl.tile.write(tokens, [0, 0], next_token)
+            pl.store(tokens, [slot, 0], state_tokens)
+
+            # Publish the counters and validity in one header store. Both Markov
+            # publishers require a live slot before installing the next proposals.
+            committed = pl.tile.read(header, [0, STATE_COMMITTED])
+            pl.tile.write(header, [0, STATE_ANCHOR], pl.cast(anchor + accepted, pl.INT32))
+            pl.tile.write(header, [0, STATE_COMMITTED], pl.cast(committed + accepted, pl.INT32))
+            pl.tile.write(header, [0, STATE_DRAFT_COUNT], pl.cast(0, pl.INT32))
+            if not latency_replay and boundary == EOS_TOKEN_ID:
+                pl.tile.write(header, [0, STATE_VALID], pl.cast(0, pl.INT32))
+            elif anchor + accepted + DSPARK_QUERY_WIDTH < limit:
+                can_draft = pl.cast(1, pl.INT32)
+            pl.store(header, [slot, 0], state_meta)
+    return accepted, anchor, can_draft, next_token
+
+
+@pl.jit.inline(auto_scope=False)
+def _accepted_token(
+    sampled_ids: pl.Tensor, state_tokens: pl.Tensor, slot_ids: pl.Tensor,
+    request: pl.Scalar[pl.INDEX], offset: pl.Scalar[pl.INDEX], accepted: pl.Scalar[pl.INT32],
+    latency_replay: pl.constexpr,
+):
+    """Read only accepted verification rows. Replay uses the saved prefix and target boundary."""
+    token = pl.cast(-1, pl.INT32)
+    if offset < accepted:
+        token = pl.read(sampled_ids, [request * ROWS + offset, 0])
+        if latency_replay:
+            if offset < accepted - 1:
+                slot = pl.read(slot_ids, [request])
+                token = pl.cast(pl.read(state_tokens, [slot, offset + 1]), pl.INT32)
+    return token
+
+
+@pl.jit.inline(auto_scope=False)
 def decode_accept(
     slot_ids: pl.Tensor[[DECODE_BATCH], pl.INT32],
     generations: pl.Tensor[[DECODE_BATCH], pl.INT32],
@@ -236,6 +327,7 @@ def decode_accept(
     query_rope_cos: pl.Tensor[[QUERY_ROWS, ROPE_HALF], pl.FP32],
     query_rope_sin: pl.Tensor[[QUERY_ROWS, ROPE_HALF], pl.FP32],
     markov_row_indices: pl.Tensor,
+    latency_replay: pl.constexpr = False,
 ):
     """Accept proposals by state-slot owner, then publish context and query rows in parallel."""
     block_tables.bind_dynamic(2, TABLE_DYN)
@@ -245,78 +337,25 @@ def decode_accept(
     table_blocks = pl.tensor.dim(block_tables, 2)
     rope_rows = pl.tensor.dim(rope_cos_table, 0)
     markov_capacity = pl.tensor.dim(markov_row_indices, 0)
-    flat_markov_row_indices = pl.reshape(markov_row_indices, [1, markov_capacity])
     for _core in pl.spmd(DECODE_BATCH, name_hint='accept_state'):
         if _core == 0:
-            for start in pl.range(0, markov_capacity, 64):
-                columns = pl.tile.arange(pl.cast(start, pl.INT32), [1, 64], dtype=pl.INT32)
-                markov_mask = pl.tile.cmps(columns, pl.cast(QUERY_ROWS, pl.INT32), cmp_type=2)
-                ids = pl.tile.select(markov_mask, columns, -1)
-                markov_valid = pl.min(64, markov_capacity - start)
-                pl.store(pl.set_validshape(ids, 1, markov_valid), [0, start], flat_markov_row_indices)
+            # Markov consumes the live query rows followed by -1 padding.
+            for column in pl.range(markov_capacity):
+                value = pl.cast(-1, pl.INT32)
+                if column < QUERY_ROWS:
+                    value = pl.cast(column, pl.INT32)
+                pl.write(markov_row_indices, [column], value)
         for request in pl.range(DECODE_BATCH):
             owner = pl.cast(request, pl.INT32)
             owned_slot = pl.read(slot_ids, [request])
             if owned_slot >= 0 and owned_slot < DECODE_BATCH:
                 owner = owned_slot
             if owner % DECODE_BATCH == _core:
-                accepted = pl.cast(0, pl.INT32)
-                anchor = pl.cast(0, pl.INT32)
-                can_draft = pl.cast(0, pl.INT32)
-                next_token = pl.cast(0, pl.INT64)
-                slot = pl.cast(0, pl.INT32)
-                slot = owned_slot
                 width = pl.read(active_widths, [request])
-                if slot >= 0 and slot < DECODE_BATCH and (width > 0) and (width <= ROWS):
-                    meta_row = pl.load(state_meta, [slot, 0], [1, STATE_PROPOSAL_START])
-                    valid = pl.read(meta_row, [0, STATE_VALID])
-                    generation = pl.read(meta_row, [0, STATE_GENERATION])
-                    expected = pl.read(generations, [request])
-                    if valid == 1 and generation == expected:
-                        anchor = pl.read(meta_row, [0, STATE_ANCHOR])
-                        limit = pl.read(meta_row, [0, STATE_LIMIT])
-                        count = pl.read(meta_row, [0, STATE_DRAFT_COUNT])
-                        count = pl.max(pl.min(count, width - 1), 0)
-                        matched = pl.cast(0, pl.INT32)
-                        if FIXED_ACCEPT > 0:
-                            # The initial anchor has no proposals. Keep the sample at the prefix boundary.
-                            matched = pl.min(count, FIXED_ACCEPT - 1)
-                        else:
-                            still_matching = pl.cast(1, pl.INT32)
-                            for offset in pl.range(DSPARK_QUERY_WIDTH):
-                                if offset < count and still_matching == 1:
-                                    decision = pl.read(sampled_ids, [request * ROWS + offset, 1])
-                                    if decision == 1:
-                                        matched = pl.cast(offset + 1, pl.INT32)
-                                    else:
-                                        still_matching = pl.cast(0, pl.INT32)
-                        accepted = pl.cast(matched + 1, pl.INT32)
-                        next_token = pl.cast(pl.read(sampled_ids, [request * ROWS + matched, 0]), pl.INT64)
-                        # Commit the old anchor and matched drafts before replacing the anchor.
-                        history = pl.tile.create([1, 8], pl.INT32)
-                        for h in pl.unroll(STATE_ENGRAM_HISTORY_WIDTH):
-                            if matched >= h:
-                                token = pl.cast(pl.read(state_tokens, [slot, matched - h]), pl.INT32)
-                            else:
-                                token = pl.tile.read(meta_row, [0, STATE_ENGRAM_HISTORY_START + h - matched - 1])
-                            pl.tile.write(history, [0, h], token)
-                        tail = pl.set_validshape(history, 1, STATE_ENGRAM_HISTORY_WIDTH)
-                        pl.store(tail, [slot, STATE_ENGRAM_HISTORY_START], state_meta)
-                        element_state_tokens = pl.tile.create([1, 4], pl.INT64)
-                        pl.tile.write(element_state_tokens, [0, 0], next_token)
-                        pl.store(pl.set_validshape(element_state_tokens, 1, 1), [slot, 0], state_tokens)
-                        element_state_meta = pl.tile.create([1, 8], pl.INT32)
-                        pl.tile.write(element_state_meta, [0, 0], pl.cast(anchor + accepted, pl.INT32))
-                        pl.store(pl.set_validshape(element_state_meta, 1, 1), [slot, STATE_ANCHOR], state_meta)
-                        committed = pl.read(meta_row, [0, STATE_COMMITTED])
-                        element_state_meta = pl.tile.create([1, 8], pl.INT32)
-                        pl.tile.write(element_state_meta, [0, 0], pl.cast(committed + accepted, pl.INT32))
-                        pl.store(pl.set_validshape(element_state_meta, 1, 1), [slot, STATE_COMMITTED], state_meta)
-                        element_state_meta = pl.tile.create([1, 8], pl.INT32)
-                        pl.tile.write(element_state_meta, [0, 0], pl.cast(0, pl.INT32))
-                        pl.store(pl.set_validshape(element_state_meta, 1, 1), [slot, STATE_DRAFT_COUNT], state_meta)
-                        if anchor + accepted + DSPARK_QUERY_WIDTH < limit:
-                            can_draft = pl.cast(1, pl.INT32)
+                expected = pl.read(generations, [request])
+                accepted, anchor, can_draft, next_token = _commit_prefix(
+                    sampled_ids, state_tokens, state_meta, request, owned_slot, width, expected, latency_replay,
+                )
                 pl.write(accepted_counts, [request], accepted)
                 pl.write(num_sampled, [request], pl.cast(accepted * can_draft, pl.INT32))
                 pl.write(last_sampled, [request], next_token)
@@ -332,14 +371,9 @@ def decode_accept(
                 accepted = pl.read(accepted_counts, [request])
                 sampled = pl.read(num_sampled, [request])
                 anchor = pl.read(original_anchors, [request])
-                token = pl.cast(-1, pl.INT32)
+                token = _accepted_token(sampled_ids, state_tokens, slot_ids, request, offset, accepted, latency_replay)
                 position = pl.cast(0, pl.INT32)
                 if offset < accepted:
-                    token = pl.read(sampled_ids, [work, 0])
-                    if FIXED_ACCEPT > 0:
-                        if offset < accepted - 1:
-                            slot = pl.read(slot_ids, [request])
-                            token = pl.cast(pl.read(state_tokens, [slot, offset + 1]), pl.INT32)
                     position = pl.cast(anchor + offset, pl.INT32)
                 ids_tile = pl.tile.create([1, 8], pl.INT32)
                 pl.tile.write(ids_tile, [0, 0], token)
