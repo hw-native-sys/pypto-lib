@@ -116,7 +116,7 @@ FWD_INDEX_BLOCKS_DYN = pl.dynamic("V41_FWD_INDEX_BLOCKS_DYN")
 FWD_STATE_BLOCKS_DYN = pl.dynamic("V41_FWD_STATE_BLOCKS_DYN")
 FWD_C2A_TABLE_DYN = pl.dynamic("V41_FWD_C2A_TABLE_DYN")
 FWD_C1A_TABLE_DYN = pl.dynamic("V41_FWD_C1A_TABLE_DYN")
-TWO_ROWS_INITIAL = int(TP_SIZE == 1 or PACKED_ROUTED_WEIGHTS)
+TWO_ROWS_INITIAL = int(TP_SIZE == 1 or TP_SIZE == 2 or TP_SIZE == 4 or PACKED_ROUTED_WEIGHTS)
 
 
 @pl.jit.inline
@@ -135,6 +135,8 @@ def _moe_source_mask(moe_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32]):
             source_count = source_count + active
             max_prefix = pl.max(max_prefix, prefix)
             all_two_rows = all_two_rows * pl.cast(prefix == 2, pl.INDEX)
+        elif TP_SIZE == 2 or TP_SIZE == 4:
+            all_two_rows = all_two_rows * pl.cast(prefix == 2 * TP_SIZE, pl.INDEX)
         elif PACKED_ROUTED_WEIGHTS:
             all_two_rows = all_two_rows * pl.cast(prefix == 2 * TP_SIZE, pl.INDEX)
     return mask, (TP_SIZE == 1 and source_count == 4 and max_prefix == 1), all_two_rows
@@ -599,7 +601,7 @@ def decode_decoder(
     pool_block_counts = pl.create_tensor([global_tokens], dtype=pl.INT32)
     # L25/29/33/37 share L21's candidate K. Keep it outside the per-layer scope.
     pool_k, pool_scales, pool_valid, pool_route = reindex_workspace(pool_block_ids, attention_count)
-    pool_ready = pl.array.create(1, pl.TASK_ID)
+    pool_ready = pl.system.task_dummy(deps=[])
     x_mixed = pl.create_tensor([tokens, D], dtype=pl.BF16)
     local_moe_tokens = pl.read(moe_num_tokens, [rank])
     source_mask, route_signals, all_two_rows = _moe_source_mask(moe_num_tokens)
@@ -663,7 +665,7 @@ def decode_decoder(
                     reindex_index_wq_b_scale: pl.Tensor[[1, INDEX_H * INDEX_DIM], pl.FP32, pl.ND] = pl.slice(index_wq_b_scale, [1, INDEX_H * INDEX_DIM], [((layer - 24) // 4 + 4) * (1), 0])
                     reindex_index_wq_b: pl.Tensor[[Q_LORA, INDEX_H * INDEX_DIM], pl.INT8] = index_wq_b[reindex_index_source_id]
                     reindex_index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.ND] = index_weights_proj[reindex_index_source_id]
-                    decode_c1a_reindex(
+                    pool_ready = decode_c1a_reindex(
                         x_hc, pre_mix, layer_hc_fn, layer_hc_scale, layer_hc_base, layer_norm_weight, layer_wq_a, layer_wq_a_scale, layer_q_norm, layer_wq_b, layer_wq_b_scale, layer_wkv, layer_wkv_scale, layer_kv_norm, layer_sink, layer_wo_a, layer_wo_b, compressed_token_rope_cos, compressed_token_rope_sin, window_slots, window_indices, layer_window_cache, layer_window_cache_scale, layer_compressed_cache, layer_compressed_cache_scale, token_to_req_indices, c1a_compressed_lens, reindex_index_cache, reindex_index_cache_scale, c1a_index_block_table, pool_block_ids, pool_block_counts,
                         pool_k, pool_scales, pool_valid, pool_route, pool_ready,
                         reindex_index_wq_b, reindex_index_wq_b_scale, reindex_index_weights_proj, topk_indices, attention_hidden, attention_pre_mix, ffn_input, attention_count, output_window, output_arrived, rank // TP_SIZE * TP_SIZE, rank % TP_SIZE, layer + 1,

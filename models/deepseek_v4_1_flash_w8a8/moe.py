@@ -891,7 +891,7 @@ def _no_paired_experts(
 
 
 _paired_expert_return = (
-    _return_paired_experts if TP_SIZE == 1 or PACKED_ROUTED_WEIGHTS else _no_paired_experts
+    _return_paired_experts if TP_SIZE == 1 or TP_SIZE == 2 or TP_SIZE == 4 or PACKED_ROUTED_WEIGHTS else _no_paired_experts
 )
 
 
@@ -1018,7 +1018,7 @@ def moe_sublayer(
         recv_count_local = pl.create_tensor([local_experts, 2], dtype=pl.INT32)
         recv_meta_local = pl.create_tensor([EP_SIZE, local_experts], dtype=pl.INT32)
         dispatch_completion = pl.array.create(1, pl.TASK_ID)
-        if ((TP_SIZE == 1 or PACKED_ROUTED_WEIGHTS) and not prefill and EP_SIZE == 16
+        if ((TP_SIZE == 1 or TP_SIZE == 2 or TP_SIZE == 4 or PACKED_ROUTED_WEIGHTS) and not prefill and EP_SIZE == 16
                 and local_experts == N_LOCAL_EXPERTS and top_k == TOPK and all_two_rows != 0):
             dispatch_completion[0] = _paired_expert_return(
                 indices, x_norm_mx, x_norm_scale, weights, recv_scale_local_backing,

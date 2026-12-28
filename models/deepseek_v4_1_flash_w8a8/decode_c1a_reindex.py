@@ -81,7 +81,7 @@ def decode_c1a_reindex(
     pool_scales: pl.Tensor,
     pool_valid: pl.Tensor,
     pool_route: pl.Tensor,
-    pool_ready: pl.Array[1, pl.TASK_ID],
+    pool_ready: pl.Scalar[pl.TASK_ID],
     index_wq_b: pl.Tensor[[Q_LORA, INDEX_H * INDEX_DIM], pl.INT8],
     index_wq_b_scale: pl.Tensor[[1, INDEX_H * INDEX_DIM], pl.FP32, pl.ND],
     index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.ND],
@@ -123,14 +123,14 @@ def decode_c1a_reindex(
         qb_payload, qb_scales,
     )
     if attention_epoch == 25:
-        pool_ready[0] = prepare_reindex(
+        pool_ready = prepare_reindex(
             index_cache, index_cache_scale, index_block_table, request_ids, compressed_lens,
             pool_block_ids, pool_block_counts, pool_k, pool_scales, pool_valid, pool_route, num_tokens, x_ready,
         )
     scores_tid = score_reindex(
         index_query, index_query_scale, index_weights, index_cache, index_cache_scale,
         index_block_table, request_ids, compressed_lens, pool_block_counts, pool_k, pool_scales, pool_valid,
-        pool_route, scores, num_tokens, query_tid, weights_tid, pool_ready[0],
+        pool_route, scores, num_tokens, query_tid, weights_tid, pool_ready,
     )
     selection_ready = select_pool_index_topk(
         scores, pool_block_ids, pool_block_counts, index_block_table, request_ids, compressed_lens,
@@ -157,4 +157,4 @@ def decode_c1a_reindex(
         attn_out, output_window, output_arrived, group_base, tp_rank, num_tokens, attention_epoch,
         x_hc, post_mix, residual_mix, next_pre_mix, output, ffn_input, local_b4,
     )
-    return output
+    return pool_ready
