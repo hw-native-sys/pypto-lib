@@ -288,7 +288,7 @@ template <int S, int BetaWidth> struct HeadScratch {
 // A worker owns all positions of a single request and head. The five
 // state tensors share a block number and have independent block pitches.
 template <int Heads, int S>
-__aicore__ inline void scan(__gm__ float *raw, __gm__ BF *g, __gm__ BF *beta, __gm__ BF *gate, __gm__ float *filter,
+__aicore__ inline void scan(Grid grid, __gm__ float *raw, __gm__ BF *g, __gm__ BF *beta, __gm__ BF *gate, __gm__ float *filter,
                             __gm__ BF *pool, __gm__ float *checkpoint, __gm__ float *u, __gm__ half *key,
                             __gm__ float *decay, __gm__ int *ids, __gm__ int *accepted, __gm__ float *log_a,
                             __gm__ float *bias, __gm__ float *norm, __gm__ uint8_t *out, __gm__ uint8_t *scales,
@@ -301,8 +301,8 @@ __aicore__ inline void scan(__gm__ float *raw, __gm__ BF *g, __gm__ BF *beta, __
     static_assert(Bank % 32 == 0 && 2 * Bank + DV * sizeof(float) <= 248 * 1024);
     auto gain = ub<float>(2 * Bank);
     load(gain, norm, 1, DV, DV);
-    int worker = get_block_idx() * 2 + get_subblockid();
-    int workers = get_block_num() * 2;
+    int worker = grid.id * 2 + grid.lane;
+    int workers = grid.workers * 2;
     for (int job = worker; job < batch * Heads; job += workers) {
         int req = job / Heads, h = job % Heads, row = req * S;
         int slot = ids[req], n = accepted[req];

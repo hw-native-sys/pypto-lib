@@ -11,6 +11,12 @@
 
 using BF = bfloat16_t;
 
+struct Grid {
+    int id;
+    int workers;
+    int lane;
+};
+
 template <class T> __aicore__ inline __ubuf__ T *ub(int offset) {
     return (__ubuf__ T *)(uintptr_t)offset;
 }

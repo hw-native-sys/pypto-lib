@@ -53,7 +53,7 @@ __simd_callee__ inline void encode(vector_f32 value, __ubuf__ uint8_t *dst, __ub
     vsts((vector_u16 &)a, scales, pair, ONEPT_B16, pset_b16(PAT_VL1));
 }
 
-__aicore__ inline void normalize_latent(__gm__ float *projected, int stride, __gm__ BF *c, __gm__ BF *gain,
+__aicore__ inline void normalize_latent(Grid grid, __gm__ float *projected, int stride, __gm__ BF *c, __gm__ BF *gain,
                                         __gm__ uint8_t *payload, __gm__ uint8_t *scales, int rows, float eps) {
     auto w = ub<BF>(0);
     auto x = ub<BF>(2048);
@@ -61,8 +61,8 @@ __aicore__ inline void normalize_latent(__gm__ float *projected, int stride, __g
     auto y = ub<uint8_t>(4096);
     auto codes = ub<uint16_t>(5120);
     load(w, gain, 1, Latent, Latent);
-    int lane = get_block_idx() * 2 + get_subblockid();
-    for (int row = lane; row < rows; row += get_block_num() * 2) {
+    int lane = grid.id * 2 + grid.lane;
+    for (int row = lane; row < rows; row += grid.workers * 2) {
         load(raw, projected + row * stride, 1, Latent, Latent);
         sync<PIPE_MTE2, PIPE_V>();
         __VEC_SCOPE__ {

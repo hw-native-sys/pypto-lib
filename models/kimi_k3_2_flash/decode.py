@@ -14,10 +14,11 @@ import os
 import subprocess
 from pathlib import Path
 
+import pypto.language as pl
 import torch
 import torch.nn.functional as F
 
-from golden import validate_golden
+from golden import ScalarSpec, TensorSpec, ratio_allclose, run, validate_golden
 from models.kimi_k3_2_flash.config import DK, DV, HIDDEN, LATENT, TP1_BATCHES, TP8_BATCHES
 from models.kimi_k3_2_flash.utils import Kernel
 
@@ -25,6 +26,130 @@ BF = torch.bfloat16
 FP = torch.float32
 F8 = torch.float8_e4m3fn
 POOLS = ("pool", "state", "u", "k", "d")
+
+_EXTERN = Path(__file__).resolve().parent / "kernels" / "extern.cpp"
+
+
+@pl.jit.extern(
+    core_type="mixed",
+    aic_source=_EXTERN,
+    aiv_source=_EXTERN,
+    include_dirs=(_EXTERN.parent,),
+    dual_aiv_dispatch=True,
+)
+def _verify_task(
+    x: pl.Tensor,
+    xs: pl.Tensor,
+    wc: pl.Tensor,
+    wcs: pl.Tensor,
+    gain: pl.Tensor,
+    wqk: pl.Tensor,
+    wqks: pl.Tensor,
+    wv: pl.Tensor,
+    wvs: pl.Tensor,
+    wa: pl.Tensor,
+    wb: pl.Tensor,
+    wbet: pl.Tensor,
+    wg: pl.Tensor,
+    wgs: pl.Tensor,
+    norm: pl.Tensor,
+    wo: pl.Tensor,
+    wos: pl.Tensor,
+    filter: pl.Tensor,
+    ids: pl.Tensor,
+    counts: pl.Tensor,
+    a: pl.Tensor,
+    bias: pl.Tensor,
+    pool: pl.InOut[pl.Tensor],
+    state: pl.InOut[pl.Tensor],
+    u: pl.InOut[pl.Tensor],
+    k: pl.InOut[pl.Tensor],
+    d: pl.InOut[pl.Tensor],
+    out: pl.Out[pl.Tensor],
+    latent: pl.Out[pl.Tensor],
+    scratch: pl.Out[pl.Tensor],
+    scale: pl.Scalar[pl.FP32],
+    lower: pl.Scalar[pl.FP32],
+    eps: pl.Scalar[pl.FP32],
+): ...
+
+
+@pl.jit
+def verify_program(
+    x: pl.Tensor,
+    xs: pl.Tensor,
+    wc: pl.Tensor,
+    wcs: pl.Tensor,
+    gain: pl.Tensor,
+    wqk: pl.Tensor,
+    wqks: pl.Tensor,
+    wv: pl.Tensor,
+    wvs: pl.Tensor,
+    wa: pl.Tensor,
+    wb: pl.Tensor,
+    wbet: pl.Tensor,
+    wg: pl.Tensor,
+    wgs: pl.Tensor,
+    norm: pl.Tensor,
+    wo: pl.Tensor,
+    wos: pl.Tensor,
+    filter: pl.Tensor,
+    ids: pl.Tensor,
+    counts: pl.Tensor,
+    a: pl.Tensor,
+    bias: pl.Tensor,
+    pool: pl.InOut[pl.Tensor],
+    state: pl.InOut[pl.Tensor],
+    u: pl.InOut[pl.Tensor],
+    k: pl.InOut[pl.Tensor],
+    d: pl.InOut[pl.Tensor],
+    out: pl.Out[pl.Tensor],
+    latent: pl.Out[pl.Tensor],
+    scale: pl.Scalar[pl.FP32],
+    lower: pl.Scalar[pl.FP32],
+    eps: pl.Scalar[pl.FP32],
+    scratch_size: pl.constexpr,
+):
+    # Every specialization has one fixed task. Its barriers need all workers together.
+    pl.system.set_outer_calendar_hash(0)
+    scratch = pl.create_tensor([scratch_size], dtype=pl.UINT8)
+    workers = pl.system.available_cluster_count()
+    with pl.spmd(workers, sync_start=True, name_hint="mega_kda_verify"):
+        _verify_task(
+            x,
+            xs,
+            wc,
+            wcs,
+            gain,
+            wqk,
+            wqks,
+            wv,
+            wvs,
+            wa,
+            wb,
+            wbet,
+            wg,
+            wgs,
+            norm,
+            wo,
+            wos,
+            filter,
+            ids,
+            counts,
+            a,
+            bias,
+            pool,
+            state,
+            u,
+            k,
+            d,
+            out,
+            latent,
+            scratch,
+            scale,
+            lower,
+            eps,
+        )
 
 
 def dimensions(batch, heads, steps):
@@ -50,12 +175,8 @@ def pack_nz(matrix):
     return matrix.view(-1, k // c0, c0).transpose(0, 1).contiguous()
 
 
-def verify(kernel, args, out, scratch, *, scale=DK**-0.5, lower_bound=-5.0, eps=1e-5, host_device=None):
-    """Verify one gathered shard and publish Conv, FP32 U, FP16 K and FP32 decay.
-
-    Nonzero slot IDs must be unique in [1, blocks). The caller supplies
-    contiguous physical NZ buffers and keeps the stream inputs alive.
-    """
+def bind_arguments(args, out, scratch, scale, lower_bound, eps, host_device):
+    """Check the physical buffers before either CCE entry sees them."""
     batch, heads = args["ids"].numel(), args["a"].numel()
     rows = args["x"].size(0)
     if not batch or rows % batch:
@@ -113,6 +234,16 @@ def verify(kernel, args, out, scratch, *, scale=DK**-0.5, lower_bound=-5.0, eps=
     bind("out", BF, (rows, HIDDEN), out)
     bind("scratch", torch.uint8, (scratch_bytes(rows, heads),), scratch)
     integers = (batch, blocks, *(tensors[name].stride(0) for name in POOLS), heads, steps)
+    return tensors, integers
+
+
+def verify(kernel, args, out, scratch, *, scale=DK**-0.5, lower_bound=-5.0, eps=1e-5, host_device=None):
+    """Verify one gathered shard and publish Conv, FP32 U, FP16 K and FP32 decay.
+
+    Nonzero slot IDs must be unique in [1, blocks). The caller supplies
+    contiguous physical NZ buffers and keeps the stream inputs alive.
+    """
+    tensors, integers = bind_arguments(args, out, scratch, scale, lower_bound, eps, host_device)
     kernel.run(tensors, (scale, lower_bound, eps), integers, host_device=host_device)
     return out, args["pool"], args["u"], args["k"], args["d"]
 
@@ -270,14 +401,13 @@ def convolution_reference(case, latent):
     return corrected
 
 
-def validate(case, actual):
-    """Check all live records, the full checkpoint and unused PA storage."""
+def check_storage(case, actual):
+    """Check untouched blocks, padded slots, holes and the end-to-end error."""
     inputs, expected = case["args"], case["expected"]
     live = inputs["ids"].long()
     unused = torch.ones(inputs["pool"].size(0), dtype=torch.bool)
     unused[live] = False
     unused[0] = True
-    validate_golden({"state": actual["state"]}, {"state": inputs["state"]}, atol=0, rtol=0)
     for name in POOLS:
         t = actual[name].cpu()
         gap = t.stride(0) - t[0].numel()
@@ -287,18 +417,46 @@ def validate(case, actual):
     for name in ("pool", "u", "k", "d"):
         torch.testing.assert_close(actual[name].cpu()[unused], inputs[name][unused], rtol=0, atol=0)
     steps = inputs["u"].size(2)
-    torch.testing.assert_close(actual["pool"].cpu()[:, steps + 2 :], inputs["pool"][:, steps + 2 :], rtol=0, atol=0)
-    torch.testing.assert_close(actual["out"].cpu().view(-1, steps, HIDDEN)[live == 0],
-                               expected["out"].view(-1, steps, HIDDEN)[live == 0], rtol=0, atol=0)
-    conv = convolution_reference(case, actual["latent"].cpu())
+    torch.testing.assert_close(
+        actual["pool"].cpu()[:, steps + 2 :], inputs["pool"][:, steps + 2 :], rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        actual["out"].cpu().view(-1, steps, HIDDEN)[live == 0],
+        expected["out"].view(-1, steps, HIDDEN)[live == 0],
+        rtol=0,
+        atol=0,
+    )
     for name, target in expected.items():
-        value = actual[name].cpu().float()
-        ref = target.float()
-        atol = 5e-5 if name in ("out", "u") else 0.005
-        elementwise = conv.float() if name == "pool" else ref
-        validate_golden({name: value}, {name: elementwise}, atol=atol, rtol=0.01)
+        value, ref = actual[name].cpu().float(), target.float()
         if (value - ref).norm() > 0.005 * ref.norm():
             raise AssertionError(f"{name} relative L2 error exceeds 0.5%")
+
+
+def tolerances(case):
+    def check_history(actual, expected, **kwargs):
+        target = convolution_reference(case, kwargs["actual_outputs"]["latent"].cpu())
+        return ratio_allclose(max_error_ratio=0)(actual, target, **kwargs)
+
+    return {
+        "pool": check_history,
+        "out": ratio_allclose(atol=5e-5, max_error_ratio=0),
+        "u": ratio_allclose(atol=5e-5, max_error_ratio=0),
+        "state": ratio_allclose(atol=0, rtol=0, max_error_ratio=0),
+        "k": ratio_allclose(max_error_ratio=0),
+    }
+
+
+def expected_outputs(case):
+    return dict(**case["expected"], state=case["args"]["state"], latent=case["normalized"].bfloat16())
+
+
+def validate(case, actual):
+    """Use the same per-element and storage checks as the Golden entry."""
+    expected = expected_outputs(case)
+    validate_golden(
+        {k: actual[k] for k in expected}, expected, atol=0.005, rtol=0.01, compare_fn=tolerances(case)
+    )
+    check_storage(case, actual)
 
 
 def run_case(kernel, case, device):
@@ -321,9 +479,57 @@ def run_case(kernel, case, device):
     return {"out": out, "latent": latent, **{name: args[name] for name in POOLS}}
 
 
+def run_golden(case, options):
+    """Pass physical MXFP8 bytes and five in-place buffers to a single mixed task."""
+    inputs = case["args"]
+    rows, heads = inputs["x"].size(0), inputs["a"].numel()
+    # The direct launcher stores the normalized latent at the front of scratch.
+    # Make it a separate output here so the host can verify its rounding boundary.
+    size = scratch_bytes(rows, heads)
+    scratch = torch.empty(size, dtype=torch.uint8)
+    bind_arguments(inputs, case["expected"]["out"], scratch, *case["scalars"], options.device)
+    specs = []
+    for name in verify_program.param_names:
+        if name in inputs:
+            t = inputs[name]
+            if t.dtype == F8:
+                t = t.view(torch.uint8)
+            if name in POOLS:
+                t = t.clone()
+            specs.append(TensorSpec(name, list(t.shape), t.dtype, init_value=t))
+    specs.append(TensorSpec("out", [rows, HIDDEN], BF))
+    specs.append(TensorSpec("latent", [rows, LATENT], BF))
+    for name, value in zip(("scale", "lower", "eps"), case["scalars"], strict=True):
+        specs.append(ScalarSpec(name, FP, value))
+
+    def golden(tensors):
+        for name, value in expected_outputs(case).items():
+            tensors[name].copy_(value)
+
+    result = run(
+        fn=verify_program,
+        specs=specs,
+        golden_fn=golden,
+        compare_fn=tolerances(case),
+        atol=0.005,
+        rtol=0.01,
+        constexpr={"scratch_size": size - rows * LATENT * BF.itemsize},
+        config=dict(backend_type="a5", execution_mode=False, device_id=options.device or 0),
+        a5_default_runtime="host_build_graph",
+        return_tensors=True,
+        compile_only=options.compile_only,
+        runtime_dir=options.runtime_dir,
+    )
+    if not result.passed:
+        raise RuntimeError(result.error)
+    if not options.compile_only:
+        check_storage(case, result.tensors)
+
+
 def main():
     parser = argparse.ArgumentParser()
     modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--compile-only", action="store_true")
     modes.add_argument("--save-data", type=Path)
     modes.add_argument("--device", "-d", type=int)
     modes.add_argument("--check-result", type=Path)
@@ -336,7 +542,12 @@ def main():
     parser.add_argument("--library", type=Path)
     parser.add_argument("--golden-data", type=Path)
     parser.add_argument("--save-result", type=Path)
+    parser.add_argument("--runtime-dir")
     options = parser.parse_args()
+    if options.runtime_dir and (options.device is None or options.library or options.save_result):
+        parser.error("--runtime-dir requires --device without --library or --save-result")
+    if options.library and options.device is None:
+        parser.error("--library requires --device")
     if options.check_result and not options.golden_data:
         parser.error("--check-result requires --golden-data")
     if options.save_result and options.device is None:
@@ -354,6 +565,9 @@ def main():
     if options.save_data:
         options.save_data.parent.mkdir(parents=True, exist_ok=True)
         torch.save(case, options.save_data)
+        return
+    if options.compile_only or not (options.library or options.check_result or options.save_result):
+        run_golden(case, options)
         return
     if options.check_result:
         result = torch.load(options.check_result, map_location="cpu", weights_only=True, mmap=True)

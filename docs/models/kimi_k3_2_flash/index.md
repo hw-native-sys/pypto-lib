@@ -86,7 +86,23 @@ is `(out, pool, u, k, d)`, with the original state objects.
 
 ## Validation
 
-Prepare the library and synthetic fixture on the host.
+The default entry uses the [Golden harness](../../run-and-validate/golden-harness.md).
+One PyPTO task dispatches the CCE function on the available clusters.
+Device CI builds the program and supplies the Torch reference before
+requesting an A5. Both launchers use the same per-element and storage
+checks. The PyPTO entry exposes the BF16 latent as a separate output.
+
+Generate the PyPTO program on the host with
+`python -m models.kimi_k3_2_flash.decode --compile-only`.
+Inside an A5 allocation, run
+`python -m models.kimi_k3_2_flash.decode -p a5 -d "$TASK_DEVICE"`.
+Use `--runtime-dir` for a generated program with the same shape and
+`--golden-data` for a saved CPU fixture.
+
+### Standalone CCE launcher
+
+To exercise independent strides between state blocks, build the
+standalone library and prepare a padded fixture on the host.
 
 ```bash
 bash models/kimi_k3_2_flash/build.sh
@@ -106,7 +122,7 @@ After releasing the device, compare on the host.
 python -m models.kimi_k3_2_flash.decode --golden-data build_output/verify.pt --check-result build_output/result.pt
 ```
 
-The validation entry uses Torch CPU tensors and a private ACL stream.
+The standalone validation entry uses Torch CPU tensors and a private ACL stream.
 Omit `--padded` for all-live requests. The padded fixture exercises
 repeated null slots, extra history and gaps between blocks. The checker
 requires exact preservation of the checkpoint, untouched slots, gaps,
