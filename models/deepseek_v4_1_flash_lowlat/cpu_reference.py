@@ -24,6 +24,9 @@ from .config import (
     C1A_STORAGE_ROWS, C2A_STORAGE_ROWS, D, DRAFT_T, FLASH, ROUTED_INTER_TILE, ROUTED_NZ, ROUTED_W13_N_TILE,
     ROUTED_W2_N_TILE, T, T_PAD, TP_SIZE,
 )
+from .decode_metadata import (
+    ROWS, SAMPLED_IDS_PAD, STATE_PROPOSAL_START, STATE_TOKEN_WIDTH, _accepted_token, _commit_prefix,
+)
 from .engram import KV_OUT, golden_engram_projection
 from .hc import golden_hc_post
 from .input_pack import prepare_compressed_lens
@@ -428,6 +431,156 @@ def test_engram_nonzero_update():
     expected = (x + gate[..., None] * value).bfloat16().float()
     torch.testing.assert_close(output, expected.expand_as(output), rtol=0, atol=0)
     assert ((expected - x).abs().amax(dim=(-1, -2)) > 0).all()
+
+
+@pl.jit
+def _accept_case(
+    decisions: pl.Tensor[[ROWS, SAMPLED_IDS_PAD], pl.INT32],
+    slots: pl.Tensor[[1], pl.INT32],
+    width: pl.Tensor[[1], pl.INT32],
+    tokens: pl.InOut[pl.Tensor[[1, STATE_TOKEN_WIDTH], pl.INT64]],
+    meta: pl.InOut[pl.Tensor[[1, STATE_PROPOSAL_START], pl.INT32]],
+    ids: pl.Out[pl.Tensor[[1, ROWS], pl.INT32]],
+    summary: pl.Out[pl.Tensor[[1, 4], pl.INT32]],
+    latency_replay: pl.constexpr = False,
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        slot = pl.read(slots, [0])
+        active = pl.read(width, [0])
+        accepted, anchor, can_draft, pending = _commit_prefix(
+            decisions, tokens, meta, 0, slot, active, 7, latency_replay,
+        )
+        for offset in pl.range(ROWS):
+            value = _accepted_token(decisions, tokens, slots, 0, offset, accepted, latency_replay)
+            pl.write(ids, [0, offset], value)
+        pl.write(summary, [0, 0], accepted)
+        pl.write(summary, [0, 1], anchor)
+        pl.write(summary, [0, 2], can_draft)
+        pl.write(summary, [0, 3], pl.cast(pending, pl.INT32))
+    return tokens, meta, ids, summary
+
+
+def _check_acceptance(run, replay):
+    """Compare actual state writes against an independent token-by-token verifier."""
+    from .config import DSPARK_NOISE_TOKEN_ID
+
+    eos = FLASH.eos_token_id
+    assert eos == 1 and DSPARK_NOISE_TOKEN_ID == 128799
+    width = ROWS - 1
+    proposals = [101 + i for i in range(width)]
+    for pos in (16384, 131072):
+        for case in ("initial", "reject", "first_eos", "matched_eos", "rejected_eos", "correction_eos", "bonus_eos",
+                     "full", "short", "stale", "limit"):
+            drafts = proposals.copy()
+            target = [*drafts, 900]
+            count = width
+            generation = 7
+            limit = pos + 64
+            if case == "initial":
+                count = 0
+                target[0] = 305
+            elif case == "reject":
+                drafts[0] = DSPARK_NOISE_TOKEN_ID
+                target[0] = 305
+            elif case == "first_eos":
+                target[0] = drafts[0] = eos
+            elif case == "matched_eos":
+                target[1] = drafts[1] = eos
+            elif case == "rejected_eos":
+                drafts[1] = eos
+            elif case == "correction_eos":
+                target[2] = eos
+            elif case == "bonus_eos":
+                target[-1] = eos
+            elif case == "short":
+                count = 2
+            elif case == "stale":
+                generation = 8
+            elif case == "limit":
+                limit = pos + ROWS
+
+            decisions = torch.zeros(ROWS, SAMPLED_IDS_PAD, dtype=torch.int32)
+            decisions[:, 0] = torch.tensor(target)
+            for i in range(count):
+                decisions[i, 1] = 1 if drafts[i] == target[i] else -1
+            slots = torch.tensor([0], dtype=torch.int32)
+            active = torch.tensor([count + 1], dtype=torch.int32)
+            tokens = torch.tensor([[284, *drafts]], dtype=torch.int64)
+            header = [1, generation, pos, pos, count, limit, 0, 45, 44, 43, 9, 8, 7, 6, 5, 4]
+            meta = torch.tensor([header], dtype=torch.int32)
+            ids = torch.full((1, ROWS), -2, dtype=torch.int32)
+            summary = torch.full((1, 4), -2, dtype=torch.int32)
+            run(decisions, slots, active, tokens, meta, ids, summary)
+            if case == "stale":
+                assert meta.tolist() == [header] and tokens.tolist() == [[284, *drafts]]
+                assert ids.tolist() == [[-1] * ROWS] and summary.tolist() == [[0, 0, 0, 0]]
+                continue
+
+            if replay:
+                prefix = drafts[:min(count, 4)]
+                emitted = [*prefix, target[len(prefix)]]
+            else:
+                emitted = []
+                for i, token in enumerate(target):
+                    emitted.append(token)
+                    if token == eos or i == count or drafts[i] != token:
+                        break
+            n = len(emitted)
+            terminal = not replay and emitted[-1] == eos
+            header[0] = int(not terminal)
+            header[2:5] = [pos + n, pos + n, 0]
+            header[7:10] = [*reversed(emitted[:-1]), 284, 45, 44][:3]
+            assert ids.tolist() == [[*emitted, *([-1] * (ROWS - n))]], case
+            assert tokens.tolist() == [[emitted[-1], *drafts]], case
+            assert meta.tolist() == [header], case
+            can_draft = int(not terminal and pos + n + width < limit)
+            assert summary.tolist() == [[n, pos, can_draft, emitted[-1]]], case
+            if terminal:
+                # An accidental extra dispatch must not emit a second EOS or advance history.
+                run(decisions, slots, active, tokens, meta, ids, summary)
+                assert ids.tolist() == [[-1] * ROWS] and summary.tolist() == [[0, 0, 0, 0]]
+                assert meta.tolist() == [header] and tokens[0, 0].item() == eos
+
+
+def test_decode_acceptance():
+    """Run verified and replay specializations of the device acceptance code on CPU."""
+    from pypto.debug import torch_codegen
+
+    for replay in (False, True):
+        program = _accept_case.specialize(latency_replay=True) if replay else _accept_case.specialize()
+        functions = {}
+        exec(torch_codegen(program), functions)
+        _check_acceptance(functions["_accept_case"], replay)
+
+
+def test_target_token_source():
+    """Rank agreement alone cannot validate a replay prefix or a post-EOS continuation."""
+    import pytest
+
+    from .decode_fwd_lowlat import verify_accepted_tokens
+
+    decisions = torch.zeros(2, ROWS, SAMPLED_IDS_PAD, dtype=torch.int32)
+    decisions[:, :3, 0] = torch.tensor([305, 1, 77])
+    decisions[:, :3, 1] = 1
+    ids = decisions[:, :, 0].clone().unsqueeze(1)
+    counts = torch.full((2, 1), 2, dtype=torch.int32)
+    pending = torch.ones(2, 1, dtype=torch.int64)
+    outputs = dict(active_widths=torch.full_like(counts, ROWS), target_sampled_ids=decisions,
+                   accepted_ids=ids, accepted_counts=counts, last_sampled=pending)
+    verify_accepted_tokens(outputs)
+    counts.fill_(3)
+    pending.fill_(77)
+    with pytest.raises(ValueError, match="Target prefix"):
+        verify_accepted_tokens(outputs)
+    decisions[:, 0, 1] = -1
+    counts.fill_(1)
+    ids[:, 0, 0] = 128799
+    pending.fill_(128799)
+    with pytest.raises(ValueError, match="Target prefix"):
+        verify_accepted_tokens(outputs)
+    ids[:, 0, 0] = 305
+    with pytest.raises(ValueError, match="Target boundary"):
+        verify_accepted_tokens(outputs)
 
 
 def test_decode_publication():

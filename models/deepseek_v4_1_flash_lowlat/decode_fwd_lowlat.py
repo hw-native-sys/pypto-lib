@@ -37,7 +37,7 @@ from .config import (
     DRAFT_WEIGHT_BANK_SIZE,
     DSPARK_DRAFT_LAYERS,
     DSPARK_QUERY_WIDTH,
-    FIXED_ACCEPT,
+    REPLAY_TOKENS,
     FLASH,
     HAS_OUTER_CALENDAR_HASH,
     GREEDY_DECODE,
@@ -338,6 +338,7 @@ def decode_fwd_rank(
     confidences: pl.Out[pl.Tensor[[B_DYN, DSPARK_QUERY_WIDTH], pl.FP32]],
     committed: pl.Out[pl.Tensor[[DECODE_BATCH], pl.INT32]],
     rank: pl.Scalar[pl.INT32],
+    latency_replay: pl.constexpr = False,
 ):
     """Verify one rank's draft block and publish its next proposals."""
     local_x_hc = pl.create_tensor([PADDED_ROWS, HC_MULT, D], dtype=pl.FP32)
@@ -482,7 +483,7 @@ def decode_fwd_rank(
         num_sampled, last_sampled, anchor_ids, first_query_positions,
         local_target_hidden_padded, draft_table, draft_cos, draft_sin,
         context_slots, context_rope_cos, context_rope_sin, query_rope_cos, query_rope_sin,
-        markov_row_indices,
+        markov_row_indices, latency_replay,
     )
     decode_publish(
         local_x_hc, local_pre_mix, local_target_hidden_padded,
@@ -772,8 +773,9 @@ def decode_fwd_lowlat(
     draft_ids: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[B_DYN, DSPARK_QUERY_WIDTH], pl.INT32]]],
     confidences: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[B_DYN, DSPARK_QUERY_WIDTH], pl.FP32]]],
     committed: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[DECODE_BATCH], pl.INT32]]],
+    latency_replay: pl.constexpr = False,
 ):
-    """Run one complete recurrent DSpark L2 per rank."""
+    """Run verified DSpark decode unless explicitly specialized for a latency replay."""
     engram_kv_buf = pld.alloc_window_buffer([ENGRAM_WINDOW_ROWS, KV_OUT_LOCAL], dtype=pl.BF16)
     engram_signal_buf = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
     mesh_window_buf = pld.alloc_window_buffer([MESH_WINDOW_ROWS, D], dtype=pl.BF16)
@@ -842,7 +844,7 @@ def decode_fwd_lowlat(
             last_sampled[rank], anchor_ids[rank], first_query_positions[rank], context_slots[rank],
             context_rope_cos[rank], context_rope_sin[rank],
             query_rope_cos[rank], query_rope_sin[rank],
-            draft_head_hidden[rank], draft_ids[rank], confidences[rank], committed[rank], rank,
+            draft_head_hidden[rank], draft_ids[rank], confidences[rank], committed[rank], rank, latency_replay,
         )
 
 
@@ -945,7 +947,7 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, greedy
     }
     specs = {}
     for name, param in inspect.signature(entry._func).parameters.items():
-        if name in ("engram_scales", "engram_payload"):
+        if name in ("engram_scales", "engram_payload") or param.annotation is pl.constexpr:
             continue
         array = param.annotation
         ann = array.dtype
@@ -996,7 +998,32 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, greedy
     return [specs[name] for name in entry.param_names if name in specs]
 
 
-def verify_decode_state_outputs(outputs, active_requests=1, start_pos=2, *, greedy=False):
+def verify_accepted_tokens(outputs, active_requests=1):
+    """Check the emitted prefix against the target decisions before decoding any text."""
+    widths = outputs["active_widths"]
+    for rank in range(widths.shape[0]):
+        for request in range(active_requests):
+            width = int(widths[rank, request])
+            if not 0 <= width <= ROWS:
+                raise ValueError(f"Invalid active width {width} on rank {rank}, request {request}")
+            start = request * ROWS
+            decisions = outputs["target_sampled_ids"][rank, start:start + width, :2]
+            expected = []
+            for token, decision in decisions.tolist():
+                if not 0 <= token < VOCAB:
+                    raise ValueError(f"Invalid target token {token} on rank {rank}, request {request}")
+                expected.append(token)
+                if token == FLASH.eos_token_id or decision != 1:
+                    break
+            count = int(outputs["accepted_counts"][rank, request])
+            emitted = outputs["accepted_ids"][rank, request, :count].tolist()
+            if count != len(expected) or emitted != expected:
+                raise ValueError(f"Target prefix mismatch on rank {rank}, request {request}: {emitted} vs {expected}")
+            if expected and int(outputs["last_sampled"][rank, request]) != expected[-1]:
+                raise ValueError(f"Target boundary mismatch on rank {rank}, request {request}")
+
+
+def verify_decode_state_outputs(outputs, active_requests=1, start_pos=2, *, greedy=False, latency_replay=False):
     """Check the published state of each smoke-fixture request on every rank."""
     meta = outputs["state_meta"][:, :active_requests]
     tokens = outputs["state_tokens"][:, :active_requests]
@@ -1018,19 +1045,19 @@ def verify_decode_state_outputs(outputs, active_requests=1, start_pos=2, *, gree
         if not valid.all():
             raise ValueError(f"decode smoke failed for {field} at {valid.logical_not().nonzero().tolist()}")
     probs = meta[..., state_ops.STATE_PROPOSAL_START:].view(torch.float32).unflatten(-1, (DSPARK_QUERY_WIDTH, VOCAB))
-    if FIXED_ACCEPT:
-        torch.testing.assert_close(accepted, torch.full_like(accepted, FIXED_ACCEPT), rtol=0, atol=0)
-        ids = outputs["accepted_ids"][:, :active_requests, :FIXED_ACCEPT]
+    if latency_replay:
+        torch.testing.assert_close(accepted, torch.full_like(accepted, REPLAY_TOKENS), rtol=0, atol=0)
+        ids = outputs["accepted_ids"][:, :active_requests, :REPLAY_TOKENS]
         expected_ids = torch.zeros_like(ids)
         expected_ids[..., 1 if greedy else 0] = 1
         expected_ids[..., -1] = outputs["last_sampled"][:, :active_requests]
         torch.testing.assert_close(ids, expected_ids, rtol=0, atol=0)
     if greedy:
-        if not FIXED_ACCEPT:
+        if not latency_replay:
             torch.testing.assert_close(accepted, torch.full_like(accepted, 2), rtol=0, atol=0)
         sampled = outputs["last_sampled"][:, :active_requests]
         torch.testing.assert_close(sampled, torch.zeros_like(sampled), rtol=0, atol=0)
-        if not FIXED_ACCEPT and "accepted_ids" in outputs:
+        if not latency_replay and "accepted_ids" in outputs:
             accepted_ids = outputs["accepted_ids"][:, :active_requests, :2]
             torch.testing.assert_close(accepted_ids, torch.zeros_like(accepted_ids), rtol=0, atol=0)
         torch.testing.assert_close(drafts, torch.zeros_like(drafts), rtol=0, atol=0)
@@ -1084,7 +1111,7 @@ if __name__ == "__main__":
     parser.add_argument("--start-pos", type=int, default=2, help="committed prefix length in the fixture")
     parser.add_argument("--spec-tokens", type=int, choices=(5, 7), default=DSPARK_QUERY_WIDTH)
     parser.add_argument("--lowlat-fixed-five", action="store_true",
-                        help="TP8 latency replay only. Use seven proposals and commit five tokens per full step.")
+                        help="TP8 latency replay only. Force four proposals plus one sample, ignoring rejection and EOS.")
     parser.add_argument("--routed-layout", choices=("native", "nz"), default="native")
     parser.add_argument("--fuse-qb-topk", action="store_true", help="Run Q-B and full attention TopK in one mixed kernel")
     parser.add_argument("--tp", type=int, choices=(2, 4, 8), default=TP_SIZE)
@@ -1123,6 +1150,8 @@ if __name__ == "__main__":
     )
     decode_steps = sum(_resident_loop_sizes()) if _bench_enabled() else 1
     specs = build_tensor_specs(start_pos=args.start_pos, decode_steps=decode_steps, greedy=args.greedy)
+    if args.lowlat_fixed_five:
+        print("[DSPARK] Latency replay forces unverified proposals. Its output is unsuitable for generation.")
     verify_outputs = not args.compile_only and not _bench_enabled()
     if verify_outputs:
         inputs = {spec.name: spec for spec in specs}
@@ -1131,6 +1160,7 @@ if __name__ == "__main__":
         result = run(
             a5_default_runtime="host_build_graph",
             fn=decode_fwd_lowlat,
+            constexpr={"latency_replay": args.lowlat_fixed_five},
             specs=specs,
             golden_fn=None,
             return_tensors=verify_outputs,
@@ -1148,6 +1178,8 @@ if __name__ == "__main__":
             raise RuntimeError("Decode smoke output readback is missing")
         if "accepted_ids" not in result.tensors:
             raise RuntimeError("Decode smoke accepted_ids readback is missing")
+        if not args.lowlat_fixed_five:
+            verify_accepted_tokens(result.tensors)
         # The new anchor has not yet been processed by the target.
         counts = result.tensors["accepted_counts"]
         history = result.tensors["state_meta"][..., STATE_ENGRAM_HISTORY_START:state_ops.STATE_META_WIDTH]
@@ -1156,5 +1188,7 @@ if __name__ == "__main__":
             tail = query[rank, 0, :count].flip(0)[:state_ops.STATE_ENGRAM_HISTORY_WIDTH]
             expected[:tail.numel()] = tail
             torch.testing.assert_close(history[rank, 0], expected, rtol=0, atol=0)
-        verify_decode_state_outputs(result.tensors, start_pos=args.start_pos, greedy=args.greedy)
+        verify_decode_state_outputs(
+            result.tensors, start_pos=args.start_pos, greedy=args.greedy, latency_replay=args.lowlat_fixed_five,
+        )
         print("[DSPARK] Recurrent state and draft publication checks passed.", flush=True)

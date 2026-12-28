@@ -36,6 +36,7 @@ class DeepSeekV41Config:
 
     name: str
     vocab_size: int
+    eos_token_id: int
     hidden_size: int
     moe_intermediate_size: int
     num_hidden_layers: int
@@ -184,6 +185,7 @@ class DeepSeekV41Config:
 FLASH = DeepSeekV41Config(
     name="deepseek_v4_1_flash",
     vocab_size=129280,
+    eos_token_id=1,
     hidden_size=5120,
     moe_intermediate_size=2304,
     num_hidden_layers=40,
@@ -258,10 +260,11 @@ _parser.add_argument("--lowlat-fixed-five", action="store_true")
 _options = _parser.parse_known_args()[0]
 
 DECODE_BATCH = 1
-FIXED_ACCEPT = 5 if _options.lowlat_fixed_five else 0
-if FIXED_ACCEPT and _options.spec_tokens == 5:
+# The CLI replay flag selects a width. Only the benchmark entry opts into forced acceptance.
+REPLAY_TOKENS = 5
+if _options.lowlat_fixed_five and _options.spec_tokens == 5:
     _parser.error("--lowlat-fixed-five requires seven proposals")
-DSPARK_SPEC_TOKENS = 7 if FIXED_ACCEPT else (_options.spec_tokens or 5)
+DSPARK_SPEC_TOKENS = 7 if _options.lowlat_fixed_five else (_options.spec_tokens or 5)
 # Include the selected width in the external kernel fingerprint.
 DSPARK_INCLUDE_DIR = Path(__file__).parent / "kernels" / f"k{DSPARK_SPEC_TOKENS}"
 DECODE_SEQ = DSPARK_SPEC_TOKENS + 1
