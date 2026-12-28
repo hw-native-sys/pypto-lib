@@ -18,10 +18,11 @@ from typing import NamedTuple
 if __name__ == "__main__":
     os.environ.setdefault("TASK_QUEUE_ENABLE", "0")
 
+import pypto.language as pl
 import torch
 import torch.nn.functional as F
 
-from golden import validate_golden
+from golden import ScalarSpec, TensorSpec, ratio_allclose, run, validate_golden
 from models.Kimi.config import DIM, HEADS, MAX_REQUESTS_PER_RANK, P, TP, WIDTH
 from models.Kimi.utils import (
     Kernels,
@@ -36,6 +37,94 @@ from models.Kimi.utils import (
 STEPS = 1 + 7  # Current token and DSpark's next_n=7 proposals.
 NORM_EPS = 1e-6  # Default in the main model configuration.
 BF = torch.bfloat16
+
+_EXTERN = Path(__file__).parent / "decode" / "extern.cpp"
+
+
+@pl.jit.extern(
+    core_type="mixed",
+    aic_source=_EXTERN,
+    aiv_source=_EXTERN,
+    include_dirs=(_EXTERN.parent,),
+    dual_aiv_dispatch=True,
+)
+def _verify_task(
+    x: pl.Tensor,
+    wqkv: pl.Tensor,
+    wa: pl.Tensor,
+    wb: pl.Tensor,
+    wbeta: pl.Tensor,
+    wg: pl.Tensor,
+    norm: pl.Tensor,
+    wo: pl.Tensor,
+    filter: pl.Tensor,
+    ids: pl.Tensor,
+    counts: pl.Tensor,
+    a_log: pl.Tensor,
+    bias: pl.Tensor,
+    pool: pl.InOut[pl.Tensor],
+    state: pl.InOut[pl.Tensor],
+    u: pl.Out[pl.Tensor],
+    k: pl.Out[pl.Tensor],
+    decay: pl.Out[pl.Tensor],
+    out: pl.Out[pl.Tensor],
+    scratch: pl.Out[pl.Tensor],
+    eps: pl.Scalar[pl.FP32],
+): ...
+
+
+@pl.jit
+def verify_program(
+    x: pl.Tensor,
+    wqkv: pl.Tensor,
+    wa: pl.Tensor,
+    wb: pl.Tensor,
+    wbeta: pl.Tensor,
+    wg: pl.Tensor,
+    norm: pl.Tensor,
+    wo: pl.Tensor,
+    filter: pl.Tensor,
+    ids: pl.Tensor,
+    counts: pl.Tensor,
+    a_log: pl.Tensor,
+    bias: pl.Tensor,
+    pool: pl.InOut[pl.Tensor],
+    state: pl.InOut[pl.Tensor],
+    u: pl.Out[pl.Tensor],
+    k: pl.Out[pl.Tensor],
+    decay: pl.Out[pl.Tensor],
+    out: pl.Out[pl.Tensor],
+    eps: pl.Scalar[pl.FP32],
+    scratch_size: pl.constexpr,
+):
+    # Every specialization has one fixed task. Its barriers need all workers together.
+    pl.system.set_outer_calendar_hash(0)
+    scratch = pl.create_tensor([scratch_size], dtype=pl.BF16)
+    workers = pl.system.available_cluster_count()
+    with pl.spmd(workers, sync_start=True, name_hint="mega_kda_verify"):
+        _verify_task(
+            x,
+            wqkv,
+            wa,
+            wb,
+            wbeta,
+            wg,
+            norm,
+            wo,
+            filter,
+            ids,
+            counts,
+            a_log,
+            bias,
+            pool,
+            state,
+            u,
+            k,
+            decay,
+            out,
+            scratch,
+            eps,
+        )
 
 
 def scratch_shape(batch):
@@ -59,14 +148,27 @@ class Replay(NamedTuple):
     decay: torch.Tensor
 
 
-def check_records(kernels, state, replay):
+def check_records(device, state, replay):
     batch = state.size(0)
     if batch % TP or not TP <= batch <= TP * MAX_REQUESTS_PER_RANK:
         raise ValueError("Expected 1 to 32 requests per TP16 rank")
-    check(state, (batch, HEADS, DIM, DIM), torch.float32, kernels.device)
+    check(state, (batch, HEADS, DIM, DIM), torch.float32, device)
     for t, dt in zip(replay, (torch.float16, torch.float16, torch.float32), strict=True):
-        check(t, (batch, STEPS, HEADS, DIM), dt, kernels.device)
+        check(t, (batch, STEPS, HEADS, DIM), dt, device)
     return batch
+
+
+def check_inputs(device, x, w, pool, state, replay, indices, conv_accepted, lower_bound, norm_eps):
+    batch = check_records(device, state, replay)
+    check(x, (batch, STEPS, WIDTH), BF, device)
+    check(pool, (batch + 1, STEPS + 2, 3 * P), BF, device)
+    for t in (indices, conv_accepted):
+        check(t, (batch,), torch.int32, device)
+    check_weights(w, device)
+    norm_eps = ct.c_float(norm_eps).value
+    if not -5 <= lower_bound <= 0 or not 0 < norm_eps < float("inf"):
+        raise ValueError("Invalid decay lower bound or normalization epsilon")
+    return batch, norm_eps
 
 
 def verify(
@@ -90,16 +192,10 @@ def verify(
     Conv counts (0..8) select history independently of the Commit counts.
     """
     device = kernels.device
-    batch = check_records(kernels, state, replay)
-    check(x, (batch, STEPS, WIDTH), BF, device)
-    check(pool, (batch + 1, STEPS + 2, 3 * P), BF, device)
+    batch, norm_eps = check_inputs(
+        device, x, w, pool, state, replay, indices, conv_accepted, lower_bound, norm_eps
+    )
     check(scratch, scratch_shape(batch), BF, device)
-    for t in (indices, conv_accepted):
-        check(t, (batch,), torch.int32, device)
-    check_weights(w, device)
-    norm_eps = ct.c_float(norm_eps).value
-    if not -5 <= lower_bound <= 0 or not 0 < norm_eps < float("inf"):
-        raise ValueError("Invalid decay lower bound or normalization epsilon")
     out = torch.empty_like(x)
     tensors = [x, *w[:8], pool, state, *replay, indices, conv_accepted, w.log_a, w.bias, out, scratch]
     kernels.launch("mega", tensors, ct.c_float(lower_bound), ct.c_float(norm_eps), batch // TP)
@@ -188,7 +284,7 @@ def fixture(seed, requests, scenario="verify", norm_eps=NORM_EPS):
     )
 
 
-def validate(kernels, case):
+def run_case(kernels, case):
     batch = case["state"].size(0)
     device = kernels.device
     weights = Weights(*(x.to(device) for x in case["weights"]))
@@ -208,26 +304,118 @@ def validate(kernels, case):
         scratch,
         norm_eps=case.get("norm_eps", 1e-5),
     )
-    validate_golden({"checkpoint": state}, {"checkpoint": case["state"]}, atol=0, rtol=0)
-    validate_golden({"out": out}, {"out": case["out"]}, atol=5e-5, rtol=0.005)
-    expected = Replay(*case["records"])
-    validate_golden({"u": replay.u.cpu().float()}, {"u": expected.u.float()}, atol=1e-5, rtol=0.005)
+    return dict(
+        out=out.cpu(), pool=pool.cpu(), state=state.cpu(), **{k: t.cpu() for k, t in replay._asdict().items()}
+    )
+
+
+def check_slots(case, pool):
+    batch = case["state"].size(0)
+    untouched = sorted(set(range(batch + 1)) - (set(case["slots"].tolist()) - {0}))
+    torch.testing.assert_close(pool[untouched], case["pool"][untouched], rtol=0, atol=0)
+
+
+def tolerances():
+    return {
+        "out": ratio_allclose(atol=5e-5, max_error_ratio=0),
+        "u": ratio_allclose(atol=1e-5, max_error_ratio=0),
+        "state": ratio_allclose(atol=0, rtol=0, max_error_ratio=0),
+    }
+
+
+def expected_outputs(case):
+    records = Replay(*case["records"])
+    return dict(pool=case["cache"], state=case["state"], out=case["out"], **records._asdict())
+
+
+def check_result(case, actual):
+    expected = expected_outputs(case)
     validate_golden(
-        {"conv": pool, "k": replay.k, "decay": replay.decay},
-        {"conv": case["cache"], "k": expected.k, "decay": expected.decay},
+        {k: actual[k] for k in expected}, expected, atol=0.005, rtol=0.005, compare_fn=tolerances()
+    )
+    check_slots(case, actual["pool"])
+
+
+def validate(kernels, case):
+    check_result(case, run_case(kernels, case))
+
+
+def run_golden(case, options):
+    """Submit one mixed task through the repository's prepare/dispatch boundary."""
+    weights = Weights(*case["weights"])
+    batch, eps = check_inputs(
+        torch.device("cpu"),
+        case["x"],
+        weights,
+        case["pool"],
+        case["state"],
+        Replay(*case["records"]),
+        case["slots"],
+        case["counts"],
+        -5.0,
+        case.get("norm_eps", 1e-5),
+    )
+    values = dict(
+        x=case["x"],
+        wqkv=weights.qkv,
+        wa=weights.decay_a,
+        wb=weights.decay_b,
+        wbeta=weights.beta,
+        wg=weights.gate,
+        norm=weights.norm,
+        wo=weights.output,
+        filter=weights.conv,
+        ids=case["slots"],
+        counts=case["counts"],
+        a_log=weights.log_a,
+        bias=weights.bias,
+        pool=case["pool"],
+        state=case["state"],
+    )
+    specs = [
+        TensorSpec(name, list(t.shape), t.dtype, init_value=t.clone() if name in ("pool", "state") else t)
+        for name, t in values.items()
+    ]
+    for name, t in Replay(*case["records"])._asdict().items():
+        specs.append(TensorSpec(name, list(t.shape), t.dtype))
+    specs.append(TensorSpec("out", list(case["x"].shape), BF))
+    specs.append(ScalarSpec("eps", torch.float32, eps))
+
+    def golden(tensors):
+        for name, value in expected_outputs(case).items():
+            tensors[name].copy_(value)
+
+    rows, width = scratch_shape(batch)
+    result = run(
+        fn=verify_program,
+        specs=specs,
+        golden_fn=golden,
+        compare_fn=tolerances(),
         atol=0.005,
         rtol=0.005,
+        constexpr={"scratch_size": rows * width},
+        config=dict(backend_type="a5", execution_mode=False, device_id=options.device or 0),
+        a5_default_runtime="host_build_graph",
+        return_tensors=True,
+        compile_only=options.compile_only,
+        runtime_dir=options.runtime_dir,
     )
-    untouched = sorted(set(range(batch + 1)) - (set(case["slots"].tolist()) - {0}))
-    torch.testing.assert_close(pool.cpu()[untouched], case["pool"][untouched], rtol=0, atol=0)
+    if not result.passed:
+        raise RuntimeError(result.error)
+    if not options.compile_only:
+        check_slots(case, result.tensors["pool"])
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--compile-only", action="store_true")
     modes.add_argument("--save-data", type=Path)
     modes.add_argument("--device", "-d", type=int)
     modes.add_argument("--sim", action="store_true")
+    modes.add_argument("--check-result", type=Path)
+    parser.add_argument("--runtime-dir")
+    parser.add_argument("--save-result", type=Path)
     parser.add_argument("--golden-data", type=Path)
     parser.add_argument("--platform", "-p", choices=("a5",), default="a5")
     parser.add_argument("--library", type=Path)
@@ -236,6 +424,14 @@ if __name__ == "__main__":
     parser.add_argument("--norm-eps", type=float)
     parser.add_argument("--requests-per-rank", type=int, choices=range(1, MAX_REQUESTS_PER_RANK + 1))
     args = parser.parse_args()
+    if args.library and not (args.device is not None or args.sim):
+        parser.error("--library requires --device or --sim")
+    if args.check_result and not args.golden_data:
+        parser.error("--check-result requires --golden-data")
+    if args.save_result and (args.device is None or not args.library):
+        parser.error("--save-result requires --device and --library")
+    if args.runtime_dir and (args.device is None or args.library):
+        parser.error("--runtime-dir requires --device without --library")
     if args.save_data and args.golden_data:
         parser.error("--save-data and --golden-data are mutually exclusive")
     if args.golden_data and (args.scenario or args.norm_eps is not None):
@@ -252,7 +448,6 @@ if __name__ == "__main__":
         args.save_data.parent.mkdir(parents=True, exist_ok=True)
         torch.save(generate(), args.save_data)
     else:
-        kernels = Kernels(validation_library("decode", args.library), args.device)
         case = (
             torch.load(args.golden_data, weights_only=True, map_location="cpu", mmap=True)
             if args.golden_data
@@ -260,4 +455,15 @@ if __name__ == "__main__":
         )
         if args.requests_per_rank and case["x"].size(0) != args.requests_per_rank * TP:
             parser.error("Saved batch and --requests-per-rank differ")
-        validate(kernels, case)
+        if args.check_result:
+            result = torch.load(args.check_result, weights_only=True, map_location="cpu", mmap=True)
+            check_result(case, result)
+        elif args.library or args.sim:
+            kernels = Kernels(validation_library("decode", args.library), args.device)
+            if args.save_result:
+                args.save_result.parent.mkdir(parents=True, exist_ok=True)
+                torch.save(run_case(kernels, case), args.save_result)
+            else:
+                validate(kernels, case)
+        else:
+            run_golden(case, args)
