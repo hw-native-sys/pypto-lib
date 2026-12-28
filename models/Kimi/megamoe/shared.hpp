@@ -11,14 +11,11 @@
 #include "quant.hpp"
 #include "routing.hpp"
 
-namespace k31 {
-constexpr int Width = 7168;
-constexpr int LocalRows = 400;
-constexpr int Shard = 768;
+namespace kimi_moe {
 constexpr int Latent = Hidden;
 constexpr int Ranks = World;
 constexpr int TP = 8;
-constexpr int ReturnThreshold = Ranks == 2 ? 32 : Ranks == 4 ? 64 : 112;
+constexpr int ReturnThreshold = Flash ? 152 : Ranks == 2 ? 32 : Ranks == 4 ? 64 : 112;
 using Feature = __gm__ BF *;
 
 // The return slab is live first as the TP gather, then the TP scatter,
@@ -28,7 +25,7 @@ __aicore__ inline Data shared_window(__gm__ uint64_t *ctx, int peer, int t) {
 }
 
 // AIV1 consumes the same wave readiness flags that Cube issues.
-constexpr bool ShortTail = Ranks == 8;
+constexpr bool ShortTail = !Flash && Ranks == 8;
 __aicore__ inline int wave_end(int first) {
     return first + (ShortTail && first >= 24 ? 2 : ExpertsPerWave);
 }
@@ -59,7 +56,7 @@ __aicore__ inline void return_experts(__gm__ uint64_t *ctx, Feature data, __gm__
                 size += ld_dev((__gm__ uint64_t *)(counts + i), 0);
             wait_intra_block(PIPE_S, wave_flag(e));
             order<PIPE_S, PIPE_MTE2>();
-            return_range<ShortTail>(ctx, (Data)(data + first * Latent), origin + first,
+            return_range<Ranks == 8>(ctx, (Data)(data + first * Latent), origin + first,
                                     rank, slots, size, core, cores);
             first += size;
         }
@@ -68,8 +65,9 @@ __aicore__ inline void return_experts(__gm__ uint64_t *ctx, Feature data, __gm__
 
 __aicore__ inline void pack_input(Feature x, Data q, int rows, int lane, int workers) {
     constexpr int Channels = 1024;
-    constexpr int Parts = Width / Channels;
-    for (int job = lane; job < rows * Parts; job += workers) {
+    // Four Flash rows contain exactly seventeen full channel tiles.
+    int count = Flash ? rows * Width / Channels : rows * (Width / Channels);
+    for (int job = lane; job < count; job += workers) {
         int side = (job / workers) & 1;
         auto event = static_cast<event_t>(side);
         auto src = reinterpret_cast<__ubuf__ BF *>(side * 16384);
@@ -85,18 +83,18 @@ __aicore__ inline void pack_input(Feature x, Data q, int rows, int lane, int wor
         wait_flag(PIPE_V, PIPE_MTE3, event);
         write_rows(q + job * Channels, data, 1, Channels, 0);
         write_rows(q + rows * Width + job * (Channels / 32), (Buffer)codes, 1, Channels / 32, 0);
-        if (job + 2 * workers < rows * Parts)
+        if (job + 2 * workers < count)
             set_flag(PIPE_MTE3, PIPE_MTE2, event);
     }
 }
 
 // Slot 0 is local. Each other virtual TP8 slot visits a physical peer
 // cyclically. Scatter reverses that permutation without mixing tokens.
-template <bool Scatter, bool Early = false>
+template <bool Scatter, bool Early = false, bool MX = true>
 __aicore__ inline void exchange(__gm__ uint64_t *ctx, Data x, int rank, int rows, int lane, int workers,
                                 int begin, int span, int first) {
     static_assert(!Early || !Scatter);
-    constexpr int BytesPerRow = Scatter ? Width * 2 : Width;
+    constexpr int BytesPerRow = Scatter || !MX ? Width * 2 : Width;
     constexpr int ScaleBytes = Width / 32;
     int scale_base = TP * (Early ? first : rows) * Width;
     constexpr int Depth = 4;
@@ -118,12 +116,12 @@ __aicore__ inline void exchange(__gm__ uint64_t *ctx, Data x, int rank, int rows
         if (job >= Depth * workers)
             wait_flag(PIPE_MTE3, PIPE_MTE2, ev);
         read_rows(tile, x + (Scatter ? packed : token) * BytesPerRow, 1, BytesPerRow, 0);
-        if constexpr (!Scatter)
+        if constexpr (!Scatter && MX)
             read_rows(tile + Width, x + rows * Width + token * ScaleBytes, 1, ScaleBytes, 0);
         set_flag(PIPE_MTE2, PIPE_MTE3, ev);
         wait_flag(PIPE_MTE2, PIPE_MTE3, ev);
         write_rows(dest + (Scatter ? index : packed) * BytesPerRow, tile, 1, BytesPerRow, 0);
-        if constexpr (!Scatter)
+        if constexpr (!Scatter && MX)
             write_rows(dest + scale_base + packed * ScaleBytes, tile + Width, 1, ScaleBytes, 0);
         if (job + Depth * workers < TP * span)
             set_flag(PIPE_MTE3, PIPE_MTE2, ev);
@@ -163,7 +161,7 @@ __aicore__ inline void sum_shared(__ubuf__ BF *x, __ubuf__ BF *out) {
 // short-input return path. The buffer occupies 128 KiB below the LUT.
 __aicore__ inline void pull_reduce(__gm__ uint64_t *ctx, Feature out, int rank, int rows,
                                     int lane, int workers, int first) {
-    constexpr int Part = 1792;
+    constexpr int Part = Width / 4;
     constexpr int Depth = 4;
     static_assert(Depth * 32768 <= Lut);
     static_assert(Width % Part == 0 && (TP + 1) * Part * 2 <= 32768);
@@ -197,7 +195,7 @@ __aicore__ inline void pull_reduce(__gm__ uint64_t *ctx, Feature out, int rank, 
 }
 
 __aicore__ inline void reduce_shared(Data partial, Feature out, int rows, int lane, int workers) {
-    constexpr int Part = 896;
+    constexpr int Part = Flash ? Width / 4 : Width / 8;
     static_assert(Width % Part == 0 && (TP + 1) * Part * 2 <= 32768);
     int count = rows * (Width / Part);
     for (int job = lane; job < count; job += workers) {
@@ -220,7 +218,8 @@ __aicore__ inline void reduce_shared(Data partial, Feature out, int rows, int la
 
 // Four independent FP32 partials have a fixed final reduction tree.
 // Preserve the BF16 normalization boundary before the MX round.
-__aicore__ inline void rms(__ubuf__ BF *x, __ubuf__ BF *gamma, __ubuf__ BF *out, float eps) {
+template <typename Gamma>
+__aicore__ inline void rms(__ubuf__ BF *x, __ubuf__ Gamma *gamma, __ubuf__ BF *out, float eps) {
     __VEC_SCOPE__ {
         mem_bar(VST_VLD);
         auto all = pset_b32(PAT_ALL);
@@ -253,9 +252,13 @@ __aicore__ inline void rms(__ubuf__ BF *x, __ubuf__ BF *gamma, __ubuf__ BF *out,
             vector_bf16 a, b, c;
             vector_f32 v, w;
             vlds(a, x, j * 64, UNPK_B16);
-            vlds(b, gamma, j * 64, UNPK_B16);
             vcvt(v, a, all, PART_EVEN);
-            vcvt(w, b, all, PART_EVEN);
+            if constexpr (sizeof(Gamma) == 4) {
+                vlds(w, gamma, j * 64, NORM);
+            } else {
+                vlds(b, gamma, j * 64, UNPK_B16);
+                vcvt(w, b, all, PART_EVEN);
+            }
             vmul(v, v, inv, all, MODE_ZEROING);
             vmul(v, v, w, all, MODE_ZEROING);
             vcvt(c, v, all, ROUND_R, RS_DISABLE, PART_EVEN);
@@ -284,7 +287,7 @@ __aicore__ inline void add(__ubuf__ BF *x, __ubuf__ BF *y) {
 
 __aicore__ inline void merge(Feature x, Feature out, int rows, int lane, int workers) {
     constexpr int Part = 1024;
-    int count = rows * (Width / Part);
+    int count = Flash ? rows * Width / Part : rows * (Width / Part);
     for (int job = lane; job < count; job += workers) {
         int side = (job / workers) & 1;
         auto ev = static_cast<event_t>(side);
@@ -306,15 +309,16 @@ __aicore__ inline void merge(Feature x, Feature out, int rows, int lane, int wor
 
 // Read both halves in one contiguous transfer. Reuse the retired
 // Top-16 scratch for the normalized row and its compact MX packet.
-__aicore__ inline void fold_norm(__gm__ uint64_t *ctx, __gm__ float *prob, __gm__ BF *gamma, Data dst,
+template <bool MX = true, typename Gamma>
+__aicore__ inline void fold_norm(__gm__ uint64_t *ctx, __gm__ float *prob, __gm__ Gamma *gamma, Data dst,
                                   int rank, int rows, float eps, int lane, int workers) {
     constexpr int Half = Latent / 2;
     constexpr int Bank = ((Top + 1) * Latent * 2 + Top * 4 + 1023) & ~1023;
-    static_assert(2 * Bank + Latent * sizeof(BF) <= 248 * 1024);
-    auto g = reinterpret_cast<__ubuf__ BF *>(2 * Bank);
+    static_assert(2 * Bank + Latent * sizeof(Gamma) <= 248 * 1024);
+    auto g = reinterpret_cast<__ubuf__ Gamma *>(2 * Bank);
     auto parts = shared_window(ctx, rank, rows);
     if (lane < rows)
-        read_rows((Buffer)g, (Bytes)gamma, 1, Latent * sizeof(BF), 0);
+        read_rows((Buffer)g, (Bytes)gamma, 1, Latent * sizeof(Gamma), 0);
     for (int r = lane; r < rows; r += workers) {
         auto tile = reinterpret_cast<__ubuf__ BF *>(((r / workers) & 1) * Bank);
         auto result = tile + Top * Latent;
@@ -331,14 +335,19 @@ __aicore__ inline void fold_norm(__gm__ uint64_t *ctx, __gm__ float *prob, __gm_
         weighted<Half, Latent>(tile, weights, result);
         weighted<Half, Latent>(tile + Half, weights, result + Half);
         rms(result, g, tile, eps);
-        pack<Latent, true>(tile, data, codes);
+        if constexpr (MX)
+            pack<Latent, true>(tile, data, codes);
         set_flag(PIPE_V, PIPE_MTE3, ev);
         wait_flag(PIPE_V, PIPE_MTE3, ev);
-        write_rows(dst + r * Latent, data, 1, Latent, 0);
-        write_rows(dst + rows * Latent + r * (Latent / 32), (Buffer)codes, 1, Latent / 32, 0);
+        if constexpr (MX) {
+            write_rows(dst + r * Latent, data, 1, Latent, 0);
+            write_rows(dst + rows * Latent + r * (Latent / 32), (Buffer)codes, 1, Latent / 32, 0);
+        } else {
+            write_rows(dst + r * Latent * 2, (Buffer)tile, 1, Latent * 2, 0);
+        }
         if (r + 2 * workers < rows)
             set_flag(PIPE_MTE3, PIPE_MTE2, ev);
     }
 }
 #endif
-} // namespace k31
+} // namespace kimi_moe

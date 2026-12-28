@@ -8,15 +8,17 @@
 // -----------------------------------------------------------------------------------------------------------
 #pragma once
 #include <cstdint>
+#include "shape.hpp"
 
-namespace k31 {
+namespace kimi_moe {
 using Data = __gm__ uint8_t *;
 using Local = __ubuf__ uint8_t *;
 using L1 = __cbuf__ uint8_t *;
 using BF = bfloat16_t;
-// A group of four experts has enough columns to cover all Cube cores.
+// Each wave has enough columns to cover all Cube cores.
 // The final group can contain experts with no live rows.
-constexpr int ExpertsPerWave = 4;
+constexpr int ExpertsPerWave = Flash ? 9 : 4;
+static_assert(Experts % ExpertsPerWave == 0);
 
 constexpr int TileK = 256;
 constexpr int Banks = 4;
@@ -24,19 +26,19 @@ constexpr int Banks = 4;
 // Each core cycles over four B and four A pages. The short-input path
 // expands adjacent 128-column weight panels in parallel and reads A once.
 // For tall groups use the extra L1 space for M, including the frequent
-// 257..288-row case. Each projection uses the same packed checkpoint.
+// 257..272-row case. Each projection uses the same packed checkpoint.
 template <int TileN>
 struct Panel {
     static_assert(TileN == 128 || TileN == 256);
-    static constexpr int TileM = TileN == 256 ? 128 : 288;
+    static constexpr int TileM = TileN == 256 ? 128 : Flash ? 272 : 288;
     static constexpr int WeightBytes = TileN * TileK;
     static constexpr int L1Input = Banks * WeightBytes;
     static constexpr int L1Scales = L1Input + Banks * TileM * TileK;
     static constexpr int ScalePitch = 32768;
     static constexpr int ScalePage = ScalePitch + TileN * 128;
     static_assert(L1Scales + 2 * ScalePage <= 512 * 1024);
-    static_assert(TileM * 3584 / 32 <= ScalePitch);
-    static_assert(TileN * 3584 / 32 <= ScalePage - ScalePitch);
+    static_assert(TileM * Hidden / 32 <= ScalePitch);
+    static_assert(TileN * Hidden / 32 <= ScalePage - ScalePitch);
 };
 
 template <pipe_t A, pipe_t B> __aicore__ inline void sync(int flag) {
@@ -329,7 +331,7 @@ __aicore__ inline void grouped(Data x, Data xs, Data w, Data ws, __gm__ BF *y, _
 #else
     // Every GMM2 producer also served GMM1. The 512-byte table is
     // above the SiTU scratch buffers and stays live across both calls.
-    if constexpr (K == 3584) {
+    if constexpr (K == Hidden && N == 2 * FFN) {
         init_table(reinterpret_cast<Local>(Lut));
         pipe_barrier(PIPE_ALL);
     }
@@ -381,4 +383,4 @@ __aicore__ inline void grouped(Data x, Data xs, Data w, Data ws, __gm__ BF *y, _
     }
     drain(sequence);
 }
-}  // namespace k31
+}  // namespace kimi_moe

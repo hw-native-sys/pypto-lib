@@ -9,36 +9,35 @@
 #pragma once
 #include "shared.hpp"
 
-namespace k31 {
+namespace kimi_moe {
 // GMM1 and GMM2 have independent Cubes, each paired with an AIV0 weight producer.
 // GMM1 hands its Gate/Up pair to AIV1 through UB. GMM2 AIV1s own both exchanges.
-constexpr int PipelineRows = Ranks == 2 ? 64 : Ranks == 4 ? 128 : 144;
+constexpr int PipelineRows = Flash ? 224 : Ranks == 2 ? 64 : Ranks == 4 ? 128 : 144;
 constexpr int DownWorkers = 11;
-constexpr int FFN = 3072;
 constexpr int TileCols = 128;
 constexpr int RowsPerTile = Panel<TileCols>::TileM;
 constexpr int GatePanels = FFN / TileCols;
 constexpr int DownPanels = Latent / TileCols;
 
-// Absorb the longer TP8 read phase on the folded four-rank topology.
-constexpr int RingSlots = Ranks == 4 ? 16 : 8;
+// Allow extra tiles for the longer TP read and EP return phases.
+constexpr int RingSlots = Flash || Ranks == 4 ? 16 : 8;
 constexpr int RingRows = RowsPerTile * RingSlots;
 constexpr int RingElements = RingRows * (Latent + FFN / 2 + FFN / 64);
 // Each expert can contribute at most one partially occupied M tile.
 constexpr int MaxTiles = (Ranks * Slots + RowsPerTile - 1) / RowsPerTile + Experts - 1;
 constexpr int OutputReady = GatePanels + DownPanels;
 // The pipeline uses at least two Cube pairs. Reuse the now retired route histograms.
-constexpr int ProgressLines = 8;
+constexpr int ProgressLines = Flash ? 16 : 8;
 constexpr int WordsPerLine = kimi_pair::Line / sizeof(uint32_t);
 constexpr int ProgressWords = ProgressLines * WordsPerLine;
 static_assert(MaxTiles <= (WordsPerLine - 2) * ProgressLines);
 static_assert(ProgressWords <= 4 * Histogram);
 static_assert(RingElements >= LocalRows * (Latent + Width));
 // The one-tile FIX lag cannot hold up the next input or output slot.
-static_assert(RingSlots >= 2 && DownPanels >= DownWorkers);
+static_assert(RingSlots >= 2 && DownPanels >= (Flash ? 13 : DownWorkers));
 
-// Each M tile has a fresh counter. The 24 activation panels retire before
-// the 28 down panels, then each sender releases its share of the output.
+// Each M tile has a fresh counter. The activation panels retire before
+// the down panels, then each sender releases its share of the output.
 using Progress = __gm__ uint32_t *;
 
 #ifdef __DAV_VEC__
@@ -87,7 +86,7 @@ template <bool Split> __aicore__ inline void activate_pair(Data dst, Data scale,
 
 __aicore__ inline void send_tiles(__gm__ uint64_t *ctx, Feature y, __gm__ int *origin, __gm__ int64_t *counts,
                                   Progress ready, int rank, int slots, int lane, int workers) {
-    constexpr bool Stream = Ranks != 8;
+    constexpr bool Stream = Flash || Ranks != 8;
     int row = 0, tile = 0, issued = 0;
     for (int expert = 0; expert < Experts; ++expert) {
         int rows = ld_dev((__gm__ uint64_t *)(counts + expert), 0);
@@ -216,7 +215,9 @@ __aicore__ inline void pipeline_experts(__gm__ uint64_t *ctx, Data x, Data xs, D
                                         Data ds, Feature scratch, Feature out, __gm__ int *origin,
                                         __gm__ int64_t *counts, Progress ready, int rank, int tokens, int head,
                                         int split, int core, int cores, int next) {
-    int senders = partition(cores, DownWorkers);
+    // More Flash rows need additional Down pairs to drain the EP returns.
+    int down_workers = Flash ? (tokens < 304 ? 11 : tokens < 416 ? 12 : 13) : DownWorkers;
+    int senders = partition(cores, down_workers);
     int producers = cores - senders;
     auto q = reinterpret_cast<Data>(scratch + RingRows * Latent);
     auto qs = q + RingRows * FFN;
@@ -252,4 +253,4 @@ __aicore__ inline void pipeline_experts(__gm__ uint64_t *ctx, Data x, Data xs, D
         expert_tiles<false>(q, qs, down, ds, q, qs, scratch, counts, ready, id, senders, split);
     }
 }
-} // namespace k31
+} // namespace kimi_moe

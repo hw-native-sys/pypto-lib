@@ -10,11 +10,11 @@
 #include "pipeline.hpp"
 #include "router.hpp"
 
-namespace k31 {
+namespace kimi_moe {
 __aicore__ inline int block_rows(int remaining, int limit) {
     return remaining > limit ? LocalRows : remaining;
 }
-} // namespace k31
+} // namespace kimi_moe
 
 // A null router selects the precomputed route entry. Both entries
 // execute the same shared and routed projections and the same merge.
@@ -27,7 +27,7 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_megamoe(
     __gm__ uint8_t *expanded, __gm__ uint8_t *factors, __gm__ int *origin, __gm__ int *histograms,
     __gm__ int64_t *counts, __gm__ bfloat16_t *intermediate, __gm__ bfloat16_t *output,
     int rank, int length, int split, float eps, __gm__ bfloat16_t *router, __gm__ float *bias, int limit) {
-    using namespace k31;
+    using namespace kimi_moe;
     constexpr int D = Latent, FF = FFN;
     constexpr int FirstGather = 160;
     int core = get_block_idx(), cores = get_block_num();
@@ -281,7 +281,7 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_megamoe(
 
 // BF16 elements for the largest live scratch layout, including a short final block.
 extern "C" int megamoe_workspace(int length, int cores, int limit) {
-    using namespace k31;
+    using namespace kimi_moe;
     int elements = 0;
     for (int begin = 0; begin < length;) {
         int rows = length - begin > limit ? LocalRows : length - begin;

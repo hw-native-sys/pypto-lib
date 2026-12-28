@@ -15,7 +15,7 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_routed(
     __gm__ uint8_t *q, __gm__ uint8_t *qs, __gm__ uint8_t *expanded, __gm__ uint8_t *factors,
     __gm__ int *origin, __gm__ int *histograms, __gm__ int64_t *counts, __gm__ bfloat16_t *intermediate,
     __gm__ bfloat16_t *out, int rank, int tokens, int split) {
-    using namespace k31;
+    using namespace kimi_moe;
     int core = get_block_idx(), cores = get_block_num();
     bool overlap = tokens >= PipelineRows && cores > 1;
     bool transfer = tokens >= ReturnThreshold;

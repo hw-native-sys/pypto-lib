@@ -7,16 +7,15 @@
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
 #pragma once
+#include "shape.hpp"
 #include "window.hpp"
 
-namespace k31 {
+namespace kimi_moe {
 using namespace kimi_pair;
-constexpr int Experts = 28;
 constexpr int Top = 16;
-constexpr int Hidden = 3584;
 constexpr int Scale = Hidden / 32;
 constexpr int Packet = (Hidden + Scale + 31) & ~31;
-constexpr int MaxLocalRows = 464;
+constexpr int MaxLocalRows = Flash ? LocalRows : 464;
 constexpr int Slots = MaxLocalRows * Top;
 constexpr int IndexBytes = Slots * sizeof(int);
 // Each source has a distinct descriptor and payload region. At least two
@@ -26,14 +25,16 @@ static_assert(World == 2 || World == 4 || World == 8);
 // The in-place filter reserves a 64-word read lead plus its last
 // masked register. A stripe is at most World * Slots / 2 indices.
 constexpr int Meta = (World / 2) * IndexBytes + 512;
-constexpr int Histogram = 64;
+constexpr int SlotBits = Flash ? 7 : 5;
+constexpr int SlotMask = (1 << SlotBits) - 1;
+constexpr int Histogram = Flash ? 128 : 64;
 constexpr int Counts = Meta + 64 * Histogram * 4;
-constexpr int Prefix = Counts + 256;
-constexpr int Positions = Prefix + 256;
+constexpr int Prefix = Counts + 4 * Histogram;
+constexpr int Positions = Prefix + 4 * Histogram;
 constexpr int Transfer = Positions + 512;
 constexpr int PacketBanks = 8;
 static_assert(Transfer + PacketBanks * Packet <= 192 * 1024);
-static_assert(Experts < 32);
+static_assert(Experts <= SlotMask && Experts < Histogram);
 
 // Metadata is packed for the live token count. The final block can
 // absorb a short tail without increasing the default symmetric window.
@@ -55,7 +56,7 @@ __aicore__ inline void converge() {
 // Keep all physically backed owners intact. Distribute the other logical
 // owners over remote ranks only, so local traffic still reflects EP32.
 __aicore__ inline int physical(int group, int source) {
-    if (group < World)
+    if (Flash || group < World)
         return group;
     return (source + 1 + (group - World) % (World - 1)) % World;
 }
@@ -115,7 +116,7 @@ __aicore__ inline void translate(__ubuf__ int *ids, __ubuf__ int *delta, uint16_
             vector_s32 raw, group, translated;
             vector_bool valid;
             vlds(raw, ids, i * 64, NORM);
-            vcmps_lt(valid, (vector_u32 &)raw, (uint32_t)(Experts * 32), all);
+            vcmps_lt(valid, (vector_u32 &)raw, (uint32_t)(Experts * ExpertGroups), all);
             vsel(raw, raw, zero, valid);
             vmul(group, raw, factor, all, MODE_ZEROING);
             vshrs(group, group, (uint16_t)16, all, MODE_ZEROING);
@@ -138,13 +139,17 @@ __aicore__ inline void dispatch(__gm__ uint64_t *ctx, __gm__ BF *latent, Bytes x
     if (publisher < World - 1) {
         auto meta = reinterpret_cast<Buffer>(131072);
         read_rows(meta, (Bytes)ids, 1, slots * 4, 0);
-        auto delta = reinterpret_cast<__ubuf__ int *>(176 * 1024);
-        for (int g = 0; g < 32; ++g)
-            delta[g] = (physical(g, rank) - g) * Experts;
-        order<PIPE_S, PIPE_V>();
-        order<PIPE_MTE2, PIPE_V>();
-        translate((__ubuf__ int *)meta, delta, (slots + 63) / 64);
-        order<PIPE_V, PIPE_MTE3>();
+        if constexpr (ExpertGroups == World) {
+            order<PIPE_MTE2, PIPE_MTE3>();
+        } else {
+            auto delta = reinterpret_cast<__ubuf__ int *>(176 * 1024);
+            for (int g = 0; g < ExpertGroups; ++g)
+                delta[g] = (physical(g, rank) - g) * Experts;
+            order<PIPE_S, PIPE_V>();
+            order<PIPE_MTE2, PIPE_V>();
+            translate((__ubuf__ int *)meta, delta, (slots + 63) / 64);
+            order<PIPE_V, PIPE_MTE3>();
+        }
         for (int peer = publisher + 1; peer < World; peer += workers) {
             int src = World - peer - 1;
             auto dst = payload(ctx, (rank + peer) % World);
@@ -177,7 +182,7 @@ __aicore__ inline void dispatch(__gm__ uint64_t *ctx, __gm__ BF *latent, Bytes x
             used = 0;
             for (int k = 0; k < Top; ++k) {
                 int expert = tags[j * Top + k];
-                if ((unsigned)expert < Experts * 32)
+                if ((unsigned)expert < Experts * ExpertGroups)
                     used |= 1u << physical(expert / Experts, rank);
             }
         }
@@ -241,13 +246,13 @@ __aicore__ inline void select_local(__ubuf__ int *in, __ubuf__ int *out, int beg
             vector_bool live, valid, keep;
             vlds(logical, in, j * 64, NORM);
             vcmps_lt(live, idx, end, all);
-            vcmps_lt(valid, (vector_u32 &)logical, (uint32_t)(Experts * 32), all);
+            vcmps_lt(valid, (vector_u32 &)logical, (uint32_t)(Experts * ExpertGroups), all);
             vsub(slot, logical, first, all, MODE_ZEROING);
             vcmps_lt(keep, (vector_u32 &)slot, (uint32_t)Experts, live);
             vsel(slot, slot, bad, valid);
             pnot(valid, valid, live);
             por(keep, keep, valid, live);
-            vshls(record, idx, (uint16_t)5, all, MODE_ZEROING);
+            vshls(record, idx, (uint16_t)SlotBits, all, MODE_ZEROING);
             vor(record, record, slot, all, MODE_ZEROING);
             vsqz(packed, record, keep, MODE_STORED);
             vstur(align, packed, out, POST_UPDATE);
@@ -286,7 +291,7 @@ __aicore__ inline void reorder(__gm__ uint64_t *ctx, Bytes x, Bytes scale, __gm_
     order<PIPE_V, PIPE_S>();
     int count = (int)(get_ar() / 4);
     for (int j = 0; j < count; ++j)
-        ++histogram[selected[j] & 31];
+        ++histogram[selected[j] & SlotMask];
     order<PIPE_S, PIPE_MTE3>();
     write_rows((Bytes)(scratch + id * Histogram), (Buffer)histogram, 1, Histogram * 4, 0);
     converge();
@@ -294,6 +299,8 @@ __aicore__ inline void reorder(__gm__ uint64_t *ctx, Bytes x, Bytes scale, __gm_
     read_rows((Buffer)histogram, (Bytes)scratch, 1, workers * Histogram * 4, 0);
     order<PIPE_MTE2, PIPE_V>();
     prefix(histogram, totals, prev, id, workers);
+    if constexpr (Histogram > 64)
+        prefix(histogram + 64, totals + 64, prev + 64, id, workers);
     order<PIPE_V, PIPE_S>();
     int cursor = 0;
     for (int expert = 0; expert < Experts; ++expert) {
@@ -317,10 +324,10 @@ __aicore__ inline void reorder(__gm__ uint64_t *ctx, Bytes x, Bytes scale, __gm_
     auto packet = reinterpret_cast<Buffer>(Transfer);
     for (int j = 0; j < count; ++j) {
         int record = selected[j];
-        int expert = record & 31;
+        int expert = record & SlotMask;
         if (expert >= Experts)
             continue;
-        int i = record >> 5;
+        int i = record >> SlotBits;
         int row = positions[expert]++;
         st_dev((uint32_t)i, (Words)(origin + row), 0);
         int key = i / Top;
@@ -459,4 +466,4 @@ __aicore__ inline void fold(__gm__ uint64_t *ctx, __gm__ float *prob, __gm__ BF 
     }
 }
 #endif
-}  // namespace k31
+}  // namespace kimi_moe

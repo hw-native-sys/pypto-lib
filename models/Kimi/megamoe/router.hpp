@@ -9,14 +9,16 @@
 #pragma once
 #include "shared.hpp"
 
-namespace k31 {
-constexpr int Routes = Experts * 32;
+namespace kimi_moe {
+constexpr int Routes = Experts * ExpertGroups;
 
 // Keep the router reduction order independent of the expert row tile.
 // Partial products span K in consecutive groups of 128 channels.
 __aicore__ inline int score_depth(int tokens) {
     if (tokens <= 16)
         return Width / 128;
+    if constexpr (Flash)
+        return tokens <= 256 ? 5 : 7;
     return tokens <= 256 ? 7 : tokens <= 512 ? 14 : tokens <= 1024 ? 28 : Width / 128;
 }
 
@@ -35,7 +37,8 @@ __aicore__ inline void logits(Feature x, Feature w, __gm__ float *out, int rows,
     int blocks = (rows + M - 1) / M;
     int span = tokens <= 16 ? Depth : score_depth(tokens), parts = score_parts(tokens);
     int work = blocks * parts;
-    int n = work == 1 ? 32 : work == 2 ? 64 : 112;
+    int n = Flash ? (work == 1 ? 32 : work <= 3 ? 64 : 96)
+                  : (work == 1 ? 32 : work == 2 ? 64 : 112);
     int step = 0;
     int groups = Routes / n;
     int core = get_block_idx(), cores = group ? group : get_block_num();
@@ -141,18 +144,27 @@ __aicore__ inline void merge_keys(Floats dst, Floats first) {
 
 __aicore__ inline void rank_experts(Floats sorted, Floats tmp, Floats front, Floats ranked) {
     constexpr int Groups = Routes / 128;
-    static_assert(Routes == 896);
+    static_assert(Routes == 576 || Routes == 896);
 #pragma unroll
     for (int i = 0; i < Groups; ++i)
         merge_keys<4, 32, 64>(tmp + i * 256, sorted + i * 256);
+    if constexpr (Routes == 576)
+        merge_keys<2, 32, 64>(tmp + 1024, sorted + 1024);
     pipe_barrier(PIPE_ALL);
     // A list contributes at most sixteen items to the final set.
     merge_keys<4, 16, 256>(front, tmp);
-    merge_keys<3, 16, 256>(front + 128, tmp + 1024);
-    merge_keys<2, 16, 128>(ranked, front);
+    if constexpr (Routes == 896) {
+        merge_keys<3, 16, 256>(front + 128, tmp + 1024);
+        merge_keys<2, 16, 128>(ranked, front);
+    } else {
+        // The last 64 candidates form a fifth list alongside four full ones.
+        __ubuf__ float *part[2] = {front, tmp + 1024};
+        vmrgsort4(ranked, part, 0x100010ULL, 0x301ULL);
+    }
 }
 
-__aicore__ inline void normalize(Floats values, Floats ranked, Indices ids, Floats result) {
+__aicore__ inline void normalize(Floats values, Floats ranked, Indices ids, Floats result,
+                                  float scale, int first) {
     __VEC_SCOPE__ {
         auto live = pset_b32(PAT_VL16);
         vector_u32 bits, idx;
@@ -169,13 +181,19 @@ __aicore__ inline void normalize(Floats values, Floats ranked, Indices ids, Floa
         vmula(p, q, negative, live);
         vdiv(err, p, denominator, live, MODE_ZEROING);
         vadd(q, q, err, live, MODE_ZEROING);
+        if constexpr (Flash) {
+            vmuls(q, q, scale, live, MODE_ZEROING);
+            if (first >= 0)
+                vci((vector_s32 &)idx, first, INC_ORDER);
+        }
         vsts(idx, ids, 0, NORM_B32, live);
         vsts(q, result, 0, NORM_B32, live);
     }
 }
 
 __aicore__ inline void select_routes(__gm__ float *scores, __gm__ float *correction, __gm__ int *ids,
-                                     __gm__ float *prob, int rows, int lane, int workers, int parts) {
+                                     __gm__ float *prob, int rows, int lane, int workers, int parts,
+                                     float scale = 1.f, int rank = -1) {
     // Double buffer the partial logits, keys, sort lists and output.
     // Each bank fits eight complete K slices and the sort workspace.
     static_assert(8 * Routes <= 8192 && 8192 + 6720 + Top <= 16384);
@@ -201,7 +219,9 @@ __aicore__ inline void select_routes(__gm__ float *scores, __gm__ float *correct
         score(values, bias, keys, index, parts);
         vbitsort(sorted, keys, index, Routes / 32);
         rank_experts(sorted, tmp, front, ranked);
-        normalize(values, ranked, order, result);
+        // Optional Flash load balancing preserves the selected probabilities.
+        int first = rank < 0 ? -1 : ((r * Ranks + rank) * Top) % Routes;
+        normalize(values, ranked, order, result, scale, first);
         sync<PIPE_V, PIPE_MTE3>(side);
         write_rows((Bytes)(ids + r * Top), (Buffer)order, 1, Top * 4, 0);
         write_rows((Bytes)(prob + r * Top), (Buffer)result, 1, Top * 4, 0);
@@ -211,4 +231,4 @@ __aicore__ inline void select_routes(__gm__ float *scores, __gm__ float *correct
     pipe_barrier(PIPE_ALL);
 }
 #endif
-} // namespace k31
+} // namespace kimi_moe

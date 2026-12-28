@@ -10,7 +10,7 @@
 #include "activation.hpp"
 #include "window.hpp"
 
-namespace k31 {
+namespace kimi_moe {
 #ifdef __DAV_VEC__
 using namespace kimi_pair;
 
@@ -65,7 +65,7 @@ __aicore__ inline void pack(__ubuf__ BF *src, Buffer dst, __ubuf__ uint16_t *cod
     }
 }
 
-template <int K, bool Activate, bool Split = true>
+template <int K, bool Activate, bool Split = true, bool MX = true>
 __aicore__ inline void quantize(__gm__ BF *src, Bytes dst, Bytes scales, int rows, int worker, int step) {
     constexpr int Region = 81920;
     constexpr int Gap = kimi_activation::TileSlots;
@@ -88,17 +88,23 @@ __aicore__ inline void quantize(__gm__ BF *src, Bytes dst, Bytes scales, int row
         wait_flag(PIPE_MTE2, PIPE_V, ev);
         if constexpr (Activate) {
             kimi_activation::activate<Split>(input, K / 128);
-            pack<K, true>(input + 2 * Gap, output, codes);
+            if constexpr (MX)
+                pack<K, true>(input + 2 * Gap, output, codes);
         } else {
             pack<K>(input, output, codes);
         }
         set_flag(PIPE_V, PIPE_MTE3, ev);
         wait_flag(PIPE_V, PIPE_MTE3, ev);
-        write_rows(dst + row * K, output, 1, K, 0);
-        write_rows(scales + row * K / 32, (Buffer)codes, 1, K / 32, 0);
+        if constexpr (MX) {
+            write_rows(dst + row * K, output, 1, K, 0);
+            write_rows(scales + row * K / 32, (Buffer)codes, 1, K / 32, 0);
+        } else {
+            static_assert(Activate);
+            write_rows(dst + row * K * 2, (Buffer)(input + 2 * Gap), 1, K * 2, 0);
+        }
         if (row + 2 * step < rows)
             set_flag(PIPE_MTE3, PIPE_MTE2, ev);
     }
 }
 #endif
-} // namespace k31
+} // namespace kimi_moe

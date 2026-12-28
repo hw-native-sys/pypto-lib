@@ -116,7 +116,7 @@ class ExpertGroup:
         for index in range(64):
             status = flags[index * 128 + 96]
             if status == 3:
-                raise RuntimeError("Logical expert IDs must be in [0, 896)")
+                raise RuntimeError("Logical expert ID outside the model router range")
             if status:
                 raise RuntimeError(f"Rank {self.rank} peer rendezvous {index} timed out at stage {status}")
 

@@ -8,7 +8,7 @@
 // -----------------------------------------------------------------------------------------------------------
 #pragma once
 #include <cstdint>
-
+#include "shape.hpp"
 
 namespace kimi_activation {
 using BF = bfloat16_t;
@@ -39,7 +39,14 @@ __aicore__ inline void activate(__ubuf__ BF *src, uint16_t pairs) {
             vlds(b, src, Gap + i * 64, UNPK_B16);
             vcvt(gate, a, all, PART_EVEN);
             vcvt(up, b, all, PART_EVEN);
-            if constexpr (Split) {
+            if constexpr (kimi_moe::Flash) {
+                // K3.2 Flash uses SiLU(gate) * up with a single BF16 rounding.
+                vmuls(sigmoid, gate, -1.f, all, MODE_ZEROING);
+                vexp(sigmoid, sigmoid, all, MODE_ZEROING);
+                vadds(sigmoid, sigmoid, 1.f, all, MODE_ZEROING);
+                vdiv(g, gate, sigmoid, all, MODE_ZEROING);
+                vmuls(u, up, 1.f, all, MODE_ZEROING);
+            } else if constexpr (Split) {
                 vector_f32 four, cap;
                 vbr(four, 4.f);
                 vbr(cap, 25.f);

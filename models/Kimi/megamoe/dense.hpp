@@ -9,21 +9,23 @@
 #pragma once
 #include "panels.hpp"
 
-namespace k31 {
+namespace kimi_moe {
 #ifdef __DAV_CUBE__
 // Dense MX weights use output panels of 128 columns, ordered by K/32.
 // Scale pairs are contiguous for each group of 16 output channels.
-template <int K, int N, bool Tall>
+template <int K, int N, bool Tall, bool MX>
 __aicore__ inline void project(Data x, Data xs, Data weight, Data ws, __gm__ BF *y, int rows) {
-    constexpr int MaxM = Tall ? 256 : 128, Step = 256;
-    constexpr int K0 = Tall ? 128 : 256, Passes = Step / K0;
+    // Preserve the same L1 and L0 byte footprints for BF16 and MXFP8.
+    constexpr int Unit = MX ? 1 : 2;
+    constexpr int MaxM = Tall ? 256 : 128, Step = 256 / Unit;
+    constexpr int K0 = (Tall ? 128 : 256) / Unit, Passes = Step / K0;
     constexpr int Buffers = Tall ? 3 : 4;
     constexpr int Width = 128, Depth = K / Step, Cols = N / Width;
     constexpr int Page = 32768, Pairs = K / 64, Block = K / 32 * Width;
-    constexpr int APage = Step * MaxM, BPage = Step * Width;
+    constexpr int APage = Step * MaxM * Unit, BPage = Step * Width * Unit;
     constexpr int XScale = Buffers * (APage + BPage);
     constexpr int InScale = Tall ? 65536 : 32768, ScalePage = InScale + Page;
-    static_assert(MaxM * K0 == Page && K % Step == 0 && N % Width == 0);
+    static_assert(MaxM * K0 * Unit == Page && K % Step == 0 && N % Width == 0);
     static_assert(MaxM * Width * 8 <= 256 * 1024 && MaxM * K / 32 <= InScale);
     static_assert(Block <= Page && XScale + 2 * ScalePage <= 512 * 1024);
     int sequence = 0;
@@ -50,13 +52,15 @@ __aicore__ inline void project(Data x, Data xs, Data weight, Data ws, __gm__ BF 
         auto in_sf = reinterpret_cast<L1>(XScale + side * ScalePage);
         auto w_sf = in_sf + InScale;
         auto c = reinterpret_cast<__cc__ float *>(side * MaxM * Width * 4);
-        if (sequence >= 2)
-            wait_flag(PIPE_MTE1, PIPE_MTE2, page);
-        set_mte2_nz_para((uint64_t(Pairs) << 32) | (1ULL << 16) | 1);
-        copy_gm_to_cbuf_multi_dn2nz((__cbuf__ uint16_t *)in_sf, (__gm__ uint16_t *)(xs + first * (K / 32)),
-                                    0, K / 32, 0, Pairs, m, 0, false);
         uint8_t hint = rows <= M ? 4 : 0;
-        copy_gm_to_cbuf_align_v2(w_sf, ws + col * Block, 0, 1, Block, 0, 0, false, hint, Block, Block);
+        if constexpr (MX) {
+            if (sequence >= 2)
+                wait_flag(PIPE_MTE1, PIPE_MTE2, page);
+            set_mte2_nz_para((uint64_t(Pairs) << 32) | (1ULL << 16) | 1);
+            copy_gm_to_cbuf_multi_dn2nz((__cbuf__ uint16_t *)in_sf, (__gm__ uint16_t *)(xs + first * (K / 32)),
+                                        0, K / 32, 0, Pairs, m, 0, false);
+            copy_gm_to_cbuf_align_v2(w_sf, ws + col * Block, 0, 1, Block, 0, 0, false, hint, Block, Block);
+        }
         if (sequence >= 2)
             wait_flag(PIPE_FIX, PIPE_M, static_cast<event_t>(side));
         set_mte2_nz_para((uint64_t(aligned) << 32) | (1ULL << 16) | 1);
@@ -68,7 +72,12 @@ __aicore__ inline void project(Data x, Data xs, Data weight, Data ws, __gm__ BF 
             auto b1 = reinterpret_cast<L1>(bank * BPage);
             if (idx >= Buffers)
                 wait_flag(PIPE_MTE1, PIPE_MTE2, slot);
-            copy_gm_to_cbuf_multi_nd2nz(a1, x + first * K + k * Step, 0, K, 0, m, Step, 0, false);
+            if constexpr (MX) {
+                copy_gm_to_cbuf_multi_nd2nz(a1, x + first * K + k * Step, 0, K, 0, m, Step, 0, false);
+            } else {
+                copy_gm_to_cbuf_multi_nd2nz((__cbuf__ uint16_t *)a1,
+                                            (__gm__ uint16_t *)x + first * K + k * Step, 0, K * 2, 0, m, Step, 0, false);
+            }
             copy_gm_to_cbuf_align_v2(b1, weight + (col * Depth + k) * BPage, 0, 1, BPage, 0, 0, false,
                                      hint, BPage, BPage);
             sync<PIPE_MTE2, PIPE_MTE1>(bank);
@@ -82,21 +91,32 @@ __aicore__ inline void project(Data x, Data xs, Data weight, Data ws, __gm__ BF 
                 auto b = reinterpret_cast<__cb__ int8_t *>(offset);
                 if (call >= 2)
                     wait_flag(PIPE_M, PIPE_MTE1, ab);
-                load_cbuf_to_ca(a, (__cbuf__ int8_t *)a1 + part * aligned, 0, 0, aligned / 16, K0 / 32,
-                                aligned / 16, aligned / 16, false);
-                load_cbuf_to_ca_mx(offset / 16, (__cbuf__ void *)in_sf, 0, pair,
-                                   aligned / 16, K0 / 64, Pairs, K0 / 64);
-                load_cbuf_to_cb_mx(offset / 16, (__cbuf__ void *)w_sf, 0, pair, 8, K0 / 64, Pairs, K0 / 64);
-                load_cbuf_to_cb(b, (__cbuf__ int8_t *)b1 + part * Width, 0, 0, 8, K0 / 32, 8, 8, false);
+                if constexpr (MX) {
+                    load_cbuf_to_ca(a, (__cbuf__ int8_t *)a1 + part * aligned, 0, 0, aligned / 16, K0 / 32,
+                                    aligned / 16, aligned / 16, false);
+                    load_cbuf_to_ca_mx(offset / 16, (__cbuf__ void *)in_sf, 0, pair,
+                                       aligned / 16, K0 / 64, Pairs, K0 / 64);
+                    load_cbuf_to_cb_mx(offset / 16, (__cbuf__ void *)w_sf, 0, pair, 8, K0 / 64, Pairs, K0 / 64);
+                    load_cbuf_to_cb(b, (__cbuf__ int8_t *)b1 + part * Width, 0, 0, 8, K0 / 32, 8, 8, false);
+                } else {
+                    load_cbuf_to_ca((__ca__ BF *)a, (__cbuf__ BF *)a1 + part * aligned, 0, 0, aligned / 16,
+                                    K0 / 16, aligned / 16, aligned / 16, false);
+                    load_cbuf_to_cb((__cb__ BF *)b, (__cbuf__ BF *)b1 + part * Width, 0, 0, 8, K0 / 16, 8, 8, false);
+                }
                 if (pass + 1 == Passes)
                     set_flag(PIPE_MTE1, PIPE_MTE2, slot);
                 sync<PIPE_MTE1, PIPE_M>(call & 1);
-                mad_mx(c, (__ca__ float8_e4m3_t *)a, (__cb__ float8_e4m3_t *)b, m, K0, Width,
-                       0, true, false, k == 0 && pass == 0);
+                if constexpr (MX) {
+                    mad_mx(c, (__ca__ float8_e4m3_t *)a, (__cb__ float8_e4m3_t *)b, m, K0, Width,
+                           0, true, false, k == 0 && pass == 0);
+                } else {
+                    mad(c, (__ca__ BF *)a, (__cb__ BF *)b, m, K0, Width, 0, true, false, k == 0 && pass == 0);
+                }
                 set_flag(PIPE_M, PIPE_MTE1, ab);
             }
         }
-        set_flag(PIPE_MTE1, PIPE_MTE2, page);
+        if constexpr (MX)
+            set_flag(PIPE_MTE1, PIPE_MTE2, page);
         sync<PIPE_M, PIPE_FIX>(side);
         constexpr uint64_t mode = uint64_t(QuantMode_t::F322BF16);
         uint64_t shape = (uint64_t(N) << 32) | (uint64_t(m) << 16) | (uint64_t(Width) << 4);
@@ -111,21 +131,22 @@ __aicore__ inline void project(Data x, Data xs, Data weight, Data ws, __gm__ BF 
             wait_flag(PIPE_M, PIPE_MTE1, ev);
         if (i < 2 && i < sequence) {
             wait_flag(PIPE_FIX, PIPE_M, ev);
-            wait_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(i + 4));
+            if constexpr (MX)
+                wait_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(i + 4));
         }
     }
     pipe_barrier(PIPE_ALL);
 }
 
-template <int K, int N>
+template <int K, int N, bool MX = true>
 __aicore__ inline void dense(Data x, Data xs, Data weight, Data ws, __gm__ BF *y, int rows) {
     // Keep four K pages on shorter requests. For taller projections
     // amortize each weight load over more rows and consume a full
     // 256-byte DMA transfer in two K=128 L0 passes.
     if (rows >= (N == 1536 ? 384 : 192))
-        project<K, N, true>(x, xs, weight, ws, y, rows);
+        project<K, N, true, MX>(x, xs, weight, ws, y, rows);
     else
-        project<K, N, false>(x, xs, weight, ws, y, rows);
+        project<K, N, false, MX>(x, xs, weight, ws, y, rows);
 }
 #endif
-} // namespace k31
+} // namespace kimi_moe
