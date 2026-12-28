@@ -313,7 +313,7 @@ __aicore__ inline void project_input(__gm__ BF *x, __gm__ BF *w, __gm__ T *out, 
 // Reuse a full activation tile across a strip of output columns.
 template <int Height = M>
 __aicore__ inline void output_strip(__gm__ BF *x, __gm__ BF *w, __gm__ BF *out, int start, int count) {
-    constexpr int N = Hidden / OutputTiles, K = 64, Panel = 128;
+    constexpr int N = Hidden / OutputTiles, K = Height == M ? 128 : 64, Panel = 128;
     static_assert(N * OutputTiles == Hidden);
     constexpr int Banks = 1024 / Height;
     static_assert(2 * Height * N * sizeof(float) <= 256 * 1024);

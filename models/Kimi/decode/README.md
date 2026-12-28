@@ -33,11 +33,19 @@ operator with larger gathered batches. A single binary handles integer
 ## Kernel schedule
 
 A single mixed kernel selects the tile height at run time. It uses
-two 256-row tiles per wave when 32 Cube workers are available and
-`R` is at least eight and divisible by four. Each of these waves covers
-64 gathered requests. Other shapes and smaller grids use 128-row tiles.
-The two scratch regions alternate between producers and consumers,
-with at most 1024 rows in total.
+two 256-row tiles per wave on 32 Cube workers when `R` is at least
+eight and divisible by four, or when `R` exceeds 16. A complete wave
+covers 64 gathered requests. Other shapes and smaller grids use
+128-row tiles. The two scratch regions alternate between producers
+and consumers, with at most 1024 rows in total.
+
+A partial wave on the 256-row grid has 128, 256 or 384 rows. Its last
+128-row tile, if present, keeps the 1024-row scratch pitch. The input
+workers carry L1 panels only between complete waves. Vector prefetch
+and state addressing use the exact request count. A single input tile
+can run alongside two earlier output tiles. Six free Cube workers
+then retain gated activations across contiguous strips of the 56 output
+panels, three workers per row tile.
 
 Cube prepares the input for one wave while it projects the gated
 output from two waves earlier. Vector consumes the intervening wave.
@@ -89,11 +97,14 @@ output-only stages. Repeated input activations keep normal caching.
 Smaller grids process multiple projection jobs with a stride equal
 to the worker count.
 
-For the final 512-row wave, Vector first computes 256 request-head
+For a final complete 512-row wave, Vector first computes 256 request-head
 pairs. This completes all six heads for 42 requests, plus four heads
 of the next request. Cube can now project 40 complete requests as two
 160-row tiles while Vector finishes the 128 outstanding heads. The
-last 192 rows wait for all their heads to finish.
+last 192 rows wait for all their heads to finish. At `R = 2` on the
+full grid, Vector publishes 128 request-head pairs first. Cube projects
+160 rows while Vector finishes the remaining 64 pairs, then projects
+the last 96 rows.
 
 For each request and head, Vector computes all eight key and query
 products with the incoming checkpoint. Two lower triangular matrices
@@ -151,7 +162,9 @@ TASK_QUEUE_ENABLE=0 python -m models.Kimi.decode --device "$TASK_DEVICE" --libra
 ```
 
 The check compares output, convolution history and all three replay
-buffers. It checks the checkpoint and unassigned slots exactly. Choose
+buffers. The FP16 update record is checked in FP32 with absolute
+tolerance 1e-5 and relative tolerance 0.005. The checkpoint and
+unassigned slots must match exactly. Choose
 the scenario when generating the fixture. The fixtures use synthetic
 hidden states and model the KDA metadata for each case. Use `--seed` to
 vary the data. The default `--norm-eps 1e-6` follows the main model's

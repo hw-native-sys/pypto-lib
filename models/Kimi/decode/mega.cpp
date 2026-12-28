@@ -366,11 +366,10 @@ __aicore__ inline void split_input(__gm__ BF *x, __gm__ BF *wqkv, __gm__ BF *wa,
         project_input<256, M, false, float, KPart>(xin, wg + k * P, o, P, tile - 11);
 }
 
-template <int Cols, int Height = M>
+template <int Cols, int Height = M, int Window = 2 * Wave * Height>
 __aicore__ inline void input_tile(__gm__ BF *x, __gm__ BF *wqkv, __gm__ BF *wa, __gm__ BF *wb, __gm__ BF *wbeta,
                                   __gm__ BF *wg, __gm__ float *raw, __gm__ BF *g, __gm__ BF *beta, __gm__ BF *gate,
                                   int first, int job, int reuse = 0) {
-    constexpr int Window = 2 * Wave * Height;
     constexpr int QKV = 3 * P / Cols, Side = P / Cols, Tiles = QKV + Side + 2;
     int tile = job % Tiles, row = (first + job / Tiles) * Height;
     auto in = x + row * Hidden;
@@ -410,11 +409,15 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_mega(
     __gm__ half *k, __gm__ float *d_out, __gm__ int32_t *ids, __gm__ int32_t *accepted, __gm__ float *a_log,
     __gm__ float *bias, __gm__ BF *out, __gm__ BF *scratch, float lower, float eps, int groups) {
 
-    // Increase the tile height only for complete four-group waves.
-    const bool tall = get_block_num() == FullGrid && groups >= 8 && (groups % 4) == 0;
+    // Only the final tile may have 128 rows on a 256-row grid.
+    const int requests = groups * TP;
+    const bool full_waves = groups >= 8 && groups % (2 * Wave) == 0;
+    const bool tall = get_block_num() == FullGrid && (full_waves || groups > 16);
     const int factor = tall ? 2 : 1;
     const int height = M * factor, ring_rows = 2 * Wave * height;
-    groups /= factor;
+    const int short_tail = groups % factor;
+    groups = (groups + factor - 1) / factor;
+    const int complete = groups - short_tail;
     int rows = groups * height < ring_rows ? groups * height : ring_rows;
     auto raw = (__gm__ float *)scratch;
     // For R=1 the output buffer can stage data until the final phase.
@@ -432,11 +435,10 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_mega(
     // The penultimate phase starts O for complete rows while the
     // remaining request heads finish on Vector. Keep their original
     // request indices even when the split falls inside a head group.
-    const bool drain = tall;
+    const bool drain = workers == FullGrid && (full_waves || groups == Wave);
     const int cut = 128 * factor;
-    constexpr int cut_tall = 256;
-    static_assert(cut_tall % (FullGrid * 2) == 0 && cut_tall * S >= 320 * H);
-    static_assert(320 + 192 == 2 * Wave * M);
+    static_assert(128 % (FullGrid * 2) == 0 && 128 * S >= 160 * H);
+    static_assert(160 + 96 == Wave * M);
     const int stages = rounds + 2 + int(drain);
     // Cube reads the previous gated output and prepares the next input
     // while Vector scans the current wave. Finish with the output-only stages.
@@ -448,9 +450,10 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_mega(
         int active = input >= groups ? 0 : (groups - input < Wave ? groups - input : Wave);
         // Split wide panels when both halves have an available worker.
         bool split = active * InputTiles * 2 <= workers;
-        int tasks = active * (split ? 4 * H + 2 : InputTiles);
+        constexpr int SplitTiles = 4 * H + 2;
+        int tasks = active * (split ? SplitTiles : InputTiles);
         // Adjacent workers read one weight panel for the two different row groups.
-        int rank_id = tall && output >= 0 && active && id < tasks ? (id % 2) * InputTiles + id / 2 : id;
+        int rank_id = tall && output >= 0 && active == Wave && id < tasks ? (id % 2) * InputTiles + id / 2 : id;
         int job = rank_id;
         // Use the extra Cube workers only when they have no simultaneous output.
         if (two_parts && wave == 0) {
@@ -466,9 +469,21 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_mega(
                                   groups >= 4 ? (wave == 0 ? ReadAhead : FromL1) : 0);
         } else {
             for (; job < tasks; job += workers) {
-                if (tall)
+                if (short_tail && input + active == groups && (split || job >= InputTiles)) {
+                    // Address the final half tile in units of M, keeping
+                    // the full ring pitch and avoiding the L1 look-ahead.
+                    if (split)
+                        input_tile<D, M, 4 * Wave * M>(x, wqkv, wa, wb, wbeta, wg, raw, g, beta, gate,
+                                                       complete * 2, job);
+                    else
+                        input_tile<2 * D, M, 4 * Wave * M>(x, wqkv, wa, wb, wbeta, wg, raw, g, beta, gate,
+                                                           complete * 2, job - InputTiles);
+                } else if (tall && split)
+                    input_tile<D, 2 * M>(x, wqkv, wa, wb, wbeta, wg, raw, g, beta, gate, input, job);
+                else if (tall)
                     input_tile<2 * D, 2 * M>(x, wqkv, wa, wb, wbeta, wg, raw, g, beta, gate, input, job,
-                                             (wave > 2 ? FromL1 : PreviousX) | (wave + 1 < rounds ? ReadAhead : 0));
+                                             (input + Wave > complete ? 0 : (wave > 2 ? FromL1 : PreviousX)) |
+                                                 (input + 2 * Wave <= complete ? ReadAhead : 0));
                 else if (split)
                     input_tile<D>(x, wqkv, wa, wb, wbeta, wg, raw, g, beta, gate, input, job);
                 else
@@ -482,7 +497,23 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_mega(
             // With enough spare workers, stream groups of adjacent output
             // columns. Share the activation read for decay and beta.
             int extra = workers - tasks;
-            if (active > 0 && active == count && !split && extra >= active * 2) {
+            if (workers == FullGrid && active == 1 && count == Wave) {
+                // Six spare workers hold a gated panel in L1 across
+                // adjacent output columns, three workers per row tile.
+                constexpr int Strips = (FullGrid - SplitTiles) / Wave;
+                static_assert(SplitTiles + Strips * Wave == FullGrid);
+                if (id >= SplitTiles) {
+                    int rank = id - SplitTiles;
+                    int row = (output + rank % Wave) * height;
+                    int strip = rank / Wave;
+                    int start = strip * OutputTiles / Strips;
+                    int end = (strip + 1) * OutputTiles / Strips;
+                    if (tall)
+                        output_strip<2 * M>(gated + (row % ring_rows) * P, wo, out + row * Hidden, start, end - start);
+                    else
+                        output_strip<M>(gated + (row % ring_rows) * P, wo, out + row * Hidden, start, end - start);
+                }
+            } else if (active > 0 && active == count && !split && extra >= active * 2) {
                 // Split the previous output between the narrow projection
                 // worker, the reserved job and the spare Cube workers.
                 constexpr int ForDecay = 2, ForOutput = 18;
@@ -519,12 +550,18 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_mega(
                 if (id < LastTiles) {
                     if (drain && wave > rounds) {
                         int base = output * height;
-                        // The cut covers 42 complete requests and four heads of
-                        // the next one. Publish 40 requests in two 160-row tiles.
+                        // The first 128 heads cover 21 complete requests.
+                        // Publish 20 per row tile and finish the rest together.
                         if (wave == rounds + 1)
-                            last_projection<160, 1024, true>(gated, wo, out, base, 2, id, false);
-                        else
+                            last_projection<160, 1024, true>(gated, wo, out, base, factor, id, false);
+                        else if (tall)
                             last_projection<192, 1024, true>(gated, wo, out, base + 320, 1, id, false);
+                        else
+                            last_projection<96, RingRows, true>(gated, wo, out, base + 160, 1, id, false);
+                    } else if (short_tail && wave == rounds + 1) {
+                        if (count == 2)
+                            last_projection<2 * M>(gated, wo, out, output, 1, id, false);
+                        last_projection<M, 4 * Wave * M, true>(gated, wo, out, complete * height, 1, id, false);
                     } else if (tall)
                         last_projection<2 * M>(gated, wo, out, output, count, id, wave == rounds);
                     else
@@ -545,17 +582,18 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_mega(
 #elif defined(__DAV_VEC__)
         if (current >= 0 && current < groups) {
             int count = groups - current < Wave ? groups - current : Wave;
-            vector_wave<false>(current * TP * factor, count * TP * factor, groups * TP * factor, raw, filter, pool,
+            int valid = count * factor - (current + count == groups ? short_tail : 0);
+            vector_wave<false>(current * TP * factor, valid * TP, requests, raw, filter, pool,
                                ids, accepted, g, beta, a_log, bias, state, u, k, d_out, gate, norm, gated, lower,
                                eps, ring_rows, 0, (drain && wave == rounds) ? cut : 0);
         } else if (drain && wave == rounds + 1) {
-            vector_wave<false>((groups - 2) * TP * factor, 2 * TP * factor, groups * TP * factor, raw, filter, pool,
+            vector_wave<false>((groups - 2) * TP * factor, 2 * TP * factor, requests, raw, filter, pool,
                                ids, accepted, g, beta, a_log, bias, state, u, k, d_out, gate, norm, gated, lower,
                                eps, ring_rows, cut, 2 * TP * factor * H - cut);
         }
         if (wave == 0) {
             int count = groups - input < Wave ? groups - input : Wave;
-            vector_wave<true>(input * TP * factor, count * TP * factor, groups * TP * factor, raw, filter, pool,
+            vector_wave<true>(input * TP * factor, count * TP * factor, requests, raw, filter, pool,
                               ids, accepted, g, beta, a_log, bias, state, u, k, d_out, gate, norm, gated, lower,
                               eps, ring_rows);
         }
@@ -563,7 +601,7 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_mega(
         // and after completed Vector waves. Fetch only the following wave's X.
         if (tall && wave + 1 < rounds) {
             int next = (input + Wave) * height;
-            int rows_left = groups * height - next;
+            int rows_left = requests * S - next;
             int valid = rows_left < Wave * height ? rows_left : Wave * height;
             int strip = valid / 64;
             int lane = id * 2 + get_subblockid();
