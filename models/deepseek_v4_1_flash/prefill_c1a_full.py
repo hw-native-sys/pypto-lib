@@ -29,11 +29,12 @@ from hc import build_stacked_hc_specs, golden_prefill_attention_hc, mega_mhc
 from hc import (
     make_hc_inputs, golden_hc_head_norm, zero_bf16_padding,
 )
+from lightning_indexer import index_projection
 from o_proj import o_proj, retire_prefill_signals
 from prefill_cp_allgather import prefill_cp_input_allgather
 from prefill_indexer import (
     compare_compressed_topk, compare_prefill_output, dense_prefill_keys, dense_prefill_tile,
-    golden_prefill_indexer, gather_prefill_kv, prefill_index_query, publish_c1a_index_key,
+    golden_prefill_indexer, gather_prefill_kv, publish_c1a_index_key, publish_dense_index_q,
     score_prefill_dense_pool_native,
 )
 from qkv_proj_rope import (
@@ -109,12 +110,13 @@ def prefill_c1a_index_chunk(
     index weights are the unscaled BF16 head projection. Candidate blocks are request-relative block ids, the
     DeepInfer contract of the candidate source layer.
     """
-    index_query_scale = pl.create_tensor([2 * active * INDEX_H, 2], dtype=pl.FP8E8M0)
-    index_query, index_weights = prefill_index_query(
-        qb_payload, qb_scales, chunk_hidden, chunk_rope_cos, chunk_rope_sin,
-        w_index_q, w_index_q_scale, w_index_score, index_query_scale, active,
-        positions=positions,
+    # Q-B input and positions already start at the current C1A chunk.
+    index_query, index_query_scale = publish_dense_index_q(
+        qb_payload, qb_scales, w_index_q, w_index_q_scale, chunk_rope_cos, chunk_rope_sin,
+        positions, 0, active,
     )
+    index_weights = pl.create_tensor([active, INDEX_H], dtype=pl.BF16)
+    index_projection(chunk_hidden, w_index_score, index_weights, active)
     return score_prefill_dense_pool_native(
         index_query, index_query_scale, index_weights, index_kv, index_kv_sf, index_ks, index_ke, index_klen,
         chunk_pool_block_ids, chunk_topk_indices, active, max_row_keys, logits_ready,

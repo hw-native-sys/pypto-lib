@@ -26,6 +26,7 @@ D = M.hidden_size
 MAX_REQUEST_KEYS = M.max_position_embeddings
 METADATA_ALIGNMENT = 512
 
+DENSE_QUERY = indexer_source("DENSE_QUERY", "index_query.hpp")
 MQA_LOGITS = indexer_source("SCORE")
 C1A_LOGITS = indexer_source("C1A_SCORE")
 MQA_METADATA = indexer_source("METADATA")
@@ -262,6 +263,36 @@ def prefill_sparse_metadata_bytes(
     return schedule_offset + METADATA_ALIGNMENT
 
 
+@pl.jit.extern(
+    core_type="mixed", aic_source=DENSE_QUERY, aiv_source=DENSE_QUERY,
+    dual_aiv_dispatch=True, include_dirs=LI_INCLUDES,
+)
+def _dense_index_q(
+    qb_payload: pl.Tensor, qb_scales: pl.Tensor, w_index_q: pl.Tensor, w_index_q_scale: pl.Tensor,
+    cosine: pl.Tensor, sine: pl.Tensor, positions: pl.Tensor, query: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor],
+    start: pl.Scalar[pl.INDEX], count: pl.Scalar[pl.INDEX],
+) -> None:
+    ...
+
+
+@pl.jit.inline(auto_scope=False)
+def publish_dense_index_q(
+    qb_payload: pl.Tensor, qb_scales: pl.Tensor, w_index_q: pl.Tensor, w_index_q_scale: pl.Tensor,
+    cosine: pl.Tensor, sine: pl.Tensor, positions: pl.Tensor,
+    start: pl.Scalar[pl.INDEX], count: pl.Scalar[pl.INDEX],
+):
+    """Project a dense query slice and publish both scale planes with the slice's own row pitch."""
+    query = pl.create_tensor([count, INDEX_H * INDEX_DIM // 2], dtype=pl.UINT8)
+    scales = pl.create_tensor([2 * count * INDEX_H, 2], dtype=pl.FP8E8M0)
+    available = pl.min(pl.system.available_cluster_count(), pl.system.available_aiv_count() // 2)
+    workers = pl.min(available, ((count + 127) // 128) * 2)
+    with pl.spmd(workers, name_hint="dense_index_q"):
+        _dense_index_q(
+            qb_payload, qb_scales, w_index_q, w_index_q_scale, cosine, sine, positions, query, scales, start, count,
+        )
+    return query, scales
+
+
 @pl.jit.inline(auto_scope=False)
 def allocate_prefill_index_q(active: pl.Scalar[pl.INT32]):
     rows = (active + 127) // 128 * 128
@@ -281,28 +312,6 @@ def project_prefill_index_q(
     qb_proj(
         qb_payload, w_index_q, qb_scales, w_index_q_scale, projected, active, INDEX_H * INDEX_DIM, 0,
         128, 256, 128, 32, pl.system.task_invalid(),
-    )
-
-
-@pl.jit.inline(auto_scope=False)
-def prefill_index_query(
-    qb_payload: pl.Tensor,
-    qb_scales: pl.Tensor,
-    hidden: pl.Tensor,
-    cosine: pl.Tensor,
-    sine: pl.Tensor,
-    w_index_q: pl.Tensor,
-    w_index_q_scale: pl.Tensor,
-    w_index_score: pl.Tensor,
-    query_scale: pl.Tensor,
-    active: pl.Scalar[pl.INT32],
-    positions: pl.Tensor,
-):
-    """Project the shared Q latent and unscaled head weights. The caller chooses the scale layout."""
-    projected = allocate_prefill_index_q(active)
-    project_prefill_index_q(qb_payload, qb_scales, w_index_q, w_index_q_scale, projected, active)
-    return pack_prefill_index_q(
-        projected, hidden, cosine, sine, w_index_score, query_scale, active, positions,
     )
 
 
