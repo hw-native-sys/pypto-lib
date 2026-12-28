@@ -20,16 +20,15 @@ constexpr int ExpertsPerWave = 4;
 
 constexpr int TileK = 256;
 constexpr int Banks = 4;
-constexpr int FirstConsumerGroup = 16;
 
 // Each core cycles over four B and four A pages. The short-input path
 // expands adjacent 128-column weight panels in parallel and reads A once.
 // For tall groups use the extra L1 space for M, including the frequent
-// 257..272-row case. Each projection uses the same packed checkpoint.
+// 257..288-row case. Each projection uses the same packed checkpoint.
 template <int TileN>
 struct Panel {
     static_assert(TileN == 128 || TileN == 256);
-    static constexpr int TileM = TileN == 256 ? 128 : 272;
+    static constexpr int TileM = TileN == 256 ? 128 : 288;
     static constexpr int WeightBytes = TileN * TileK;
     static constexpr int L1Input = Banks * WeightBytes;
     static constexpr int L1Scales = L1Input + Banks * TileM * TileK;
@@ -310,7 +309,7 @@ __aicore__ inline void publish_wave(int wave) {
 
 template <int K, int N, bool Concurrent, int TileN = 128, bool ShortTail = false>
 __aicore__ inline void grouped(Data x, Data xs, Data w, Data ws, __gm__ BF *y, __gm__ int64_t *counts,
-                               int num_experts, int core, int cores, bool staged = false) {
+                               int num_experts, int core, int cores) {
     constexpr int TileM = Panel<TileN>::TileM;
     constexpr int Groups = N / TileN;
     int sequence = 0, row = 0;
@@ -324,9 +323,8 @@ __aicore__ inline void grouped(Data x, Data xs, Data w, Data ws, __gm__ BF *y, _
 #ifdef __DAV_CUBE__
     // A four-expert GMM2 wave normally contains 112 column tiles.
     // Issue the next tile on a free core while the prior FIX fence
-    // drains. Never advance past the ready SiTU prefix at expert 16.
+    // drains. The activation phase has already retired every row.
     constexpr bool Advance = Concurrent && K == 3072 && KIMI_EP_SIZE == 8;
-    static_assert(FirstConsumerGroup % (2 * ExpertsPerWave) == 0);
     set_loop3_para(1);
 #else
     // Every GMM2 producer also served GMM1. The 512-byte table is
@@ -337,19 +335,6 @@ __aicore__ inline void grouped(Data x, Data xs, Data w, Data ws, __gm__ BF *y, _
     }
 #endif
     for (int expert = 0; expert < num_experts; ++expert) {
-#ifdef __DAV_CUBE__
-        // AIV1 publishes two disjoint prefixes of the SiTU output.
-        // The first is sufficient to start GMM2 while AIV1 finishes
-        // the remaining experts. Join all producers before reading X.
-        if constexpr (Concurrent && K == 3072) {
-            if (staged && (expert == 0 || expert == FirstConsumerGroup)) {
-                wait_intra_block(PIPE_S, expert ? 25 : 24);
-                ffts_cross_core_sync(PIPE_FIX, (3u << 8) | 1u);
-                wait_flag_dev(PIPE_S, 3);
-                sync<PIPE_S, PIPE_MTE2>(6);
-            }
-        }
-#endif
         int rows = ld_dev((__gm__ uint64_t *)(counts + expert), 0);
         int tasks = ((rows + TileM - 1) / TileM) * Groups;
 #ifdef __DAV_CUBE__

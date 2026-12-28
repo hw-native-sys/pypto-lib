@@ -18,6 +18,7 @@ constexpr int Shard = 768;
 constexpr int Latent = Hidden;
 constexpr int Ranks = World;
 constexpr int TP = 8;
+constexpr int ReturnThreshold = Ranks == 2 ? 32 : Ranks == 4 ? 64 : 112;
 using Feature = __gm__ BF *;
 
 // The return slab is live first as the TP gather, then the TP scatter,
@@ -26,8 +27,7 @@ __aicore__ inline Data shared_window(__gm__ uint64_t *ctx, int peer, int t) {
     return reinterpret_cast<Data>(ctx[2 + peer]) + kimi_pair::Header + return_offset(t);
 }
 
-// V1 consumes the same readiness flags that Cube issues. Flags
-// 8 and 9 are reserved for the two activation prefixes.
+// AIV1 consumes the same wave readiness flags that Cube issues.
 constexpr bool ShortTail = Ranks == 8;
 __aicore__ inline int wave_end(int first) {
     return first + (ShortTail && first >= 24 ? 2 : ExpertsPerWave);
@@ -45,6 +45,27 @@ __aicore__ inline int partition(int cores, int nominal) {
 }
 
 #ifdef __DAV_VEC__
+__aicore__ inline void return_experts(__gm__ uint64_t *ctx, Feature data, __gm__ int *origin,
+                                      __gm__ int64_t *counts, int rank, int slots, int core, int cores,
+                                      bool concurrent) {
+    if (!concurrent) {
+        int live = ld_dev((Words)(origin + Ranks * slots), 0);
+        return_range(ctx, (Data)data, origin, rank, slots, live, 2 * core + get_subblockid(), 2 * cores);
+    } else if (get_subblockid() == 1) {
+        int first = 0;
+        for (int e = 0; e < Experts; e = wave_end(e)) {
+            int size = 0;
+            for (int i = e; i < wave_end(e); ++i)
+                size += ld_dev((__gm__ uint64_t *)(counts + i), 0);
+            wait_intra_block(PIPE_S, wave_flag(e));
+            order<PIPE_S, PIPE_MTE2>();
+            return_range<ShortTail>(ctx, (Data)(data + first * Latent), origin + first,
+                                    rank, slots, size, core, cores);
+            first += size;
+        }
+    }
+}
+
 __aicore__ inline void pack_input(Feature x, Data q, int rows, int lane, int workers) {
     constexpr int Channels = 1024;
     constexpr int Parts = Width / Channels;
@@ -201,6 +222,7 @@ __aicore__ inline void reduce_shared(Data partial, Feature out, int rows, int la
 // Preserve the BF16 normalization boundary before the MX round.
 __aicore__ inline void rms(__ubuf__ BF *x, __ubuf__ BF *gamma, __ubuf__ BF *out, float eps) {
     __VEC_SCOPE__ {
+        mem_bar(VST_VLD);
         auto all = pset_b32(PAT_ALL);
         vector_f32 squares[4], sum, inv, one;
 #pragma unroll
@@ -242,31 +264,6 @@ __aicore__ inline void rms(__ubuf__ BF *x, __ubuf__ BF *gamma, __ubuf__ BF *out,
     }
 }
 
-__aicore__ inline void norm_mx(Feature x, Feature gamma, Data data, int rows, float eps, int lane, int workers) {
-    auto weight = reinterpret_cast<__ubuf__ BF *>(65536);
-    if (lane < rows)
-        read_rows((Buffer)weight, (Bytes)gamma, 1, Latent * 2, 0);
-    for (int r = lane; r < rows; r += workers) {
-        auto src = reinterpret_cast<__ubuf__ BF *>(((r / workers) & 1) * 32768);
-        auto buf = reinterpret_cast<Buffer>(src + 2 * Latent);
-        auto codes = reinterpret_cast<__ubuf__ uint16_t *>(buf + Latent);
-        auto ev = static_cast<event_t>((r / workers) & 1);
-        if (r >= 2 * workers)
-            wait_flag(PIPE_MTE3, PIPE_MTE2, ev);
-        read_rows((Buffer)src, (Bytes)(x + r * Latent), 1, Latent * 2, 0);
-        set_flag(PIPE_MTE2, PIPE_V, ev);
-        wait_flag(PIPE_MTE2, PIPE_V, ev);
-        rms(src, weight, src + Latent, eps);
-        pack<Latent, true>(src + Latent, buf, codes);
-        set_flag(PIPE_V, PIPE_MTE3, ev);
-        wait_flag(PIPE_V, PIPE_MTE3, ev);
-        write_rows(data + r * Latent, buf, 1, Latent, 0);
-        write_rows(data + rows * Latent + r * (Latent / 32), (Buffer)codes, 1, Latent / 32, 0);
-        if (r + 2 * workers < rows)
-            set_flag(PIPE_MTE3, PIPE_MTE2, ev);
-    }
-}
-
 __aicore__ inline void add(__ubuf__ BF *x, __ubuf__ BF *y) {
     __VEC_SCOPE__ {
         auto all = pset_b32(PAT_ALL);
@@ -303,6 +300,43 @@ __aicore__ inline void merge(Feature x, Feature out, int rows, int lane, int wor
         wait_flag(PIPE_V, PIPE_MTE3, ev);
         write_rows((Bytes)(out + job * Part), (Buffer)(tile + Part), 1, Part * 2, 0);
         if (job + 2 * workers < count)
+            set_flag(PIPE_MTE3, PIPE_MTE2, ev);
+    }
+}
+
+// Read both halves in one contiguous transfer. Reuse the retired
+// Top-16 scratch for the normalized row and its compact MX packet.
+__aicore__ inline void fold_norm(__gm__ uint64_t *ctx, __gm__ float *prob, __gm__ BF *gamma, Data dst,
+                                  int rank, int rows, float eps, int lane, int workers) {
+    constexpr int Half = Latent / 2;
+    constexpr int Bank = ((Top + 1) * Latent * 2 + Top * 4 + 1023) & ~1023;
+    static_assert(2 * Bank + Latent * sizeof(BF) <= 248 * 1024);
+    auto g = reinterpret_cast<__ubuf__ BF *>(2 * Bank);
+    auto parts = shared_window(ctx, rank, rows);
+    if (lane < rows)
+        read_rows((Buffer)g, (Bytes)gamma, 1, Latent * sizeof(BF), 0);
+    for (int r = lane; r < rows; r += workers) {
+        auto tile = reinterpret_cast<__ubuf__ BF *>(((r / workers) & 1) * Bank);
+        auto result = tile + Top * Latent;
+        auto weights = reinterpret_cast<__ubuf__ float *>(result + Latent);
+        auto data = reinterpret_cast<Buffer>(tile + Latent);
+        auto codes = reinterpret_cast<__ubuf__ uint16_t *>(data + Latent);
+        auto ev = static_cast<event_t>((r / workers) & 1);
+        if (r >= 2 * workers)
+            wait_flag(PIPE_MTE3, PIPE_MTE2, ev);
+        read_rows((Buffer)tile, parts + r * Top * Latent * 2, 1, Top * Latent * 2, 0);
+        read_rows((Buffer)weights, (Bytes)(prob + r * Top), 1, Top * 4, 0);
+        set_flag(PIPE_MTE2, PIPE_V, ev);
+        wait_flag(PIPE_MTE2, PIPE_V, ev);
+        weighted<Half, Latent>(tile, weights, result);
+        weighted<Half, Latent>(tile + Half, weights, result + Half);
+        rms(result, g, tile, eps);
+        pack<Latent, true>(tile, data, codes);
+        set_flag(PIPE_V, PIPE_MTE3, ev);
+        wait_flag(PIPE_V, PIPE_MTE3, ev);
+        write_rows(dst + r * Latent, data, 1, Latent, 0);
+        write_rows(dst + rows * Latent + r * (Latent / 32), (Buffer)codes, 1, Latent / 32, 0);
+        if (r + 2 * workers < rows)
             set_flag(PIPE_MTE3, PIPE_MTE2, ev);
     }
 }

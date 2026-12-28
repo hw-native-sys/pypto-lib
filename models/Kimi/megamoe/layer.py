@@ -321,22 +321,27 @@ def multistream_moe(op: Experts, x, w: Weights, *, prefill=False, eps=1.0e-5):
     return projected + shared
 
 
-def mega_moe_from_routes(op: Experts, x, ids, probability, w: Weights, *, prefill=False, eps=1.0e-5):
-    """Execute both branches, TP8, EP and the final merge in a single mixed launch."""
+def _projections(w):
     projections = (w.latent_down, w.latent_up, w.shared.gate_up, w.shared.down)
-    if not all(isinstance(weight, MXProjection) for weight in projections):
+    if not all(isinstance(p, MXProjection) for p in projections):
         raise TypeError("Pack all four MX matrices with pack_projection before launching MegaMoE")
-    return op.mixed(x, ids, probability, projections, w.experts, w.gamma, prefill, eps)
+    return projections
+
+
+def mega_moe_from_routes(op: Experts, x, ids, probability, w: Weights, *, prefill=False, eps=1.0e-5):
+    """Use precomputed Top-16 IDs and probabilities on the group's stream."""
+    return op.mixed(x, ids, probability, _projections(w), w.experts, w.gamma, prefill, eps)
 
 
 def mega_moe(op: Experts, x, w: Weights, *, prefill=False, eps=1.0e-5):
-    """Score and select the experts, then issue a single MegaMoE on the same stream."""
+    """Launch the BF16 router, Top-16 and complete distributed FFN as one mixed kernel."""
     rows = x.size(0)
-    if not 1 <= rows <= 3200 or not 0 < eps < float("inf"):
-        raise ValueError("Expected 1..3200 local rows and a finite positive RMSNorm epsilon")
-    op._stream()
+    if not 1 <= rows <= 3200:
+        raise ValueError("Expected 1..3200 local rows")
     _check(x, (rows, WIDTH), BF, op.device)
-    _check(w.router, (ROUTED, WIDTH), BF, op.device)
-    _check(w.bias, (ROUTED,), torch.float32, op.device)
-    ids, probability = route(x, w.router, w.bias)
-    return mega_moe_from_routes(op, x, ids, probability, w, prefill=prefill, eps=eps)
+    ids = x.new_empty((rows, TOP_K), dtype=torch.int32)
+    probability = x.new_empty((rows, TOP_K), dtype=torch.float32)
+    return op.mixed(
+        x, ids, probability, _projections(w), w.experts, w.gamma, prefill, eps,
+        router=(w.router, w.bias),
+    )

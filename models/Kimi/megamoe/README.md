@@ -9,18 +9,24 @@ Both use the Simpler peer windows from the TP dependency in PR #2371.
 
 ## Execution
 
-`mega_moe` runs on the caller's NPU stream. Its graph contains the
-router matrix multiplication, Top-16 selection and one `kimi_megamoe`
-mixed kernel. The router produces 896 FP32 logits from BF16 input.
-The correction bias affects selection only. The selected probabilities
-are normalized without the bias. A caller that already has the logical
-IDs and probabilities can call `mega_moe_from_routes` directly.
+`mega_moe` enqueues one mixed `kimi_megamoe` kernel on the caller's NPU
+stream. It takes the BF16 input all the way through the router, Top-16,
+both expert branches, distributed exchanges and the final addition.
+Call `mega_moe_from_routes` with logical IDs and probabilities to skip
+the router inside the same kernel.
 
-After Top-16, the following operations are all inside that one launch.
+The router computes 896 FP32 logits per row. Cube splits K in contiguous
+groups of 128 channels and Vector adds the partial scores in order. The
+split depends on the original input length, including for tail blocks.
+It uses eight slices for 17 to 256 rows, four for 257 to 512, two for
+513 to 1024 and one elsewhere. Vector sorts groups of 32 and merges
+their leading candidates. The correction bias affects selection only.
+The normalized weights use the original sigmoid values.
 
-1. Vector workers quantize the local input once. Cube workers project
-   it to 3584 latent channels while Vector workers gather the E4M3
-   activation and its E8M0 scales for the TP8 shared expert.
+1. Vector workers quantize the input while Cube computes router scores.
+   Below 224 rows the initial TP8 gather can also overlap scoring.
+   Vector selects Top-16 while Cube projects the input to 3584 latent
+   channels. The TP8 shared expert uses E4M3 data and E8M0 scales.
 2. The shared gate/up projection runs alongside EP dispatch and stable
    expert ordering. Shared SiTU rounds each branch to BF16, multiplies
    and quantizes the 768-channel shard for the shared down projection.
@@ -36,13 +42,16 @@ After Top-16, the following operations are all inside that one launch.
    Vector workers combine in fixed Top-16 order in FP32. Matrix
    storage uses 16-row alignment. Reads, GEMM sizes, Vector work,
    FIX writes and return messages use live row counts.
-5. Apply RMSNorm with the checkpoint epsilon (default 1e-5), quantize,
-   project back to 7168 channels and add the shared branch.
+5. Keep the combined BF16 row in UB for RMSNorm with the checkpoint
+   epsilon (default 1e-5). Quantize, project back to 7168 channels and
+   add the shared branch.
 
 A single launch handles 1 to 3200 local rows. It reuses scratch across
-device-side blocks of at most 400 rows. A 3200-row prompt therefore
-executes eight blocks inside the same kernel. The caller must keep
-weights, the process group and the captured graph alive through replay.
+device-side blocks of 400 rows. With sufficient peer window space,
+the last full block absorbs a tail of up to 64 rows. A 401-row request
+then uses one block and a 3200-row prompt uses eight. Smaller windows
+that can fit 400 rows keep the tail separate when necessary. Keep the
+weights, process group and captured graph alive through replay.
 
 `prefill=True` selects fused routed SiTU arithmetic. Decode rounds
 both branches to BF16 before multiplication. The shared expert always
@@ -74,9 +83,14 @@ scale the split and keep both groups active.
   all peers release the TP window, these workers return each completed
   row tile to its original Top-16 slots as later tiles are computed.
   Each output slot is released only after all senders have read it.
-* The rings hold eight row tiles on two or eight ranks and sixteen on
-  four ranks. The host queries the compiled library for the largest
-  scratch layout needed across all blocks, including the tail.
+* Each row tile holds up to 288 rows. The rings hold eight tiles on
+  two or eight ranks and sixteen on four ranks. The host queries the
+  compiled library for the largest scratch layout across all blocks,
+  including the tail. The standalone routed call uses the same pipeline.
+* On blocks of at least 224 local rows, the shared down projection starts
+  on the first 128 rows per rank while Vector activates the remainder.
+  Gate/Up Cubes can compute the next block's router scores while Down
+  and the current EP return are still in progress.
 
 On eight ranks, workers that finish Gate/Up can gather the next full
 block's first TP slice into the retired dispatch region. Cube can start
@@ -161,7 +175,8 @@ Build with the Kimi TP source present. Separate worktrees can share a
 build directory by setting `PYPTO_PROG_BUILD_DIR`, adding both roots
 to `PYTHONPATH`, and setting `KIMI_TP_DIR` to the TP source directory.
 Use the Simpler A5 onboard host runtime and a CANN-compatible torch_npu.
-The router needs a Torch build that supports `torch.mm(..., out_dtype=torch.float32)`.
+The standalone router used for validation needs a Torch build that
+supports `torch.mm(..., out_dtype=torch.float32)`.
 Set `KIMI_HOST_RUNTIME` to the A5 onboard `libhost_runtime.so` when it is
 installed outside the Simpler source tree.
 The build generates `megamoe.so`, `megamoe_ep4.so` and `megamoe_ep8.so`.
@@ -199,8 +214,8 @@ python -m models.Kimi.megamoe.validate --prepared "$FIXTURE_DIR" --world-size "$
 ```
 
 Both public entry points must agree bit for bit. Each complete FFN result
-and each block of a multi-block prompt must have relative L2 error below
-1%, including the one-row tail of the 401-row case. The CPU reference
+and each 400-row validation slice must have relative L2 error below
+1%, including the last row of the 401-row case. The CPU reference
 accumulates the router dot products in FP64 and rounds to FP32 before
 sigmoid and bias correction. The Top-16 expert set must match exactly.
 Dense projection inputs and weights use group-32 MXFP8 quantization.

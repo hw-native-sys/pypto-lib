@@ -16,7 +16,8 @@ constexpr int Top = 16;
 constexpr int Hidden = 3584;
 constexpr int Scale = Hidden / 32;
 constexpr int Packet = (Hidden + Scale + 31) & ~31;
-constexpr int Slots = 400 * Top;
+constexpr int MaxLocalRows = 464;
+constexpr int Slots = MaxLocalRows * Top;
 constexpr int IndexBytes = Slots * sizeof(int);
 // Each source has a distinct descriptor and payload region. At least two
 // Vector workers participate. A worker receives an aligned descriptor stripe.
@@ -25,7 +26,6 @@ static_assert(World == 2 || World == 4 || World == 8);
 // The in-place filter reserves a 64-word read lead plus its last
 // masked register. A stripe is at most World * Slots / 2 indices.
 constexpr int Meta = (World / 2) * IndexBytes + 512;
-constexpr int DataOffset = (World - 1) * IndexBytes;
 constexpr int Histogram = 64;
 constexpr int Counts = Meta + 64 * Histogram * 4;
 constexpr int Prefix = Counts + 256;
@@ -35,8 +35,14 @@ constexpr int PacketBanks = 8;
 static_assert(Transfer + PacketBanks * Packet <= 192 * 1024);
 static_assert(Experts < 32);
 
+// Metadata is packed for the live token count. The final block can
+// absorb a short tail without increasing the default symmetric window.
+__aicore__ inline int packet_offset(int slots) {
+    return (World - 1) * slots * sizeof(int);
+}
+
 __aicore__ inline int return_offset(int tokens) {
-    return (DataOffset + (World - 1) * tokens * Packet + 511) & ~511;
+    return (packet_offset(tokens * Top) + (World - 1) * tokens * Packet + 511) & ~511;
 }
 
 #ifdef __DAV_VEC__
@@ -188,7 +194,7 @@ __aicore__ inline void dispatch(__gm__ uint64_t *ctx, __gm__ BF *latent, Bytes x
             if (!((used >> dest) & 1u))
                 continue;
             int row = (World - peer - 1) * tokens + token;
-            write_rows(payload(ctx, dest) + DataOffset + row * Packet, output, 1, Hidden + Scale, 0);
+            write_rows(payload(ctx, dest) + packet_offset(slots) + row * Packet, output, 1, Hidden + Scale, 0);
         }
         if (token + 2 * workers < tokens)
             set_flag(PIPE_MTE3, PIPE_MTE2, ev);
@@ -330,7 +336,7 @@ __aicore__ inline void reorder(__gm__ uint64_t *ctx, Bytes x, Bytes scale, __gm_
                 read_rows(packet, x + key * Hidden, 1, Hidden, 0);
                 read_rows(packet + Hidden, scale + key * Scale, 1, Scale, 0);
             } else {
-                read_rows(packet, local + DataOffset + (key - slots / Top) * Packet, 1, Hidden + Scale, 0);
+                read_rows(packet, local + packet_offset(slots) + (key - slots / Top) * Packet, 1, Hidden + Scale, 0);
             }
             set_flag(PIPE_MTE2, PIPE_MTE3, ev);
             wait_flag(PIPE_MTE2, PIPE_MTE3, ev);
@@ -391,14 +397,7 @@ __aicore__ inline int return_range(__gm__ uint64_t *ctx, Bytes x, __gm__ int *or
     }
 }
 
-__aicore__ inline void send_back(__gm__ uint64_t *ctx, Bytes x, __gm__ int *origin, int rank, int slots) {
-    int id = get_block_idx() * 2 + get_subblockid();
-    int active = ld_dev((Words)(origin + slots * World), 0);
-    return_range(ctx, x, origin, rank, slots, active, id, get_block_num() * 2);
-    rendezvous(ctx, rank, Stage::Return);
-}
-
-template <int Slice>
+template <int Slice, int Stride = Slice>
 __aicore__ inline void weighted(__ubuf__ BF *parts, __ubuf__ float *weights, __ubuf__ BF *output) {
     __VEC_SCOPE__ {
         auto all = pset_b32(PAT_ALL);
@@ -413,7 +412,7 @@ __aicore__ inline void weighted(__ubuf__ BF *parts, __ubuf__ float *weights, __u
             for (uint16_t j = 0; j < static_cast<uint16_t>(Slice / 64); ++j) {
                 vector_bf16 y;
                 vector_f32 val;
-                vlds(y, parts, r * Slice + j * 64, UNPK_B16);
+                vlds(y, parts, r * Stride + j * 64, UNPK_B16);
                 vcvt(val, y, all, PART_EVEN);
                 vmula(sums[j], val, weight, all);
             }

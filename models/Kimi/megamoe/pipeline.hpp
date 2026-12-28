@@ -41,6 +41,14 @@ static_assert(RingSlots >= 2 && DownPanels >= DownWorkers);
 // the 28 down panels, then each sender releases its share of the output.
 using Progress = __gm__ uint32_t *;
 
+#ifdef __DAV_VEC__
+__aicore__ inline void reset_progress(__gm__ int *hist, int lane, int workers) {
+    for (int i = lane; i < ProgressWords; i += workers)
+        st_dev(0u, (Progress)(hist + i), 0);
+    dsb(DSB_DDR);
+}
+#endif
+
 // Put adjacent tile counters on separate lines. The last two words hold the TP acknowledgments.
 __aicore__ inline int progress_index(int tile) {
     return (tile % ProgressLines) * WordsPerLine + tile / ProgressLines;
@@ -203,6 +211,7 @@ __aicore__ inline void expert_tiles(Data x, Data xs, Data w, Data ws, Data q, Da
     drain(sequence);
 }
 
+template <bool Shared = true>
 __aicore__ inline void pipeline_experts(__gm__ uint64_t *ctx, Data x, Data xs, Data gate, Data gs, Data down,
                                         Data ds, Feature scratch, Feature out, __gm__ int *origin,
                                         __gm__ int64_t *counts, Progress ready, int rank, int tokens, int head,
@@ -215,7 +224,7 @@ __aicore__ inline void pipeline_experts(__gm__ uint64_t *ctx, Data x, Data xs, D
         expert_tiles<true>(x, xs, gate, gs, q, qs, scratch, counts, ready, core, producers, split);
 #ifdef __DAV_VEC__
         // The next input is packed already. Reuse the retired EP dispatch area until the next gather.
-        if (Ranks == 8 && next == LocalRows) {
+        if (Shared && Ranks == 8 && next == LocalRows) {
             auto packet = reinterpret_cast<Data>(out + tokens * Width);
             int lane = 2 * core + get_subblockid();
             exchange<false, true>(ctx, packet, rank, next, lane, 2 * producers, 0, head, head);
@@ -225,15 +234,17 @@ __aicore__ inline void pipeline_experts(__gm__ uint64_t *ctx, Data x, Data xs, D
         int id = core - producers;
 #ifdef __DAV_VEC__
         if (get_subblockid() == 1) {
-            pull_reduce(ctx, out, rank, tokens, id, senders, head);
-            // Release the TP window locally, then acknowledge all remote readers.
-            auto done = ready + ProgressWords - 2;
-            dsb(DSB_DDR);
-            atomicAdd(done, 1u);
-            wait_ready(done, senders);
-            peers(ctx, rank, Stage::Acquire, id, senders);
-            atomicAdd(done + 1, 1u);
-            wait_ready(done + 1, senders);
+            if constexpr (Shared) {
+                pull_reduce(ctx, out, rank, tokens, id, senders, head);
+                // Release the TP window locally, then acknowledge all remote readers.
+                auto done = ready + ProgressWords - 2;
+                dsb(DSB_DDR);
+                atomicAdd(done, 1u);
+                wait_ready(done, senders);
+                peers(ctx, rank, Stage::Acquire, id, senders);
+                atomicAdd(done + 1, 1u);
+                wait_ready(done + 1, senders);
+            }
             send_tiles(ctx, scratch, origin, counts, ready, rank, tokens * Top, id, senders);
             return;
         }

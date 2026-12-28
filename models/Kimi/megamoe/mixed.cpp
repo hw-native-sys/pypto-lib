@@ -6,11 +6,8 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
-#include "panels.hpp"
-#include "quant.hpp"
-#include "routing.hpp"
-
 #include "barrier.hpp"
+#include "pipeline.hpp"
 
 extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_routed(
     __gm__ uint64_t *ctx, __gm__ bfloat16_t *latent, __gm__ int *ids, __gm__ float *prob,
@@ -19,16 +16,10 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_routed(
     __gm__ int *origin, __gm__ int *histograms, __gm__ int64_t *counts, __gm__ bfloat16_t *intermediate,
     __gm__ bfloat16_t *out, int rank, int tokens, int split) {
     using namespace k31;
-    constexpr int D = 3584, FF = 3072;
     int core = get_block_idx(), cores = get_block_num();
-    // Relinquishing half of the weight expansion bandwidth only pays
-    // once there is enough activation or peer traffic to keep AIV1 busy.
-    // All ranks agree on the source length, including when an owner is idle.
-    constexpr int ReturnThreshold = KIMI_EP_SIZE == 2 ? 32 : KIMI_EP_SIZE == 4 ? 64 : 112;
-    static_assert(ReturnThreshold <= 192);
-    const bool wide_columns = tokens < ReturnThreshold && tokens <= 64;
-    const bool overlap_activation = tokens >= 192;
-    const bool overlap_return = tokens >= ReturnThreshold;
+    bool overlap = tokens >= PipelineRows && cores > 1;
+    bool transfer = tokens >= ReturnThreshold;
+    bool wide = !transfer && tokens <= 64;
 #ifdef __DAV_VEC__
     int lane = 2 * core + get_subblockid();
     int workers = 2 * cores;
@@ -38,78 +29,47 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_routed(
     reorder(ctx, q, qs, ids, expanded, factors, origin, histograms, counts, rank, slots);
 #endif
     barrier();
-    if (overlap_activation)
-        grouped<D, FF * 2, true>(expanded, factors, gate_up, scale_a, intermediate, counts, 28, core, cores);
-    else if (wide_columns)
-        grouped<D, FF * 2, false, 256>(expanded, factors, gate_up, scale_a, intermediate, counts, 28, core, cores);
-    else
-        grouped<D, FF * 2, false>(expanded, factors, gate_up, scale_a, intermediate, counts, 28, core, cores);
-    if (!overlap_activation)
-        barrier();
+    if (overlap) {
 #ifdef __DAV_VEC__
-    if (overlap_activation) {
-        if (get_subblockid() == 1) {
-            int first = 0;
-            for (int e = 0; e < 28; e += ExpertsPerWave) {
-                int size = 0;
-                for (int i = e; i < e + ExpertsPerWave && i < 28; ++i)
-                    size += ld_dev((__gm__ uint64_t *)(counts + i), 0);
-                wait_intra_block(PIPE_S, e / ExpertsPerWave);
-                order<PIPE_S, PIPE_MTE2>();
-                if (split)
-                    quantize<FF, true, true>(intermediate + first * 2 * FF, expanded + first * FF,
-                                             factors + first * (FF / 32), size, core, cores);
-                else
-                    quantize<FF, true, false>(intermediate + first * 2 * FF, expanded + first * FF,
-                                             factors + first * (FF / 32), size, core, cores);
-                // A 3072-wide row cannot overwrite the next 3584-wide input.
-                pipe_barrier(PIPE_ALL);
-                // The down projection writes a narrower row than the
-                // gate/up row it replaces. It may recycle this prefix.
-                if (e + ExpertsPerWave == FirstConsumerGroup || e + ExpertsPerWave == 28)
-                    set_intra_block(PIPE_MTE3, e + ExpertsPerWave == FirstConsumerGroup ? 8 : 9);
-                first += size;
-            }
-        }
-    } else {
-        int live = ld_dev((__gm__ uint32_t *)(origin + World * slots), 0);
-        if (split)
-            quantize<FF, true, true>(intermediate, expanded, factors, live, lane, workers);
-        else
-            quantize<FF, true, false>(intermediate, expanded, factors, live, lane, workers);
-    }
+        reset_progress(histograms, lane, workers);
 #endif
-    if (!overlap_activation)
         barrier();
-    if (overlap_return)
-        grouped<FF, D, true>(expanded, factors, down, scale_b, intermediate, counts, 28, core, cores,
-                             overlap_activation);
-    else if (wide_columns)
-        grouped<FF, D, false, 256>(expanded, factors, down, scale_b, intermediate, counts, 28, core, cores);
-    else
-        grouped<FF, D, false>(expanded, factors, down, scale_b, intermediate, counts, 28, core, cores);
-    if (!overlap_return)
+        pipeline_experts<false>(ctx, expanded, factors, gate_up, scale_a, down, scale_b, intermediate, out,
+                                origin, counts, (Progress)histograms, rank, tokens, 0, split, core, cores, 0);
+    } else {
+        if (wide)
+            grouped<Latent, 2 * FFN, false, 256>(expanded, factors, gate_up, scale_a, intermediate, counts,
+                                                 Experts, core, cores);
+        else
+            grouped<Latent, 2 * FFN, false>(expanded, factors, gate_up, scale_a, intermediate, counts,
+                                            Experts, core, cores);
         barrier();
 #ifdef __DAV_VEC__
-    if (overlap_return) {
-        if (get_subblockid() == 1) {
-            int first = 0;
-            for (int e = 0; e < 28; e += ExpertsPerWave) {
-                int size = 0;
-                for (int i = e; i < e + ExpertsPerWave && i < 28; ++i)
-                    size += ld_dev((__gm__ uint64_t *)(counts + i), 0);
-                wait_intra_block(PIPE_S, e / ExpertsPerWave);
-                order<PIPE_S, PIPE_MTE2>();
-                return_range(ctx, (Data)(intermediate + first * D), origin + first, rank, slots, size, core, cores);
-                first += size;
-            }
-        }
-        rendezvous(ctx, rank, Stage::Return);
-    } else {
-        send_back(ctx, (Data)intermediate, origin, rank, slots);
+        int live = ld_dev((Words)(origin + World * slots), 0);
+        if (split)
+            quantize<FFN, true, true>(intermediate, expanded, factors, live, lane, workers);
+        else
+            quantize<FFN, true, false>(intermediate, expanded, factors, live, lane, workers);
+#endif
+        barrier();
+        if (transfer)
+            grouped<FFN, Latent, true, 128, ShortTail>(expanded, factors, down, scale_b, intermediate, counts,
+                                                      Experts, core, cores);
+        else if (wide)
+            grouped<FFN, Latent, false, 256>(expanded, factors, down, scale_b, intermediate, counts,
+                                             Experts, core, cores);
+        else
+            grouped<FFN, Latent, false>(expanded, factors, down, scale_b, intermediate, counts, Experts, core, cores);
+        if (!transfer)
+            barrier();
+#ifdef __DAV_VEC__
+        return_experts(ctx, intermediate, origin, counts, rank, slots, core, cores, transfer);
+#endif
     }
+#ifdef __DAV_VEC__
+    rendezvous(ctx, rank, Stage::Return);
     converge();
-    if (wide_columns)
+    if (wide)
         fold<512>(ctx, prob, out, rank, tokens);
     else
         fold<1792>(ctx, prob, out, rank, tokens);

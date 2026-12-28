@@ -20,6 +20,7 @@ LATENT = 3584
 LOCAL_EXPERTS = 28
 TOP_K = 16
 CHUNK = 400
+MAX_BLOCK = 464
 INPUT_WIDTH = 7168
 INPUT_PACKET = INPUT_WIDTH + INPUT_WIDTH // 32
 
@@ -38,6 +39,23 @@ def _check(x, shape, dtype, device):
         raise ValueError(f"Expected contiguous {dtype} {shape} for inference on {device}")
 
 
+def window_bytes(tokens, world):
+    """The dispatch descriptors, MX packets and overlaid TP/EP responses."""
+    packet = (LATENT + LATENT // 32 + 31) & ~31
+    dispatch = (world - 1) * tokens * (TOP_K * 4 + packet)
+    return ((dispatch + 511) & ~511) + tokens * TOP_K * LATENT * 2
+
+
+def block_rows(rows, world, capacity):
+    """Merge up to 64 tail rows into the last full block if the window permits it."""
+    if rows <= CHUNK:
+        return rows
+    last = CHUNK + rows % CHUNK
+    if last <= MAX_BLOCK and window_bytes(last, world) <= capacity:
+        return last
+    return CHUNK
+
+
 class Experts:
     """Local or peer route owner with one resident EP32 shard per physical rank."""
 
@@ -54,7 +72,7 @@ class Experts:
         self.lib = ct.CDLL(str(library))
         if self.lib.moe_arity() != self.world:
             raise ValueError("Wrong EP group size")
-        for fn in (self.lib.run_routed, self.lib.run_situ):
+        for fn in (self.lib.run_routed, self.lib.run_situ, self.lib.run_megamoe):
             fn.restype = None
 
     def _stream(self):
@@ -62,15 +80,13 @@ class Experts:
             raise RuntimeError("Run expert kernels on the group's ordered stream")
         return ct.c_void_p(self.pair.stream.npu_stream)
 
-    def _grid(self, tokens):
-        if not 1 <= tokens <= CHUNK:
-            raise ValueError("Each EP call must have 1..400 source tokens")
+    def _grid(self, tokens, limit=CHUNK):
+        if not 1 <= tokens <= limit:
+            raise ValueError(f"Each EP call must have 1..{limit} source tokens")
         slots = tokens * TOP_K
         # Return slots follow dispatch packets at a 512-byte boundary.
         # Both are live until their last reader finishes this launch.
-        packet = (LATENT + LATENT // 32 + 31) & ~31
-        dispatch = (self.world - 1) * (CHUNK * TOP_K * 4 + tokens * packet)
-        if ((dispatch + 511) & ~511) + slots * LATENT * 2 > self.pair.capacity:
+        if window_bytes(tokens, self.world) > self.pair.capacity:
             raise ValueError("The symmetric window cannot hold the dispatch and return rows")
         vector_limit = getattr(self.pair, "commit_workers", self.pair.workers)
         workers = min(self.pair.cubes, vector_limit // 2)
@@ -85,8 +101,8 @@ class Experts:
             _check(weights[2 * i], (LOCAL_EXPERTS, n // 128, k // 32, 128, 16), torch.uint8, self.device)
             _check(weights[2 * i + 1], (LOCAL_EXPERTS, n // 128, 8, k // 64, 16, 2), torch.uint8, self.device)
 
-    def mixed(self, x, ids, probability, projections, experts, gamma, prefill, eps):
-        """Launch all work after Top-16 on the group's current stream."""
+    def mixed(self, x, ids, probability, projections, experts, gamma, prefill, eps, *, router=None):
+        """With a router, write the selected IDs and probabilities. Otherwise consume them."""
         stream = self._stream()
         rows = x.size(0)
         if not 1 <= rows <= 3200 or not 0 < eps < float("inf"):
@@ -95,6 +111,12 @@ class Experts:
         _check(ids, (rows, TOP_K), torch.int32, self.device)
         _check(probability, (rows, TOP_K), torch.float32, self.device)
         _check(gamma, (LATENT,), torch.bfloat16, self.device)
+        gate = bias = None
+        if router is not None:
+            weight, correction = router
+            _check(weight, (32 * LOCAL_EXPERTS, INPUT_WIDTH), torch.bfloat16, self.device)
+            _check(correction, (32 * LOCAL_EXPERTS,), torch.float32, self.device)
+            gate, bias = _ptr(weight), _ptr(correction)
         self._check_experts(experts)
         dense = []
         shapes = ((LATENT, INPUT_WIDTH), (INPUT_WIDTH, LATENT), (1536, INPUT_WIDTH), (INPUT_WIDTH, 768))
@@ -105,8 +127,8 @@ class Experts:
 
         # Reuse one chunk's scratch across the entire prompt. Size the
         # expert buffers for all physical sources choosing this rank.
-        t = min(rows, CHUNK)
-        slots, cores = self._grid(t)
+        t = block_rows(rows, self.world, self.pair.capacity)
+        slots, cores = self._grid(t, MAX_BLOCK)
         limit = slots * self.world
         out = torch.empty_like(x)
         shared = x.new_empty((8 * t, INPUT_WIDTH))
@@ -117,13 +139,13 @@ class Experts:
         hist = ids.new_empty((cores * 2, 64))
         counts = ids.new_empty((LOCAL_EXPERTS,), dtype=torch.int64)
         # Gate/Up stays in UB on the overlapping path. Short tails still use the full layout.
-        intermediate = x.new_empty((self.lib.megamoe_scratch(rows, cores),))
+        intermediate = x.new_empty((self.lib.megamoe_workspace(rows, cores, t),))
         tensors = (x, ids, probability, *dense, *experts, gamma, shared, latent, expanded,
                    factors, origin, hist, counts, intermediate, out)
-        launch = self.lib.run_megamoe
-        launch.restype = None
-        launch(stream, self.pair.context, *map(_ptr, tensors), self.pair.rank, rows, cores,
-               int(not prefill), ct.c_float(eps))
+        self.lib.run_megamoe(
+            stream, self.pair.context, *map(_ptr, tensors), self.pair.rank, rows, cores,
+            int(not prefill), ct.c_float(eps), gate, bias, t,
+        )
         return out
 
     def routed(self, x, ids, probability, weights, *, prefill=False):
@@ -148,7 +170,7 @@ class Experts:
         # expert hot spot. The second GEMM reuses both first-GEMM operands.
         # The mixed grid consumes local dispatch data before GMM1
         # starts. Reuse the first bytes of its output until that barrier.
-        tmp = x.new_empty((slots * self.world, 6144))
+        tmp = x.new_empty((self.lib.megamoe_workspace(t, workers, t),))
         dispatch = tmp.view(torch.uint8).view(-1)
         q = dispatch[:t * LATENT]
         qs = dispatch[t * LATENT:t * (LATENT + LATENT // 32)]
