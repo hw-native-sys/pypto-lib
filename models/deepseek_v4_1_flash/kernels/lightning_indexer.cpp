@@ -112,6 +112,9 @@
 #include <pto/pto-inst.hpp>
 #include "tensor.h"
 #include "intrinsic.h"
+#if defined(INDEXER_QUERY) && defined(__DAV_VEC__)
+#include "index_query.hpp"
+#endif
 #endif
 
 #if defined(INDEXER_PROJECTION) || defined(INDEXER_QUERY) || defined(INDEXER_CANDIDATES) || \
@@ -2021,131 +2024,32 @@ __aicore__ inline IndexRopeRow index_rope_row(
     return {data<float>(args, table) + offset, data<float>(args, table + 1) + offset + width - 32};
 }
 
-// Share a token's rotary coefficients across a contiguous group of heads. Each
-// half-head produces two UE8M0 bytes and 32 bytes of packed E2M1 data.
-__tf__ __aicore__ inline void quantize_query_heads(
-    __ubuf__ bfloat16_t* src, __ubuf__ float* cosine, __ubuf__ float* sine,
-    __ubuf__ uint8_t* dst, __ubuf__ int32_t* scales, uint16_t heads, bool dense) {
-    __VEC_SCOPE__ {
-        const auto full = pset_b32(PAT_ALL);
-        uint32_t half_count = 32, input_count = 64;
-        const auto lower = plt_b32(half_count, POST_UPDATE);
-        const auto input_b16 = plt_b16(input_count, POST_UPDATE);
-        MaskReg upper;
-        pnot(upper, lower, full);
-        RegTensor<float> cosv, sinv;
-        vlds(cosv, cosine, 0, NORM);
-        vlds(sinv, sine, 0, NORM);
-        for (uint16_t head = 0; head < heads; ++head) {
-            #pragma unroll
-            for (uint16_t segment = 0; segment < 2; ++segment) {
-                RegTensor<bfloat16_t> bf, rounded, discard;
-                RegTensor<float> values;
-                vlds(bf, src, head * 128 + segment * 64, UNPK_B16);
-                vcvt(values, bf, full, PART_EVEN);
-                if (segment == 1) {
-                    RegTensor<float> even, odd, a, b, real, imag, unused;
-                    vdintlv(even, odd, values, values);
-                    vmul(a, even, cosv, lower, MODE_ZEROING);
-                    vmul(b, odd, sinv, lower, MODE_ZEROING);
-                    vsub(real, a, b, lower, MODE_ZEROING);
-                    vmul(a, even, sinv, lower, MODE_ZEROING);
-                    vmul(b, odd, cosv, lower, MODE_ZEROING);
-                    vadd(imag, a, b, lower, MODE_ZEROING);
-                    vintlv(values, unused, real, imag);
-                    vcvt(bf, values, full, ROUND_R, RS_DISABLE, PART_EVEN);
-                    vcvt(values, bf, full, PART_EVEN);
-                }
-                RegTensor<float> magnitude, lo, hi, maximum, inverse;
-                RegTensor<int32_t> exponent, bits, inverse_exponent, second;
-                vabs(magnitude, values, full);
-                vcmax(lo, magnitude, lower);
-                vcmax(hi, magnitude, upper);
-                vdup(lo, lo, full, POS_LOWEST, MODE_ZEROING);
-                vdup(hi, hi, full, POS_LOWEST, MODE_ZEROING);
-                vsel(maximum, lo, hi, lower);
-                vmaxs(maximum, maximum, 7.052966104933725e-38f, full, MODE_ZEROING);
-                vmuls(maximum, maximum, 1.0f / 6.0f, full, MODE_ZEROING);
-                vadds(bits, reinterpret_cast<RegTensor<int32_t>&>(maximum), 8388607, full, MODE_ZEROING);
-                vshrs(exponent, bits, 23, full, MODE_ZEROING);
-                vdup(inverse_exponent, 254, full, MODE_ZEROING);
-                vsub(inverse_exponent, inverse_exponent, exponent, full, MODE_ZEROING);
-                vshls(reinterpret_cast<RegTensor<int32_t>&>(inverse), inverse_exponent, 23, full, MODE_ZEROING);
-                vmul(values, values, inverse, full, MODE_ZEROING);
-                vcvt(bf, values, full, ROUND_R, RS_DISABLE, PART_EVEN);
-                vdintlv(rounded, discard, bf, bf);
-                vector_f4e2m1x2 fp4;
-                vcvt(fp4, rounded, input_b16, ROUND_R, PART_P0);
-                vsts(reinterpret_cast<RegTensor<uint8_t>&>(fp4), dst, head * 64 + segment * 32, PK4_B32, input_b16);
-                // Dense has two scale planes; sparse keeps all four UE8M0 bytes of a head together.
-                const uint32_t pair = dense ? segment * 32 + head * 2 : head * 4 + segment * 2;
-                vdup(second, exponent, full, POS_HIGHEST, MODE_ZEROING);
-                vsts(exponent, scales, pair, ONEPT_B32, full);
-                vsts(second, scales, pair + 1, ONEPT_B32, full);
-            }
-        }
-    }
-}
-
+#if defined(INDEXER_QUERY)
 __aicore__ inline void publish_query(__gm__ int64_t* args) {
     constexpr int payload_arg = 4;
     const int tokens = args[payload_arg + 2], workers = get_block_num(args);
     const int64_t row_stride = args[payload_arg + 3];
     auto sf = reinterpret_cast<__gm__ Tensor*>(args[payload_arg + 1]);
     const bool dense = sf->shapes[1] == 2;
-    // A dense scale plane has two bytes per head. Give each 32-byte
-    // segment a single writer even when a chunk has only one query.
-    constexpr int heads = 16, groups = 32 / heads;
-    // Separate input and output credits let the next load overlap FP4 cast and writeback.
-    __ubuf__ bfloat16_t inputs[2][16 * 128];
-    __ubuf__ float cosines[2][64], sines[2][64];
-    __ubuf__ uint8_t payloads[2][16 * 64], scale_bytes[2][64];
-    __ubuf__ int32_t exponents[64];
-    for (int slot = 0; slot < 2; ++slot) {
-        set_flag(PIPE_V, PIPE_MTE2, event_t(slot));
-        set_flag(PIPE_MTE3, PIPE_V, event_t(slot));
-    }
-    int iteration = 0;
-    for (int work = get_block_idx(args); work < tokens * groups; work += workers) {
-        const int slot = iteration++ & 1;
-        event_t ready = event_t(slot);
-        auto src = inputs[slot];
-        auto cosine = cosines[slot];
-        auto sine = sines[slot];
-        auto packed = payloads[slot];
-        auto codes = scale_bytes[slot];
-        wait_flag(PIPE_V, PIPE_MTE2, ready);
-        const int token = work / groups, head = work % groups * heads;
+    constexpr int heads = index_query::kHeadsPerGroup;
+    const auto load = [&](int token, int head, __ubuf__ bfloat16_t* src,
+                          __ubuf__ float* cosine, __ubuf__ float* sine) __aicore__ {
         const auto rope = index_rope_row(args, 1, data<int32_t>(args, 3) + token);
         deep_gemm::copy_gm_to_ub(src, data<bfloat16_t>(args, 0) + token * row_stride + head * 128, 1, heads * 128, 0);
         deep_gemm::copy_gm_to_ub(cosine, rope.cosine, 1, 32, 0);
         deep_gemm::copy_gm_to_ub(sine, rope.sine, 1, 32, 0);
-        set_flag(PIPE_MTE2, PIPE_V, ready);
-        wait_flag(PIPE_MTE2, PIPE_V, ready);
-        wait_flag(PIPE_MTE3, PIPE_V, ready);
-        quantize_query_heads(src, cosine, sine, packed, exponents, heads, dense);
-        set_flag(PIPE_V, PIPE_MTE2, ready);
-        Vec<int32_t, 64> exp;
-        Vec<uint8_t, 64> bytes;
-        TASSIGN(exp, reinterpret_cast<uintptr_t>(exponents));
-        TASSIGN(bytes, reinterpret_cast<uintptr_t>(codes));
-        TCVT(bytes, exp, RoundMode::CAST_RINT);
-        set_flag(PIPE_V, PIPE_MTE3, ready);
-        wait_flag(PIPE_V, PIPE_MTE3, ready);
-        const int row = token * 32 + head;
+    };
+    const auto store = [&](int row, __ubuf__ uint8_t* packed, __ubuf__ uint8_t* codes) __aicore__ {
         deep_gemm::copy_ub_to_gm(data<uint8_t>(args, payload_arg) + row * 64, packed, 1, heads * 64, 0);
         // One AIV owns both half-heads, including the full sparse scale row.
         for (int pair = 0; pair < (dense ? 2 : 1); ++pair) {
             const auto offset = indexer_metadata::scale_pair_byte_offset(sf, row, pair, tokens * 32);
             deep_gemm::copy_ub_to_gm(data<uint8_t>(args, payload_arg + 1) + offset, codes + pair * 32, 1, heads * (dense ? 2 : 4), 0);
         }
-        set_flag(PIPE_MTE3, PIPE_V, ready);
-    }
-    for (int slot = 0; slot < 2; ++slot) {
-        wait_flag(PIPE_V, PIPE_MTE2, event_t(slot));
-        wait_flag(PIPE_MTE3, PIPE_V, event_t(slot));
-    }
+    };
+    index_query::publish(tokens, get_block_idx(args), workers, dense, load, store);
 }
+#endif
 #endif
 
 // ---------------- K publish (vector) ----------------

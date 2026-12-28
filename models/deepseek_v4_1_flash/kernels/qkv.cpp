@@ -30,6 +30,9 @@ SOFTWARE.
 #include "intrinsic.h"
 #include <cstdint>
 #include <c_api/asc_simd.h>
+#if defined(QKV_INDEXED) && defined(__DAV_VEC__)
+#include "index_query.hpp"
+#endif
 
 namespace qkv_device {
 #ifdef QKV_TRANSFORM_ONLY
@@ -415,7 +418,8 @@ inline constexpr uint32_t kKVCacheSlotBytes = kKVLatentDim + kKVLatentDim / MX_S
 
 inline constexpr uint32_t kWeightFreeEventBase = 0, kWeightReadyEventBase = 4;
 inline constexpr uint32_t kDownL1Released = 10;
-inline constexpr uint32_t kWeightDrainEvent = 8, kQFirstReadyEvent = 13, kQReadyEvent = 14, kQKVReadyEvent = 15;
+inline constexpr uint32_t kWeightDrainEvent = 8, kIndexReadyEvent = 9;
+inline constexpr uint32_t kQFirstReadyEvent = 13, kQReadyEvent = 14, kQKVReadyEvent = 15;
 
 inline constexpr PipeEvent<PIPE_MTE2, PIPE_V> kRawFull{0}, kTransformFull{6};
 inline constexpr PipeEvent<PIPE_V, PIPE_MTE2> kRawEmpty{0};
@@ -921,6 +925,38 @@ __aicore__ inline void prefetch_q_weight(__gm__ float8_e4m3_t* weights, uint32_t
     notify<PIPE_MTE2, PIPE_V>(kRawFull, 1);
 }
 
+// The last 4096 columns contain Index-Q. Rotate the last full wave to the front so all
+// Index-Q rows are ready before the end of the main projection. Both weight producers
+// and the Cube use the same physical column, leaving the BF16 output layout unchanged.
+template <uint32_t N, uint32_t Tile, bool Full>
+struct QuerySchedule {
+#ifdef QKV_INDEXED
+    static constexpr bool kOverlap = Full;
+#else
+    static constexpr bool kOverlap = false;
+#endif
+    static constexpr uint32_t kWidth = kNumAICores * Tile;
+    static constexpr uint32_t kBegin = kOverlap ? N - kWidth : 0;
+    // The Cube loads the suffix directly during the last M tile. Keep the first wave
+    // pre-staged and let the AIVs publish Index-Q while the Cube finishes the main query.
+    static constexpr uint32_t kDirectWaves = !kOverlap ? 0 : (Tile == 192 ? 5 : 512 / Tile);
+    static_assert(!kOverlap || (kWidth >= 4096 && kDirectWaves * kWidth < N));
+
+    __aicore__ static inline uint32_t column(uint32_t n) {
+        if constexpr (kOverlap)
+            return n < kWidth ? n + kBegin : n - kWidth;
+        return n;
+    }
+};
+
+__aicore__ inline void signal_index_ready() {
+    // One AIV may read heads from several Cubes. Publish only after all FIX stores are visible.
+    asc_sync_inter_arrive(PIPE_FIX, 3);
+    asc_sync_inter_wait(PIPE_FIX, 3);
+    set_intra_block(PIPE_FIX, 0, kIndexReadyEvent);
+    set_intra_block(PIPE_FIX, 1, kIndexReadyEvent);
+}
+
 // Stage ND Q weights through UB into both halves of each L1 tile
 template <uint32_t SHAPE_N, uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t kNumL1Stages, bool kSingleMBlock, bool kFullWorkers, asc_load_l2_cache_mode kL2CtrlB>
 __aicore__ inline void stage_q_weight(
@@ -938,7 +974,9 @@ __aicore__ inline void stage_q_weight(
     constexpr auto ub_raw = Layout::kRaw, ub_nz = Layout::kNZ;
     constexpr l1_ptr<uint8_t> l1(BLOCK_N, BLOCK_K, BLOCK_M * kQLoraDim);
     const uint32_t waves = kFullWorkers ? kNumNWaves : ceil_div(SHAPE_N / BLOCK_N - core_idx, workers);
-    const uint32_t num_blocks = (kSingleMBlock ? 1 : ceil_div(shape_m, BLOCK_M)) * waves * kNumKBlocks;
+    using Plan = QuerySchedule<SHAPE_N, BLOCK_N, kFullWorkers>;
+    const uint32_t num_blocks = ((kSingleMBlock ? 1 : ceil_div(shape_m, BLOCK_M)) * waves
+                                 - Plan::kDirectWaves) * kNumKBlocks;
 
     const auto get_half_n = [&](uint32_t step_idx) __aicore__ {
         return kHasTailWave and step_idx >= (waves - 1) * kNumKBlocks ? kTailHalfN : kHalfN;
@@ -946,7 +984,8 @@ __aicore__ inline void stage_q_weight(
     const auto load = [&](uint32_t step_idx) __aicore__ {
         const uint32_t raw_stage_idx = step_idx % kNumRawStages, half_n = get_half_n(step_idx);
         const uint32_t wave_idx = kSingleMBlock ? step_idx / kNumKBlocks : step_idx / kNumKBlocks % waves;
-        const uint32_t n_idx = wave_idx * workers * BLOCK_N + (2 * core_idx + subblock_idx) * half_n;
+        const uint32_t n = wave_idx * workers * BLOCK_N + (2 * core_idx + subblock_idx) * half_n;
+        const uint32_t n_idx = Plan::column(n);
         copy_gm_to_ub(ub_raw[raw_stage_idx], reinterpret_cast<__gm__ uint8_t*>(weights) + n_idx * kQLoraDim + step_idx % kNumKBlocks * BLOCK_K,
                       half_n, BLOCK_K, kQLoraDim, BLOCK_K, kL2CtrlB);
         notify<PIPE_MTE2, PIPE_V>(kRawFull, raw_stage_idx);
@@ -1215,6 +1254,7 @@ __aicore__ __forceinline__ void q_projection(
     const gm_ptr<float8_e4m3_t, Major::K> gm_b(kQLoraDim, reinterpret_cast<uintptr_t>(wb));
     const gm_ptr<bfloat16_t, Major::K> gm_d(SHAPE_N, reinterpret_cast<uintptr_t>(q));
     constexpr uint32_t BLOCK_N = BLOCK_M <= 128 ? 512 : (SHAPE_N == 32768 or kSingleMBlock ? 256 : 192);
+    using Plan = QuerySchedule<SHAPE_N, BLOCK_N, kFullWorkers>;
     constexpr uint32_t kTailN = kFullWorkers ? SHAPE_N % (kNumAICores * BLOCK_N) / kNumAICores : 0;
     constexpr bool kHasTailWave = kTailN != 0;
     constexpr uint32_t BLOCK_K = 256, SHAPE_K = kQLoraDim, MAD_K = BLOCK_K / 2, kNumKBlocks = SHAPE_K / BLOCK_K;
@@ -1270,7 +1310,7 @@ __aicore__ __forceinline__ void q_projection(
 
         // Preload the first B scales while arriving on idle PIPE_FIX as each Q slice finishes
         load_mx_scales<kShapeSFK, kL2CtrlB>(
-            l1_sfb[0].addr, gm_sfb.index(core_idx * BLOCK_N, 0), BLOCK_N, kShapeSFK);
+            l1_sfb[0].addr, gm_sfb.index(Plan::kBegin + core_idx * BLOCK_N, 0), BLOCK_N, kShapeSFK);
         wait_intra_block(PIPE_FIX, 0, kQFirstReadyEvent);
         asc_sync_inter_arrive(PIPE_FIX, 1);
         wait_intra_block(PIPE_FIX, 0, kQReadyEvent);
@@ -1284,7 +1324,9 @@ __aicore__ __forceinline__ void q_projection(
             const uint32_t n_limit = kFullWorkers ? SHAPE_N : SHAPE_N - core_idx * BLOCK_N;
             for (uint32_t n_base = 0; n_base < n_limit; n_base += workers * BLOCK_N, sf_stage_idx = (sf_stage_idx + 1) % kNumL1SFStages) {
                 const uint32_t tile_n = kHasTailWave and n_base + workers * BLOCK_N > SHAPE_N ? kTailN : BLOCK_N;
-                const uint32_t n_idx = n_base + core_idx * tile_n;
+                const uint32_t n_idx = Plan::column(n_base + core_idx * tile_n);
+                const bool last_m = m_idx + BLOCK_M >= shape_m;
+                const bool direct = Plan::kOverlap && last_m && n_base >= SHAPE_N - Plan::kDirectWaves * Plan::kWidth;
                 const bool first_n = n_base == 0;
 
                 for (uint32_t k_block_idx = 0; k_block_idx < kNumKBlocks; ++ k_block_idx) {
@@ -1294,6 +1336,11 @@ __aicore__ __forceinline__ void q_projection(
 
                     // Load data from GM to L1
                     wait<PIPE_MTE1, PIPE_MTE2>(kL1Empty, l1_stage_idx);
+                    if (direct) {
+                        asc_set_gm2l1_nz_para((uint64_t{BLOCK_N} << 32) | (uint64_t{1} << 16) | 1);
+                        asc_copy_gm2l1_nd2nz(l1b[l1_stage_idx].ptr(), gm_b.index(n_idx, k_idx).ptr(),
+                                            SHAPE_K, kL2CtrlB, tile_n, BLOCK_K, 0, false);
+                    }
                     if (first_n)
                         load_nz_activation<BLOCK_M, BLOCK_K>(
                             l1a[k_block_idx].addr, gm_a.index(k_idx, uint64_t(m_idx) * kDataBlockBytes).ptr(),
@@ -1317,7 +1364,7 @@ __aicore__ __forceinline__ void q_projection(
                         notify<PIPE_MTE2, PIPE_MTE1>(kRemainingSFFull);
                     }
 
-                    if (MAD_N == BLOCK_N or tile_n < BLOCK_N) {
+                    if (!direct && (MAD_N == BLOCK_N or tile_n < BLOCK_N)) {
                         wait_intra_block(PIPE_MTE1, 0, kWeightReadyEventBase + l1_stage_idx);
                         wait_intra_block(PIPE_MTE1, 1, kWeightReadyEventBase + l1_stage_idx);
                     }
@@ -1326,7 +1373,7 @@ __aicore__ __forceinline__ void q_projection(
                     for (uint32_t m_mad_idx = 0, cd_stage_idx = 0; m_mad_idx < actual_m; m_mad_idx += MAD_M) {
                         for (uint32_t n_mad_idx = 0; n_mad_idx < tile_n; n_mad_idx += MAD_N, ++ cd_stage_idx) {
                             // Wait for each subblock's weight half before its MAD
-                            if (MAD_N < BLOCK_N and tile_n == BLOCK_N)
+                            if (!direct and MAD_N < BLOCK_N and tile_n == BLOCK_N)
                                 wait_intra_block(PIPE_MTE1, n_mad_idx / MAD_N, kWeightReadyEventBase + l1_stage_idx);
                             const auto mad_m = min(actual_m - m_mad_idx, MAD_M), mad_n = min(tile_n, MAD_N);
                             auto l0c_tile = l0c[cd_stage_idx].as_mad_aligned(mad_m, mad_n);
@@ -1368,13 +1415,17 @@ __aicore__ __forceinline__ void q_projection(
                         }
                     }
 
-                    // Advance the L1 data ring cursor
-                    set_intra_block(PIPE_MTE1, 0, kWeightFreeEventBase + l1_stage_idx);
-                    set_intra_block(PIPE_MTE1, 1, kWeightFreeEventBase + l1_stage_idx);
+                    // Only vector-staged weights return an L1 credit to the AIVs.
+                    if (!direct) {
+                        set_intra_block(PIPE_MTE1, 0, kWeightFreeEventBase + l1_stage_idx);
+                        set_intra_block(PIPE_MTE1, 1, kWeightFreeEventBase + l1_stage_idx);
+                    }
                     notify<PIPE_MTE1, PIPE_MTE2>(kL1Empty, l1_stage_idx);
                     l1_stage_idx = (l1_stage_idx + 1) % kNumL1Stages;
                 }
                 notify<PIPE_MTE1, PIPE_MTE2>(kSFEmpty, sf_stage_idx);
+                if (Plan::kOverlap && last_m && first_n)
+                    signal_index_ready();
             }
         }
         wait_intra_block(PIPE_MTE1, 0, kWeightDrainEvent);
@@ -1411,14 +1462,14 @@ __aicore__ __forceinline__ void q_projection(
                 asc_copy_gm2ub_align(Layout::kNormWeight.ptr(), kIsQ ? qw : kw, kLatentDim * sizeof(bfloat16_t));
                 load_rope(first_row, min(num_rows_per_core, shape_m - first_row));
             }
-            prestage_q_weight<BLOCK_M, BLOCK_N, kL2CtrlB>(gm_b.ptr(), core_idx, subblock_idx);
+            prestage_q_weight<BLOCK_M, BLOCK_N, kL2CtrlB>(gm_b.ptr() + Plan::kBegin * kQLoraDim, core_idx, subblock_idx);
 
             // Transform QKV activations once every AIC finishes its stores
             wait_intra_block(PIPE_MTE2, subblock_idx, kQKVReadyEvent);
             if (first_row >= shape_m) {
                 if constexpr (kIsQ && kFullWorkers)
                     set_intra_block(PIPE_MTE3, subblock_idx, kQFirstReadyEvent);
-                prefetch_q_weight<BLOCK_N, kL2CtrlB>(gm_b.ptr(), core_idx, subblock_idx);
+                prefetch_q_weight<BLOCK_N, kL2CtrlB>(gm_b.ptr() + Plan::kBegin * kQLoraDim, core_idx, subblock_idx);
             }
 
             for (uint32_t row_base = first_row; row_base < shape_m; row_base += workers * num_rows_per_core) {
@@ -1431,7 +1482,7 @@ __aicore__ __forceinline__ void q_projection(
                               kLatentDim * sizeof(bfloat16_t), kQKVDim * sizeof(bfloat16_t), kLatentDim * sizeof(bfloat16_t));
                 notify<PIPE_MTE2, PIPE_V>(kTransformFull);
                 if (row_base == first_row)
-                    prefetch_q_weight<BLOCK_N, kL2CtrlB>(gm_b.ptr(), core_idx, subblock_idx);
+                    prefetch_q_weight<BLOCK_N, kL2CtrlB>(gm_b.ptr() + Plan::kBegin * kQLoraDim, core_idx, subblock_idx);
                 wait<PIPE_MTE2, PIPE_V>(kTransformFull);
 
                 // Publish the first Q K-block immediately so AIC overlaps L1A startup with remaining quantization
@@ -1523,6 +1574,9 @@ constexpr int kLatent = kInput, kLatentScale = kInputScale;
 #else
 constexpr int kInput = 0, kInputScale = 1, kWeights = 2, kNorm = 3, kRope = 4, kRows = 5, kSlots = 6;
 constexpr int kWindow = 7, kDown = 8, kLatent = 9, kLatentScale = 10, kQuery = 11;
+#ifdef QKV_INDEXED
+constexpr int kIndexQuery = 12, kIndexScale = 13, kTokens = 14;
+#endif
 #endif
 }  // namespace qkv_args
 
@@ -1627,6 +1681,9 @@ __aicore__ inline void project(__gm__ int64_t* args, uint32_t core, uint32_t wor
     const uint32_t workers = FullWorkers ? kNumAICores : worker_count;
     auto* scale_desc = tensor(args, qkv_args::kInputScale);
     auto* query_desc = tensor(args, qkv_args::kQuery);
+#if defined(QKV_INDEXED)
+    dispatch_qkv<kIndexedQWidth, FullWorkers>(args, scale_desc, query_desc, core, workers, lane);
+#else
 #ifdef MHC_QKV
     if (query_desc->shapes[1] != kQWidth)
         trap();
@@ -1637,9 +1694,54 @@ __aicore__ inline void project(__gm__ int64_t* args, uint32_t core, uint32_t wor
     }
 #endif
     dispatch_qkv<kQWidth, FullWorkers>(args, scale_desc, query_desc, core, workers, lane);
+#endif
 }
 
 }  // namespace
+
+#if defined(QKV_INDEXED) && defined(__DAV_VEC__)
+__aicore__ inline void publish_index_query(__gm__ int64_t* args, int worker, int workers) {
+    auto* query = ptr<bfloat16_t>(args, qkv_args::kQuery) + kQWidth;
+    auto* positions = ptr<int32_t>(args, qkv_args::kRows);
+    auto* rope = ptr<float>(args, qkv_args::kRope);
+    auto* payload = ptr<uint8_t>(args, qkv_args::kIndexQuery);
+    auto* sf = tensor(args, qkv_args::kIndexScale);
+    auto* scale_base = data<uint8_t>(sf);
+    const int64_t scale_stride = sf->strides[0];
+    const bool dense = sf->shapes[1] == 2;
+    const int tokens = args[qkv_args::kTokens];
+    constexpr int input_bytes = index_query::kHeadsPerGroup * 128 * sizeof(bfloat16_t);
+    constexpr int output_bytes = index_query::kHeadsPerGroup * 64;
+
+    set_atomic_none();
+    set_mask_norm();
+    set_vector_mask(-1, -1);
+    const auto load = [&](int token, int head, __ubuf__ bfloat16_t* src,
+                          __ubuf__ float* cosine, __ubuf__ float* sine) __aicore__ {
+        auto* pos = positions + token;
+        dcci(pos, cache_line_t::SINGLE_CACHE_LINE);
+        const int32_t position = *pos;
+        auto* angles = rope + (position < 0 ? 0 : position) * 64;
+        constexpr auto read_mode = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
+        asc_copy_gm2ub_align(src, query + token * kIndexedQWidth + head * 128, 1, input_bytes,
+                              0, 0, false, read_mode, 0, input_bytes);
+        asc_copy_gm2ub_align(cosine, angles, 1, 128, 0, 0, false, read_mode, 0, 128);
+        asc_copy_gm2ub_align(sine, angles + 32, 1, 128, 0, 0, false, read_mode, 0, 128);
+    };
+    const auto store = [&](int row, __ubuf__ uint8_t* packed, __ubuf__ uint8_t* codes) __aicore__ {
+        constexpr auto store_mode = asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
+        asc_copy_ub2gm_align(payload + row * 64, packed, 1, output_bytes, store_mode, 0, output_bytes);
+        if (dense) {
+            // Plane 1 follows the live rows, even for a partially filled Decode batch.
+            asc_copy_ub2gm_align(scale_base + row * scale_stride, codes, 2, 32, store_mode,
+                                  tokens * 32 * scale_stride, 32);
+        } else {
+            asc_copy_ub2gm_align(scale_base + row * scale_stride, codes, 1, 64, store_mode, 0, 64);
+        }
+    };
+    index_query::publish(tokens, worker, workers, dense, load, store);
+}
+#endif
 
 #ifdef MHC_QKV
 __aicore__ inline void project_query(__gm__ int64_t* args) {
@@ -1663,6 +1765,18 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
         project<true>(args, core, workers, lane);
     else
         project<false>(args, core, workers, lane);
+#ifdef QKV_INDEXED
+#if defined(__DAV_CUBE__)
+    // Reduced-core launches keep the original N order. Publish after the final store.
+    if (workers != kNumAICores)
+        qkv_device::signal_index_ready();
+#else
+    qkv_device::wait_intra_block(PIPE_MTE2, lane, qkv_device::kIndexReadyEvent);
+    // Reuse the staging UB only once its weight transfers have drained.
+    asc_sync_pipe(PIPE_ALL);
+    publish_index_query(args, 2 * core + lane, 2 * workers);
+#endif
+#endif
     asc_sync_pipe(PIPE_ALL);
 #if defined(__DAV_VEC__)
     constexpr uint64_t unit_loop = (uint64_t{1} << 21) | 1;

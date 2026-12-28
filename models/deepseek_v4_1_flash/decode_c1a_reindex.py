@@ -23,10 +23,10 @@ from hc import (
     build_decode_attention_hc_specs, decode_attention_fixture_inputs, golden_decode_attention_hc, mega_mhc,
 )
 from decode_indexer import make_paged_sparse_workspace, score_reindex_native, score_reindex_reuse_native
-from lightning_indexer import index_projection, index_q_postprocess
+from lightning_indexer import index_projection
 from qkv_proj_rope import (
     DECODE_ROPE_ROWS_DYN, INDEX_QUERY_WIDTH, NATIVE_INDEXED_WEIGHT_BYTES,
-    decode_qkv_fixture_names, prepare_decode_qkv_specs, qkv_proj,
+    decode_qkv_fixture_names, prepare_decode_qkv_specs, indexed_qkv_proj,
 )
 from flashmla import decode_mla
 from o_proj import o_proj
@@ -100,15 +100,9 @@ def decode_c1a_reindex(
     index_query_scale = pl.create_tensor([tokens * INDEX_H, 4], dtype=pl.FP8E8M0)
     index_weights = pl.create_tensor([tokens, INDEX_H], dtype=pl.BF16)
     projected_query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM + INDEX_QUERY_WIDTH], dtype=pl.BF16)
-    qkv_proj(
+    indexed_qkv_proj(
         payload, scales, kv_norm_weight, wqkv, qkv_rope_table, qkv_positions,
-        window_slots, window_cache, tokens, projected_query, None, 0,
-        query_width=LOCAL_H * HEAD_DIM + INDEX_QUERY_WIDTH,
-    )
-    index_q_b = pl.slice(projected_query, [tokens, INDEX_H * INDEX_DIM], [0, LOCAL_H * HEAD_DIM])
-    index_q_postprocess(
-        index_q_b, qkv_rope_table, qkv_rope_table, index_query, index_query_scale,
-        num_tokens, LOCAL_H * HEAD_DIM + INDEX_QUERY_WIDTH, qkv_positions,
+        window_slots, window_cache, tokens, projected_query, index_query, index_query_scale, num_tokens,
     )
     index_projection(x_norm, index_weights_proj, index_weights, num_tokens)
 
