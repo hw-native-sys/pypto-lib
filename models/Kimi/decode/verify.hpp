@@ -19,20 +19,10 @@ static_assert(P % (2 * D) == 0 && Hidden % (2 * D) == 0);
 #ifdef __DAV_VEC__
 #include "recurrent.hpp"
 
-// One Vector worker owns a request and head. Add low K to high K
-// in a fixed order. Round the gate once and keep raw QKV in FP32.
-template <int Rows>
-__aicore__ inline void combine_partials(__ubuf__ float *x, __ubuf__ float *y, __ubuf__ float *a, __ubuf__ float *b,
-                                        __ubuf__ BF *go) {
+// Round the gate once after adding its two FP32 contributions.
+__aicore__ inline void combine_gate(__ubuf__ float *a, __ubuf__ float *b, __ubuf__ BF *go) {
     __VEC_SCOPE__ {
         auto all = pset_b32(PAT_ALL);
-        for (uint16_t t = 0; t < static_cast<uint16_t>(Rows * D / 64); ++t) {
-            vector_f32 l, h, val;
-            vlds(l, x, t * 64, NORM);
-            vlds(h, y, t * 64, NORM);
-            vadd(val, l, h, all, MODE_ZEROING);
-            vsts(val, x, t * 64, NORM_B32, all);
-        }
         for (uint16_t t = 0; t < static_cast<uint16_t>(S * D / 64); ++t) {
             vector_f32 l, h, val;
             vector_bf16 dst;
@@ -44,9 +34,12 @@ __aicore__ inline void combine_partials(__ubuf__ float *x, __ubuf__ float *y, __
         }
     }
 }
+
 // Three depthwise filters use BF16 history. Only the current tap
 // consumes the unrounded projection. The next history includes raw QKV.
-__aicore__ inline void mix(__ubuf__ float *x, __ubuf__ BF *hist, __ubuf__ BF *f, __ubuf__ BF *out) {
+template <bool Partial>
+__aicore__ inline void mix(__ubuf__ float *x, __ubuf__ BF *hist, __ubuf__ BF *f, __ubuf__ BF *out,
+                           __ubuf__ float *other) {
     __VEC_SCOPE__ {
         mem_bar(VST_VLD);
         auto all = pset_b32(PAT_ALL);
@@ -73,6 +66,11 @@ __aicore__ inline void mix(__ubuf__ float *x, __ubuf__ BF *hist, __ubuf__ BF *f,
                     vector_f32 cur, left, right, y, exp;
                     vector_bf16 rounded, act;
                     vlds(cur, x, (t * 3 + z) * D + j * 64, NORM);
+                    if constexpr (Partial) {
+                        vector_f32 second;
+                        vlds(second, other, (t * 3 + z) * D + j * 64, NORM);
+                        vadd(cur, cur, second, all, MODE_ZEROING);
+                    }
                     vmul(left, a, w[0], all, MODE_ZEROING);
                     vmula(left, b0, w[1], all);
                     vmul(right, c, w[2], all, MODE_ZEROING);
@@ -151,8 +149,9 @@ __aicore__ inline void vector_wave(Grid grid, int first, int count, int capacity
     auto gain = ub<float>(2 * N);
     if constexpr (Prepare)
         load(gain, norm, 1, D, D);
-    constexpr int Resident = 1;
-    int tasks = Prepare && count * H > Resident * workers ? Resident * workers : count * H;
+    // At R=1 both checkpoint banks fit and no next wave needs a prefetch.
+    int resident = capacity == TP ? 2 : 1;
+    int tasks = Prepare && count * H > resident * workers ? resident * workers : count * H;
     if (limit)
         tasks = limit;
     for (int task = worker; task < tasks; task += workers) {
@@ -163,7 +162,8 @@ __aicore__ inline void vector_wave(Grid grid, int first, int count, int capacity
         int local = row % ring_rows;
         int off = local * P + head * D;
         int record = row * P + head * D;
-        int bank = (task / workers) & 1;
+        // A split scan must resume in the bank used by its initial prefetch.
+        int bank = ((task + skip) / workers) & 1;
         int base = bank * N;
         auto ev = static_cast<event_t>(bank);
         // The first 64 KiB hold the FP32 checkpoint in [Dv,Dk] order.
@@ -190,7 +190,7 @@ __aicore__ inline void vector_wave(Grid grid, int first, int count, int capacity
         auto kp = ub<half>(base + 65536);
         if (task >= workers * 2)
             wait_flag(PIPE_MTE3, PIPE_MTE2, ev);
-        if (Prepare || first != 0 || task + skip >= Resident * workers) {
+        if (Prepare || first != 0 || task + skip >= resident * workers) {
             load(st, state + (batch * H + head) * D * D, 1, D * D, D * D);
             load(alpha, log_a + head, 1, 1, 1);
             load(dt, bias + head * D, 1, D, D);
@@ -221,14 +221,13 @@ __aicore__ inline void vector_wave(Grid grid, int first, int count, int capacity
             load(x, raw + local * 3 * P + head * D, 3 * S, D, P);
         set_flag(PIPE_MTE2, PIPE_V, ev);
         wait_flag(PIPE_MTE2, PIPE_V, ev);
-        if (partial) {
-            if (live)
-                combine_partials<3 * S>(x, qn, u_values, attention, go);
-            else
-                combine_partials<0>(x, qn, u_values, attention, go);
-        }
+        if (partial)
+            combine_gate(u_values, attention, go);
         if (live) {
-            mix(x, hist, f, qkv);
+            if (partial)
+                mix<true>(x, hist, f, qkv, qn);
+            else
+                mix<false>(x, hist, f, qkv, nullptr);
             set_flag(PIPE_V, PIPE_MTE3, ev);
             wait_flag(PIPE_V, PIPE_MTE3, ev);
             store(pool + slot * (S + 2) * 3 * P + head * D, hist + 3 * D, (S + 2) * 3, D, P);
@@ -349,7 +348,12 @@ __aicore__ inline void split_input(__gm__ BF *x, __gm__ BF *wqkv, __gm__ BF *wa,
                                    __gm__ BF *wg, __gm__ float *raw, __gm__ BF *g, __gm__ BF *beta, __gm__ BF *gate,
                                    __gm__ BF *out, int slot) {
     if (slot >= ProjectionWorkers) {
-        full_input<M>(x, wqkv, wa, wb, wbeta, wg, raw, g, beta, gate, 0, slot);
+        // Four disjoint row strips reuse the same input for decay and beta.
+        constexpr int Part = M / (InputWorkers - ProjectionWorkers);
+        int row = (slot - ProjectionWorkers) * Part;
+        project_input<D + 16, Part, true, BF>(x + row * Hidden, wa, nullptr, D + 16, 0, 0, wb, wbeta,
+                                              beta + row * 16);
+        decay_b<Part>(g + row * P);
         return;
     }
     static_assert(Hidden % 2 == 0 && 10 * 208 + 224 == 3 * P && 3 * 256 == P);
@@ -436,8 +440,9 @@ __aicore__ inline void compute_verify(Grid grid,
     // The penultimate phase starts O for complete rows while the
     // remaining request heads finish on Vector. Keep their original
     // request indices even when the split falls inside a head group.
-    const bool drain = workers == FullGrid && (full_waves || groups == Wave);
-    const int cut = 128 * factor;
+    const bool drain = workers == FullGrid && (full_waves || groups <= Wave);
+    const int last_groups = two_parts ? 1 : Wave;
+    const int cut = two_parts ? 2 * FullGrid : 128 * factor;
     static_assert(128 % (FullGrid * 2) == 0 && 128 * S >= 160 * H);
     static_assert(160 + 96 == Wave * M);
     const int stages = rounds + 2 + int(drain);
@@ -446,7 +451,7 @@ __aicore__ inline void compute_verify(Grid grid,
     for (int wave = 0; wave < stages; ++wave) {
         int input = wave * Wave;
         int current = input - Wave;
-        int output = wave == rounds + 2 ? groups - Wave : current - Wave;
+        int output = wave == rounds + 2 ? groups - last_groups : current - Wave;
 #ifdef __DAV_CUBE__
         int active = input >= groups ? 0 : (groups - input < Wave ? groups - input : Wave);
         // Split wide panels when both halves have an available worker.
@@ -549,7 +554,18 @@ __aicore__ inline void compute_verify(Grid grid,
                 }
             } else if (!active && workers >= LastTiles) {
                 if (id < LastTiles) {
-                    if (drain && wave > rounds) {
+                    if (two_parts && drain) {
+                        // The first 64 heads finish 10 whole requests. Keep
+                        // their projection in L0C until out is safe to write.
+                        constexpr int First = (2 * FullGrid / H) * S;
+                        static_assert(First == 80 && M - First == 48);
+                        if (wave == rounds + 1)
+                            last_projection<First, RingRows, true, true>(gated, wo, out, 0, 1, id, false);
+                        else {
+                            publish_output<First>(out + id * ONCols, (__cc__ float *)HeldOffset);
+                            last_projection<M - First, RingRows, true>(gated, wo, out, First, 1, id, false);
+                        }
+                    } else if (drain && wave > rounds) {
                         int base = output * height;
                         // The first 128 heads cover 21 complete requests.
                         // Publish 20 per row tile and finish the rest together.
@@ -588,9 +604,9 @@ __aicore__ inline void compute_verify(Grid grid,
                                ids, accepted, g, beta, a_log, bias, state, u, k, d_out, gate, norm, gated, lower,
                                eps, ring_rows, 0, (drain && wave == rounds) ? cut : 0);
         } else if (drain && wave == rounds + 1) {
-            vector_wave<false>(grid, (groups - 2) * TP * factor, 2 * TP * factor, requests, raw, filter, pool,
-                               ids, accepted, g, beta, a_log, bias, state, u, k, d_out, gate, norm, gated, lower,
-                               eps, ring_rows, cut, 2 * TP * factor * H - cut);
+            int n = last_groups * TP * factor;
+            vector_wave<false>(grid, requests - n, n, requests, raw, filter, pool, ids, accepted, g, beta, a_log,
+                               bias, state, u, k, d_out, gate, norm, gated, lower, eps, ring_rows, cut, n * H - cut);
         }
         if (wave == 0) {
             int count = groups - input < Wave ? groups - input : Wave;

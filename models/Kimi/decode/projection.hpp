@@ -60,17 +60,33 @@ __aicore__ inline void cache_weight(__gm__ BF *w, int tile) {
                              ONCols * 32, 0, 0, false, BypassL2, Hidden * 32, ONCols * 32);
 }
 
+// R=1 leaves its first output tile in the upper half of L0C until
+// the final Vector consumers release the partials stored in GM.
+constexpr int HeldOffset = 128 * 1024;
+template <int Height>
+__aicore__ inline void publish_output(__gm__ BF *out, __cc__ float *c) {
+    constexpr uint64_t shape = (uint64_t(Hidden) << 32) | (uint64_t(Height) << 16) | (uint64_t(ONCols) << 4);
+    constexpr uint64_t mode = uint64_t(QuantMode_t::F322BF16);
+    constexpr uint64_t ctrl = (1ULL << 43) | (Height > M ? (3ULL << 32) : 0) | ((mode & 31) << 34) |
+                              (((mode >> 5) & 1) << 29) | Height;
+    copy_matrix_cc_to_gm(out, c, shape, ctrl);
+}
+
 // Stream the last output waves through a stationary Wo panel.
 // Each assigned worker owns all M tiles for its N panel in these waves.
-template <int Height, int Window = 4 * Height, bool Tail = false>
+template <int Height, int Window = 4 * Height, bool Tail = false, bool Hold = false>
 __aicore__ inline void last_projection(__gm__ BF *x, __gm__ BF *w, __gm__ BF *out, int first, int count, int tile,
                                        bool fill) {
     static_assert(Window > 0);
-    constexpr int N = ONCols, K = 64, Banks = Height > 128 ? 4 : 8;
+    // On the two short R=1 tiles, one input transfer feeds two L0 loads.
+    constexpr int N = ONCols, K = 64, Step = Height <= 80 ? 128 : K;
+    constexpr int Banks = Height > M ? 4 : 512 / Step;
+    static_assert(P % Step == 0 && Step % K == 0);
+    static_assert(!Hold || Height * N * sizeof(float) <= HeldOffset);
     // Use the M/FIX unit flags when two FP32 accumulators do not fit.
     constexpr bool Unit = Height > 128;
     static_assert(Wave == 2 && P % K == 0);
-    static_assert((N * P + Height * K * Banks) * sizeof(BF) <= 512 * 1024);
+    static_assert((N * P + Height * Step * Banks) * sizeof(BF) <= 512 * 1024);
     set_loop3_para(1);
     set_mte2_nz_para((uint64_t(Height) << 32) | (1ULL << 16) | 1);
     auto weight = (__cbuf__ uint16_t *)0;
@@ -81,29 +97,31 @@ __aicore__ inline void last_projection(__gm__ BF *x, __gm__ BF *w, __gm__ BF *ou
     for (int i = 0; i < count; ++i) {
         int row = (Tail ? first : first * Height) + i * Height;
         auto input = x + (row % Window) * P;
-        auto c = (__cc__ float *)(uintptr_t)((Unit ? 0 : (i & 1) * Height * N * 4));
+        int offset = Unit ? 0 : (i & 1) * Height * N * sizeof(float);
+        auto c = (__cc__ float *)(uintptr_t)(Hold ? HeldOffset : offset);
         for (int k = 0; k < P; k += K) {
-            int slot = (i * (P / K) + k / K) % Banks;
+            int slot = (i * (P / Step) + k / Step) % Banks;
             auto ev = static_cast<event_t>(slot);
-            auto a = weight + N * P + slot * Height * K;
-            wait_flag(PIPE_MTE1, PIPE_MTE2, ev);
-
-            if (fill && !i)
-                copy_gm_to_cbuf_align_v2((__cbuf__ uint8_t *)(weight + k * N),
-                                         (__gm__ uint8_t *)(w + tile * N * 16 + k * Hidden), 0, K / 16, N * 32, 0,
-                                         0, false, (first == 0 ? BypassL2 : 0), Hidden * 32, N * 32);
-
-            copy_gm_to_cbuf_multi_nd2nz(a, (__gm__ uint16_t *)(input + k), 0, P * 2, 0, Height, K, 0, false);
-
-            set_flag(PIPE_MTE2, PIPE_MTE1, ev);
-            wait_flag(PIPE_MTE2, PIPE_MTE1, ev);
+            auto a = weight + N * P + slot * Height * Step;
+            if (k % Step == 0) {
+                wait_flag(PIPE_MTE1, PIPE_MTE2, ev);
+                if (fill && !i)
+                    copy_gm_to_cbuf_align_v2((__cbuf__ uint8_t *)(weight + k * N),
+                                             (__gm__ uint8_t *)(w + tile * N * 16 + k * Hidden), 0, Step / 16,
+                                             N * 32, 0, 0, false, (first == 0 ? BypassL2 : 0), Hidden * 32, N * 32);
+                copy_gm_to_cbuf_multi_nd2nz(a, (__gm__ uint16_t *)(input + k), 0, P * 2, 0, Height, Step, 0, false);
+                set_flag(PIPE_MTE2, PIPE_MTE1, ev);
+            }
             int part = (k / K) & 1;
             auto id = static_cast<event_t>(part);
             auto a0 = (__ca__ uint16_t *)(uintptr_t)(part * 32768);
             auto b0 = (__cb__ uint16_t *)(uintptr_t)(part * 32768);
+            if (k % Step == 0)
+                wait_flag(PIPE_MTE2, PIPE_MTE1, ev);
             wait_flag(PIPE_M, PIPE_MTE1, id);
-            load_cbuf_to_ca(a0, a, 0, 0, Height / 16, K / 16, Height / 16, Height / 16, false);
-            set_flag(PIPE_MTE1, PIPE_MTE2, ev);
+            load_cbuf_to_ca(a0, a + (k % Step) * Height, 0, 0, Height / 16, K / 16, Height / 16, Height / 16, false);
+            if ((k + K) % Step == 0)
+                set_flag(PIPE_MTE1, PIPE_MTE2, ev);
             load_cbuf_to_cb(b0, weight + k * N, 0, 0, N / 16, K / 16, N / 16, N / 16, false);
             set_flag(PIPE_MTE1, PIPE_M, id);
             wait_flag(PIPE_MTE1, PIPE_M, id);
@@ -113,11 +131,8 @@ __aicore__ inline void last_projection(__gm__ BF *x, __gm__ BF *w, __gm__ BF *ou
         }
         if constexpr (!Unit)
             sync<PIPE_M, PIPE_FIX>();
-        constexpr uint64_t shape = (uint64_t(Hidden) << 32) | (uint64_t(Height) << 16) | (uint64_t(N) << 4);
-        constexpr uint64_t mode = uint64_t(QuantMode_t::F322BF16);
-        constexpr uint64_t ctrl =
-            (1ULL << 43) | (Unit ? (3ULL << 32) : 0) | ((mode & 31) << 34) | (((mode >> 5) & 1) << 29) | Height;
-        copy_matrix_cc_to_gm(out + row * Hidden + tile * N, c, shape, ctrl);
+        if constexpr (!Hold)
+            publish_output<Height>(out + row * Hidden + tile * N, c);
     }
     for (int b = 0; b < Banks; ++b)
         wait_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(b));

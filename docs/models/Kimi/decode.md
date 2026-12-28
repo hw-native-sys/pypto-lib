@@ -52,18 +52,29 @@ output from two waves earlier. Vector consumes the intervening wave.
 
 For `R = 1`, 14 pairs of Cube jobs split the K dimension of QKV and
 the gate into two contiguous intervals of 3584. Ten pairs own 208 QKV
-columns each, one owns 224, and three own 256 gate columns each. The
-last four jobs divide decay and beta by rows. The assignments stay
-fixed when a smaller allocation runs multiple jobs per worker.
+columns each, one owns 224, and three own 256 gate columns each. Each
+of the last four jobs shares 32 activation rows between decay and beta.
+The assignments stay fixed when a smaller allocation runs multiple
+jobs per worker.
 
 Each pair writes two disjoint FP32 partials. The first goes to scratch
 and the second uses space in the output buffer before its final write.
-After the producer barrier, exactly one Vector worker per request and
-head adds the lower and upper K contributions in that order. No atomic
-addition is used. The gate is rounded to BF16 once after the sum. QKV
-stays in FP32 until the convolution consumes it. Splitting K changes
-the FP32 reduction order relative to a single accumulation. Repeated
-execution for fixed inputs and state uses the same reduction order.
+For this shape Vector can prefetch two checkpoints per worker during
+the input projections. After the producer barrier, exactly one Vector
+worker per request and head adds the lower and upper K contributions
+in that order. The gate is rounded to BF16 once after the sum. The
+convolution adds the two FP32 QKV partials as it reads each tap.
+Splitting K changes the FP32 reduction order relative to a single
+accumulation. Repeated execution for fixed inputs and state uses
+the same reduction order.
+
+On the full grid the first 64 request-head pairs finish all six heads
+for ten requests. Cube projects these 80 rows while Vector finishes
+the last 32 pairs. The second QKV partial still occupies the output
+buffer, so each Cube worker holds its first tile in the upper half of
+L0C until the next barrier. It can then publish that tile and compute
+the remaining 48 rows in the lower half. Each 128-column activation
+transfer feeds two 64-column matrix multiplications.
 
 For 256-row startup waves on 32 cores, 21 workers project QKV, seven
 project the gate and two each handle decay and beta. When the next
