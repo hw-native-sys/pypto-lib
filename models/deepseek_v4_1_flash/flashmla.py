@@ -73,10 +73,10 @@ PREV_ALPHA = FLAG_OFFSET + HEAD_TILE
 # A5 loads a full FP32 register, with only HEAD_TILE active heads.
 ANGLE_BASE = PREV_ALPHA + KEY_TILE
 STATE_SIZE = ANGLE_BASE + KEY_TILE
-# Decode uses TPipe 0..3 for KV and P. Prefill uses TPipe 0..1 for P
-# and separate events for the four KV slots. Each AIV has its own bank.
+# Only P uses TPipe 0..1. The KV slots use matching EMPTY (AIC to AIV)
+# and FULL (AIV to AIC) events. The second lane has its own bank.
 KV_EVENT = 2
-PV_EVENT = 6
+PV_EVENT = 7
 QK_EVENT = 8
 QUERY_READY = 10
 RESCALE_EVENT = 12
@@ -93,10 +93,11 @@ SUM_BASE = 3 * HEAD_TILE
 # V2C slots hold both lanes. C2V slots hold one lane.
 QUERY_BYTES = WIDTH * 2
 KV_BYTES = KEY_TILE * HEAD_DIM * 2
-# Prefill can post the next query's first panel in slot 0 while slots
-# 1..3 serve the current query. Decode uses all four slots as a FIFO.
-KV_SLOTS = 4
-KV_BUFFER_BYTES = KV_SLOTS * KV_BYTES
+# Five L1 slots fit alongside two queries and one probability tile.
+# Decode cycles through the slots twice per ten-panel row. Prefill
+# alternates two pairs of window slots and stages panel 2 in slot 4.
+L1_SLOTS = 5
+L1_BUFFER_BYTES = L1_SLOTS * KV_BYTES
 PROB_BYTES = LOCAL_H * KEY_TILE * 2
 QUERY_BUFFER_BYTES = 2 * QUERY_BYTES
 
@@ -239,6 +240,7 @@ def _cube_qk(
     qbase: pl.Scalar[pl.INDEX],
     kv: pl.Tile[[kv_rows, HEAD_DIM], pl.BF16, pl.Mem.Mat], kbase: pl.Scalar[pl.INDEX], kv_rows: pl.constexpr,  # noqa: F821
     width: pl.constexpr, lead: pl.constexpr,
+    retain: pl.constexpr,
     a0: pl.Tile[[LOCAL_H, 128], pl.BF16, pl.Mem.Left],
     a1: pl.Tile[[LOCAL_H, 128], pl.BF16, pl.Mem.Left],
     a2: pl.Tile[[LOCAL_H, 128], pl.BF16, pl.Mem.Left],
@@ -254,11 +256,17 @@ def _cube_qk(
     k0 = pl.tile.extract(keys_t, 0, kbase, [width, KEY_TILE], target_memory=pl.Mem.Right)
     pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 0)
     pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 1)
-    q1 = pl.tile.extract_into(a1, query, 0, qbase + width)
+    if retain:
+        q1 = a1
+    else:
+        q1 = pl.tile.extract_into(a1, query, 0, qbase + width)
     k1 = pl.tile.extract(keys_t, width, kbase, [width, KEY_TILE], target_memory=pl.Mem.Right)
     pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1)
     pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 2)
-    q2 = pl.tile.extract_into(a2, query, 0, qbase + 2 * width)
+    if retain:
+        q2 = a2
+    else:
+        q2 = pl.tile.extract_into(a2, query, 0, qbase + 2 * width)
     k2 = pl.tile.extract(keys_t, 2 * width, kbase, [width, KEY_TILE], target_memory=pl.Mem.Right)
     pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 2)
     if lead:
@@ -384,7 +392,7 @@ def _prefill_step(
     pv_box: pl.Tile[[HEAD_TILE, HEAD_DIM], pl.FP32, pl.Mem.Vec],
     acc: pl.Tile[[LOCAL_H, HEAD_DIM], pl.FP32, pl.Mem.Acc],
     query: pl.Tile[[LOCAL_H, 2 * HEAD_DIM], pl.BF16, pl.Mem.Mat], qbase: pl.Scalar[pl.INDEX],
-    kv_ring: pl.Tile[[KV_SLOTS * KEY_TILE, HEAD_DIM], pl.BF16, pl.Mem.Mat],
+    kv_ring: pl.Tile[[L1_SLOTS * KEY_TILE, HEAD_DIM], pl.BF16, pl.Mem.Mat],
     kv: pl.Tensor, flags: pl.Tensor, stamp: pl.Scalar[pl.INT32], control_row: pl.Scalar[pl.INDEX],
     block: pl.Scalar[pl.INDEX], current: pl.Scalar[pl.INDEX], panels: pl.Scalar[pl.INDEX],
     direct_window: pl.Scalar[pl.INDEX], direct_end: pl.Scalar[pl.INDEX], direct_base: pl.Scalar[pl.INDEX],
@@ -395,28 +403,29 @@ def _prefill_step(
     left3: pl.Tile[[LOCAL_H, 128], pl.BF16, pl.Mem.Left],
 ):
     """Consume QK[j] and PV[j-1], then prefetch the next user of the released L1 slot."""
-    following = (block - 1) % (KV_SLOTS - 1) + 1
+    logical = block % 3
+    following = logical + qbase // (HEAD_DIM // 2)
+    if logical == 2:
+        following = pl.cast(4, pl.INDEX)
     if block >= 2 and block * KEY_TILE < direct_end:
-        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, following)
+        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, logical + 2)
     elif block > 1 or direct_window == 0:
-        _take_kv(following)
-    _cube_qk(scores, query, qbase, kv_ring, following * KEY_TILE, KV_SLOTS * KEY_TILE, 128, False, left0, left1, left2, left3)
-    acc = _cube_pv(pv_box, acc, kv_ring, current * KEY_TILE, KV_SLOTS * KEY_TILE, flags, stamp, control_row, block - 1, 128, left0)
-    if block == 1:
-        if has_next > 0:
-            _release_kv(pl.cast(0, pl.INDEX))
-    else:
-        # A direct successor stays on MTE2. Only an AIV writer will consume a credit.
-        successor = block + KV_SLOTS - 2
-        if successor * KEY_TILE < direct_end:
-            direct_row = direct_base + successor * KEY_TILE - WINDOW_KEYS
-            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0)
-            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0)
-            if not packed:
-                _next_k = pl.tile.gather_row(kv_ring, kv, [current * KEY_TILE, 0], [direct_row, 0], [KEY_TILE, HEAD_DIM])
-            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, current)
-        elif successor < panels:
-            _release_kv(current)
+        _take_kv(logical)
+    _cube_qk(scores, query, qbase, kv_ring, following * KEY_TILE, L1_SLOTS * KEY_TILE, 128, False, True, left0, left1, left2, left3)
+    acc = _cube_pv(pv_box, acc, kv_ring, current * KEY_TILE, L1_SLOTS * KEY_TILE, flags, stamp, control_row, block - 1, 128, left0)
+    if block == 1 and has_next > 0:
+        _release_kv(pl.cast(3, pl.INDEX))
+    used = (block - 1) % 3
+    successor = block + 2
+    if successor * KEY_TILE < direct_end:
+        direct_row = direct_base + successor * KEY_TILE - WINDOW_KEYS
+        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0)
+        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0)
+        if not packed:
+            _next_k = pl.tile.gather_row(kv_ring, kv, [current * KEY_TILE, 0], [direct_row, 0], [KEY_TILE, HEAD_DIM])
+        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, used + 2)
+    elif successor < panels:
+        _release_kv(used)
     return acc, following
 
 
@@ -435,10 +444,7 @@ def _mla_cube(
     """Keep the rotated query and each shared K/V panel in L1 through both products."""
     pl.func_attr({"split_aiv": True})
     query_buf: pl.Ptr = pl.system.reserve_buffer(name="query", size=QUERY_BUFFER_BYTES)
-    if packed:
-        kv_pipe = pl.system.reserve_buffer(name="kv", size=KV_BUFFER_BYTES)
-    else:
-        kv_buf: pl.Ptr = pl.system.reserve_buffer(name="kv", size=KV_BUFFER_BYTES)
+    kv_buf: pl.Ptr = pl.system.reserve_buffer(name="kv", size=L1_BUFFER_BYTES)
     prob_buf = pl.system.reserve_buffer(name="prob", size=PROB_BYTES)
     # Match the first two named Vec allocations on the AIV. FIX writes
     # NZ1024 scores at byte 0 and ND partial or final values at byte 8192.
@@ -450,12 +456,12 @@ def _mla_cube(
         [HEAD_TILE, HEAD_DIM], pl.FP32, pl.MemRef("B_Values"), pl.Mem.Vec,
     ] = pl.tile.create([HEAD_TILE, HEAD_DIM], pl.FP32, target_memory=pl.Mem.Vec)
     query_ring = pl.tile.from_buffer(query_buf, [LOCAL_H, 2 * HEAD_DIM], pl.BF16)
-    if not packed:
-        kv_ring = pl.tile.from_buffer(kv_buf, [KV_SLOTS * KEY_TILE, HEAD_DIM], pl.BF16)
-    if packed:
-        pl.system.aic_initialize_pipe(v2c_consumer_buf=kv_pipe, dir_mask=2, slot_size=KV_BYTES, slot_num=KV_SLOTS, id=1)
+    kv_ring = pl.tile.from_buffer(kv_buf, [L1_SLOTS * KEY_TILE, HEAD_DIM], pl.BF16)
     pl.system.aic_initialize_pipe(v2c_consumer_buf=prob_buf, dir_mask=2, slot_size=PROB_BYTES, slot_num=1, id=2)
     first, last, step = _query_range(active, packed)
+    if packed:
+        for credit in pl.unroll(L1_SLOTS):
+            _release_kv(pl.cast(credit, pl.INDEX))
     qrows = pl.tensor.view(q, [pl.tensor.dim(q, 0) * LOCAL_H, HEAD_DIM])
     left0 = pl.tile.create([LOCAL_H, 128], pl.BF16, target_memory=pl.Mem.Left)
     left1 = pl.tile.create([LOCAL_H, 128], pl.BF16, target_memory=pl.Mem.Left)
@@ -467,14 +473,39 @@ def _mla_cube(
         _qfirst = pl.tile.gather_row(query_ring, qrows, [0, 0], [first * LOCAL_H, 0], [LOCAL_H, HEAD_DIM - 64],
                                      cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
         pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0)
+    if not packed:
+        plan_count = keys
+        plan_end = pl.cast(0, pl.INDEX)
+        plan_base = pl.cast(0, pl.INDEX)
+        plan_window = pl.cast(0, pl.INDEX)
+        if first < last:
+            plan_count, plan_end, plan_base, plan_window = _panel_plan(bounds, first, keys, packed)
+            if plan_window > 0:
+                plan_src = pl.cast(pl.tensor.read(indices, [first, 0], cache=pl.CachePolicy.DCACHE_BYPASS), pl.INDEX)
+                _plan_load = pl.tile.gather_row(kv_ring, kv, [0, 0], [plan_src, 0], [WINDOW_KEYS, HEAD_DIM])
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 1)
+            if plan_end > WINDOW_KEYS:
+                _plan_k2 = pl.tile.gather_row(kv_ring, kv, [4 * KEY_TILE, 0], [plan_base, 0], [KEY_TILE, HEAD_DIM])
+                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 4)
     # Explicit synchronization covers the complete AIC loop. The MTE1/M
     # events are indexed by the physical 16 KiB K/V fragments. FIX uses
     # event 0 for QK and event 1 for partial and final PV writebacks.
-    for token in pl.range(first, last, step):
+    if not packed:
         for fragment in pl.unroll(4):
             pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, fragment)
         pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 0)
-        count, direct_end, direct_base, direct_window = _panel_plan(bounds, token, keys, packed)
+    for token in pl.range(first, last, step):
+        if packed:
+            for fragment in pl.unroll(4):
+                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, fragment)
+            pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 0)
+        if packed:
+            count = keys
+        else:
+            count = plan_count
+            direct_end = plan_end
+            direct_base = plan_base
+            direct_window = plan_window
         # The AIC loads columns 0..447. Both AIVs insert their rotated 32 x 64
         # tails into disjoint rows of the same NZ slot before its last extract.
         slot = ((token - first) // step) & 1
@@ -491,83 +522,88 @@ def _mla_cube(
                                             [(token + step) * LOCAL_H, 0], [LOCAL_H, HEAD_DIM - 64],
                                             cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
                 pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0)
-            # Decode has either ten panels or the two sliding-window panels.
-            # Keep a one-panel QK lead. Each TPOP and TFREE must use the same
-            # SSA value, so the overlapping KV lifetimes are spelled out here.
+            # Hold each slot from its first K read through the final V extract.
             if count == KEY_TILE * PANEL_COUNT:
-                kv0 = pl.system.tpop_from_aiv(shape=[KEY_TILE, HEAD_DIM], dtype=pl.BF16, split=1, id=1)
-                _cube_qk(scores, query, qbase, kv0, pl.cast(0, pl.INDEX), KEY_TILE, 128, True, left0, left1, left2, left3)
-                kv1 = pl.system.tpop_from_aiv(shape=[KEY_TILE, HEAD_DIM], dtype=pl.BF16, split=1, id=1)
-                _cube_qk(scores, query, qbase, kv1, pl.cast(0, pl.INDEX), KEY_TILE, 128, False, left0, left1, left2, left3)
-                acc = _cube_pv(pv_box, acc, kv0, pl.cast(0, pl.INDEX), KEY_TILE, flags, stamp, control_row, pl.cast(0, pl.INDEX), 128, left0)
-                pl.system.tfree_to_aiv(kv0, id=1)
-                kv2 = pl.system.tpop_from_aiv(shape=[KEY_TILE, HEAD_DIM], dtype=pl.BF16, split=1, id=1)
-                _cube_qk(scores, query, qbase, kv2, pl.cast(0, pl.INDEX), KEY_TILE, 128, False, left1, left2, left3, left0)
-                acc = _cube_pv(pv_box, acc, kv1, pl.cast(0, pl.INDEX), KEY_TILE, flags, stamp, control_row, pl.cast(1, pl.INDEX), 128, left1)
-                pl.system.tfree_to_aiv(kv1, id=1)
-                kv3 = pl.system.tpop_from_aiv(shape=[KEY_TILE, HEAD_DIM], dtype=pl.BF16, split=1, id=1)
-                _cube_qk(scores, query, qbase, kv3, pl.cast(0, pl.INDEX), KEY_TILE, 128, False, left2, left3, left0, left1)
-                acc = _cube_pv(pv_box, acc, kv2, pl.cast(0, pl.INDEX), KEY_TILE, flags, stamp, control_row, pl.cast(2, pl.INDEX), 128, left2)
-                pl.system.tfree_to_aiv(kv2, id=1)
-                kv4 = pl.system.tpop_from_aiv(shape=[KEY_TILE, HEAD_DIM], dtype=pl.BF16, split=1, id=1)
-                _cube_qk(scores, query, qbase, kv4, pl.cast(0, pl.INDEX), KEY_TILE, 128, False, left3, left0, left1, left2)
-                acc = _cube_pv(pv_box, acc, kv3, pl.cast(0, pl.INDEX), KEY_TILE, flags, stamp, control_row, pl.cast(3, pl.INDEX), 128, left3)
-                pl.system.tfree_to_aiv(kv3, id=1)
-                kv5 = pl.system.tpop_from_aiv(shape=[KEY_TILE, HEAD_DIM], dtype=pl.BF16, split=1, id=1)
-                _cube_qk(scores, query, qbase, kv5, pl.cast(0, pl.INDEX), KEY_TILE, 128, False, left0, left1, left2, left3)
-                acc = _cube_pv(pv_box, acc, kv4, pl.cast(0, pl.INDEX), KEY_TILE, flags, stamp, control_row, pl.cast(4, pl.INDEX), 128, left0)
-                pl.system.tfree_to_aiv(kv4, id=1)
-                kv6 = pl.system.tpop_from_aiv(shape=[KEY_TILE, HEAD_DIM], dtype=pl.BF16, split=1, id=1)
-                _cube_qk(scores, query, qbase, kv6, pl.cast(0, pl.INDEX), KEY_TILE, 128, False, left1, left2, left3, left0)
-                acc = _cube_pv(pv_box, acc, kv5, pl.cast(0, pl.INDEX), KEY_TILE, flags, stamp, control_row, pl.cast(5, pl.INDEX), 128, left1)
-                pl.system.tfree_to_aiv(kv5, id=1)
-                kv7 = pl.system.tpop_from_aiv(shape=[KEY_TILE, HEAD_DIM], dtype=pl.BF16, split=1, id=1)
-                _cube_qk(scores, query, qbase, kv7, pl.cast(0, pl.INDEX), KEY_TILE, 128, False, left2, left3, left0, left1)
-                acc = _cube_pv(pv_box, acc, kv6, pl.cast(0, pl.INDEX), KEY_TILE, flags, stamp, control_row, pl.cast(6, pl.INDEX), 128, left2)
-                pl.system.tfree_to_aiv(kv6, id=1)
-                kv8 = pl.system.tpop_from_aiv(shape=[KEY_TILE, HEAD_DIM], dtype=pl.BF16, split=1, id=1)
-                _cube_qk(scores, query, qbase, kv8, pl.cast(0, pl.INDEX), KEY_TILE, 128, False, left3, left0, left1, left2)
-                acc = _cube_pv(pv_box, acc, kv7, pl.cast(0, pl.INDEX), KEY_TILE, flags, stamp, control_row, pl.cast(7, pl.INDEX), 128, left3)
-                pl.system.tfree_to_aiv(kv7, id=1)
-                kv9 = pl.system.tpop_from_aiv(shape=[KEY_TILE, HEAD_DIM], dtype=pl.BF16, split=1, id=1)
-                _cube_qk(scores, query, qbase, kv9, pl.cast(0, pl.INDEX), KEY_TILE, 128, False, left0, left1, left2, left3)
-                acc = _cube_pv(pv_box, acc, kv8, pl.cast(0, pl.INDEX), KEY_TILE, flags, stamp, control_row, pl.cast(8, pl.INDEX), 128, left0)
-                pl.system.tfree_to_aiv(kv8, id=1)
-                output = _cube_pv(pv_box, acc, kv9, pl.cast(0, pl.INDEX), KEY_TILE, flags, stamp, control_row, pl.cast(9, pl.INDEX), 128, left1)
-                pl.system.tfree_to_aiv(kv9, id=1)
+                _take_kv(pl.cast(0, pl.INDEX))
+                _cube_qk(scores, query, qbase, kv_ring, pl.cast(0, pl.INDEX) * KEY_TILE, L1_SLOTS * KEY_TILE, 128, True, False, left0, left1, left2, left3)
+                _take_kv(pl.cast(1, pl.INDEX))
+                _cube_qk(scores, query, qbase, kv_ring, pl.cast(1, pl.INDEX) * KEY_TILE, L1_SLOTS * KEY_TILE, 128, False, False, left0, left1, left2, left3)
+                acc = _cube_pv(pv_box, acc, kv_ring, pl.cast(0, pl.INDEX) * KEY_TILE, L1_SLOTS * KEY_TILE, flags, stamp, control_row, pl.cast(0, pl.INDEX), 128, left0)
+                _release_kv(pl.cast(0, pl.INDEX))
+                _take_kv(pl.cast(2, pl.INDEX))
+                _cube_qk(scores, query, qbase, kv_ring, pl.cast(2, pl.INDEX) * KEY_TILE, L1_SLOTS * KEY_TILE, 128, False, False, left1, left2, left3, left0)
+                acc = _cube_pv(pv_box, acc, kv_ring, pl.cast(1, pl.INDEX) * KEY_TILE, L1_SLOTS * KEY_TILE, flags, stamp, control_row, pl.cast(1, pl.INDEX), 128, left1)
+                _release_kv(pl.cast(1, pl.INDEX))
+                _take_kv(pl.cast(3, pl.INDEX))
+                _cube_qk(scores, query, qbase, kv_ring, pl.cast(3, pl.INDEX) * KEY_TILE, L1_SLOTS * KEY_TILE, 128, False, False, left2, left3, left0, left1)
+                acc = _cube_pv(pv_box, acc, kv_ring, pl.cast(2, pl.INDEX) * KEY_TILE, L1_SLOTS * KEY_TILE, flags, stamp, control_row, pl.cast(2, pl.INDEX), 128, left2)
+                _release_kv(pl.cast(2, pl.INDEX))
+                _take_kv(pl.cast(4, pl.INDEX))
+                _cube_qk(scores, query, qbase, kv_ring, pl.cast(4, pl.INDEX) * KEY_TILE, L1_SLOTS * KEY_TILE, 128, False, False, left3, left0, left1, left2)
+                acc = _cube_pv(pv_box, acc, kv_ring, pl.cast(3, pl.INDEX) * KEY_TILE, L1_SLOTS * KEY_TILE, flags, stamp, control_row, pl.cast(3, pl.INDEX), 128, left3)
+                _release_kv(pl.cast(3, pl.INDEX))
+                _take_kv(pl.cast(0, pl.INDEX))
+                _cube_qk(scores, query, qbase, kv_ring, pl.cast(0, pl.INDEX) * KEY_TILE, L1_SLOTS * KEY_TILE, 128, False, False, left0, left1, left2, left3)
+                acc = _cube_pv(pv_box, acc, kv_ring, pl.cast(4, pl.INDEX) * KEY_TILE, L1_SLOTS * KEY_TILE, flags, stamp, control_row, pl.cast(4, pl.INDEX), 128, left0)
+                _release_kv(pl.cast(4, pl.INDEX))
+                _take_kv(pl.cast(1, pl.INDEX))
+                _cube_qk(scores, query, qbase, kv_ring, pl.cast(1, pl.INDEX) * KEY_TILE, L1_SLOTS * KEY_TILE, 128, False, False, left1, left2, left3, left0)
+                acc = _cube_pv(pv_box, acc, kv_ring, pl.cast(0, pl.INDEX) * KEY_TILE, L1_SLOTS * KEY_TILE, flags, stamp, control_row, pl.cast(5, pl.INDEX), 128, left1)
+                _release_kv(pl.cast(0, pl.INDEX))
+                _take_kv(pl.cast(2, pl.INDEX))
+                _cube_qk(scores, query, qbase, kv_ring, pl.cast(2, pl.INDEX) * KEY_TILE, L1_SLOTS * KEY_TILE, 128, False, False, left2, left3, left0, left1)
+                acc = _cube_pv(pv_box, acc, kv_ring, pl.cast(1, pl.INDEX) * KEY_TILE, L1_SLOTS * KEY_TILE, flags, stamp, control_row, pl.cast(6, pl.INDEX), 128, left2)
+                _release_kv(pl.cast(1, pl.INDEX))
+                _take_kv(pl.cast(3, pl.INDEX))
+                _cube_qk(scores, query, qbase, kv_ring, pl.cast(3, pl.INDEX) * KEY_TILE, L1_SLOTS * KEY_TILE, 128, False, False, left3, left0, left1, left2)
+                acc = _cube_pv(pv_box, acc, kv_ring, pl.cast(2, pl.INDEX) * KEY_TILE, L1_SLOTS * KEY_TILE, flags, stamp, control_row, pl.cast(7, pl.INDEX), 128, left3)
+                _release_kv(pl.cast(2, pl.INDEX))
+                _take_kv(pl.cast(4, pl.INDEX))
+                _cube_qk(scores, query, qbase, kv_ring, pl.cast(4, pl.INDEX) * KEY_TILE, L1_SLOTS * KEY_TILE, 128, False, False, left0, left1, left2, left3)
+                acc = _cube_pv(pv_box, acc, kv_ring, pl.cast(3, pl.INDEX) * KEY_TILE, L1_SLOTS * KEY_TILE, flags, stamp, control_row, pl.cast(8, pl.INDEX), 128, left0)
+                _release_kv(pl.cast(3, pl.INDEX))
+                output = _cube_pv(pv_box, acc, kv_ring, pl.cast(4, pl.INDEX) * KEY_TILE, L1_SLOTS * KEY_TILE, flags, stamp, control_row, pl.cast(9, pl.INDEX), 128, left1)
+                _release_kv(pl.cast(4, pl.INDEX))
             else:
-                kv0 = pl.system.tpop_from_aiv(shape=[KEY_TILE, HEAD_DIM], dtype=pl.BF16, split=1, id=1)
-                _cube_qk(scores, query, qbase, kv0, pl.cast(0, pl.INDEX), KEY_TILE, 128, True, left0, left1, left2, left3)
-                kv1 = pl.system.tpop_from_aiv(shape=[KEY_TILE, HEAD_DIM], dtype=pl.BF16, split=1, id=1)
-                _cube_qk(scores, query, qbase, kv1, pl.cast(0, pl.INDEX), KEY_TILE, 128, False, left0, left1, left2, left3)
-                acc = _cube_pv(pv_box, acc, kv0, pl.cast(0, pl.INDEX), KEY_TILE, flags, stamp, control_row, pl.cast(0, pl.INDEX), 128, left0)
-                pl.system.tfree_to_aiv(kv0, id=1)
-                output = _cube_pv(pv_box, acc, kv1, pl.cast(0, pl.INDEX), KEY_TILE, flags, stamp, control_row, pl.cast(1, pl.INDEX), 128, left1)
-                pl.system.tfree_to_aiv(kv1, id=1)
+                # SWA alternates two pairs of slots. Both stay live through PV.
+                window_base = 2 * slot
+                _take_kv(window_base)
+                _cube_qk(scores, query, qbase, kv_ring, window_base * KEY_TILE, L1_SLOTS * KEY_TILE, 128, True, False, left0, left1, left2, left3)
+                _take_kv(window_base + 1)
+                _cube_qk(scores, query, qbase, kv_ring, (window_base + 1) * KEY_TILE, L1_SLOTS * KEY_TILE, 128, False, False, left0, left1, left2, left3)
+                acc = _cube_pv(pv_box, acc, kv_ring, window_base * KEY_TILE, L1_SLOTS * KEY_TILE, flags, stamp, control_row, pl.cast(0, pl.INDEX), 128, left0)
+                _release_kv(window_base)
+                output = _cube_pv(pv_box, acc, kv_ring, (window_base + 1) * KEY_TILE, L1_SLOTS * KEY_TILE, flags, stamp, control_row, pl.cast(1, pl.INDEX), 128, left1)
+                _release_kv(window_base + 1)
         else:
             # The prefill scan can trim to any length from two to ten.
             # Return a slot only when another panel will wait for that credit.
-            first_slot = pl.cast(0, pl.INDEX)
-            # The AIC owns both dense window slots. AIVs still consume the previous slot-0 credit.
-            if direct_window > 0:
-                window_row = pl.cast(pl.tensor.read(indices, [token, 0], cache=pl.CachePolicy.DCACHE_BYPASS), pl.INDEX)
-                _window_load = pl.tile.gather_row(kv_ring, kv, [0, 0], [window_row, 0], [WINDOW_KEYS, HEAD_DIM])
-            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0)
-            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 1)
-            if direct_end > WINDOW_KEYS:
-                _prefix2 = pl.tile.gather_row(kv_ring, kv, [2 * KEY_TILE, 0], [direct_base, 0], [KEY_TILE, HEAD_DIM])
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 2)
-            if direct_end > WINDOW_KEYS + KEY_TILE:
-                _prefix3 = pl.tile.gather_row(kv_ring, kv, [3 * KEY_TILE, 0], [direct_base + KEY_TILE, 0], [KEY_TILE, HEAD_DIM])
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 3)
-            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 1)
-            if direct_window == 0:
-                _take_kv(first_slot)
-            _cube_qk(scores, query, qbase, kv_ring, first_slot, KV_SLOTS * KEY_TILE, 128, True, left0, left1, left2, left3)
+            first_slot = 2 * slot
+            # Both window slots are staged during the previous tail.
+            if token == first or direct_window == 0:
+                pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0)
+                pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 1)
+                if direct_window == 0:
+                    _take_kv(pl.cast(0, pl.INDEX))
+                _cube_qk(scores, query, qbase, kv_ring, first_slot * KEY_TILE, L1_SLOTS * KEY_TILE, 128, True, False, left0, left1, left2, left3)
+            if token > first:
+                # The preceding final PV may still be draining through FIX.
+                # QK0 owns another L0C allocation. Return the PV credit here.
+                pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 1)
+            if token + step < last:
+                _qnext = pl.tile.gather_row(query_ring, qrows, [0, HEAD_DIM - qbase],
+                                            [(token + step) * LOCAL_H, 0], [LOCAL_H, HEAD_DIM - 64],
+                                            cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
+                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0)
+                plan_count, plan_end, plan_base, plan_window = _panel_plan(bounds, token + step, keys, packed)
+                if plan_window > 0:
+                    plan_src = pl.cast(pl.tensor.read(indices, [token + step, 0], cache=pl.CachePolicy.DCACHE_BYPASS), pl.INDEX)
+                    _plan_load = pl.tile.gather_row(kv_ring, kv, [(2 - first_slot) * KEY_TILE, 0], [plan_src, 0], [WINDOW_KEYS, HEAD_DIM])
+                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 1)
             panels = count // KEY_TILE
             current = first_slot
-            # P[j] lives in the first left slot of QK[j+1]. Rotate it to
-            # the last slot of QK[j+2], so only its final extract waits for PV[j].
+            # The inner two Q fragments remain in L0A. Slots 0 and 3 alternate
+            # as P so the next QK waits only on its final extract.
             has_next = pl.cast(token + step < last, pl.INT32)
             for base in pl.range(1, panels, 4):
                 if base < panels:
@@ -580,32 +616,40 @@ def _mla_cube(
                     acc, current = _prefill_step(
                         scores, pv_box, acc, query, qbase, kv_ring, kv, flags, stamp, control_row,
                         base + 1, current, panels, direct_window, direct_end, direct_base, has_next, packed,
-                        left1, left2, left3, left0,
+                        left3, left1, left2, left0,
                     )
                 if base + 2 < panels:
                     acc, current = _prefill_step(
                         scores, pv_box, acc, query, qbase, kv_ring, kv, flags, stamp, control_row,
                         base + 2, current, panels, direct_window, direct_end, direct_base, has_next, packed,
-                        left2, left3, left0, left1,
+                        left0, left1, left2, left3,
                     )
                 if base + 3 < panels:
                     acc, current = _prefill_step(
                         scores, pv_box, acc, query, qbase, kv_ring, kv, flags, stamp, control_row,
                         base + 3, current, panels, direct_window, direct_end, direct_base, has_next, packed,
-                        left3, left0, left1, left2,
+                        left3, left1, left2, left0,
                     )
-            if token + step < last:
-                _qnext = pl.tile.gather_row(query_ring, qrows, [0, HEAD_DIM - qbase],
-                                            [(token + step) * LOCAL_H, 0], [LOCAL_H, HEAD_DIM - 64],
-                                            cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0)
-            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 4)
-            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 4)
-            output = _cube_pv(pv_box, acc, kv_ring, current * KEY_TILE, KV_SLOTS * KEY_TILE, flags, stamp, control_row, panels - 1, 128, left0)
+            # The last odd-index step used left0, so left3 is already idle.
+            if (panels & 1) == 1:
+                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 4)
+                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 4)
+            if token + step < last and plan_window > 0:
+                # First QK of the next token. Its Q1/Q2 remain in L0A
+                # while the current final PV reuses the outer fragment.
+                pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0)
+                pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 1)
+                _cube_qk(scores, query, HEAD_DIM - qbase, kv_ring, (2 - first_slot) * KEY_TILE,
+                         L1_SLOTS * KEY_TILE, 128, True, False, left3, left1, left2, left0)
+            output = _cube_pv(pv_box, acc, kv_ring, current * KEY_TILE, L1_SLOTS * KEY_TILE, flags, stamp, control_row, panels - 1, 128, left3)
         if token + step < last:
             # The next query may issue a direct L1 fill before its first extract.
             pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1)
             pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1)
+            if not packed:
+                if plan_end > WINDOW_KEYS:
+                    _plan_k2 = pl.tile.gather_row(kv_ring, kv, [4 * KEY_TILE, 0], [plan_base, 0], [KEY_TILE, HEAD_DIM])
+                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 4)
         # A tail rescale can occupy the only PV slot. Return the query credit
         # before waiting for that slot so the AIV can prime the next query.
         if token + 2 * step < last:
@@ -617,12 +661,19 @@ def _mla_cube(
         pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 1)
         pl.system.tpush_to_aiv(output, split=1, dst=pv_box)
         pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 1)
-        pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 1)
+        if packed:
+            pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 1)
+            pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 0)
+            for fragment in pl.unroll(4):
+                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, fragment)
+        pl.system.set_intra_block(PV_EVENT, pipe=pl.PipeType.FIX)
+        pl.system.set_intra_block(PV_EVENT + LANE_EVENT_OFFSET, pipe=pl.PipeType.FIX)
+    if not packed:
+        if first < last:
+            pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 1)
         pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 0)
         for fragment in pl.unroll(4):
             pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, fragment)
-        pl.system.set_intra_block(PV_EVENT, pipe=pl.PipeType.FIX)
-        pl.system.set_intra_block(PV_EVENT + LANE_EVENT_OFFSET, pipe=pl.PipeType.FIX)
     # Drain the final empty-slot credits, also when this worker is idle.
     pl.system.wait_intra_block(PV_EVENT, pipe=pl.PipeType.FIX)
     pl.system.wait_intra_block(PV_EVENT + LANE_EVENT_OFFSET, pipe=pl.PipeType.FIX)
@@ -689,13 +740,16 @@ def _rotate_and_unpack(
         rope_idx = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
         rope_c = pl.reg.gather(cosine, rope_idx, rope_half)
         rope_s = pl.reg.gather(sine, rope_idx, rope_half)
+        # Alternate -sin and +sin; XOR by one selects the paired element.
+        rope_full = pl.reg.full_mask(lanes=64)
+        rope_swap = pl.reg.bitwise_xor(rope_idx, pl.reg.broadcast(1, lanes=64, dtype=pl.UINT32), rope_full)
+        rope_cc, _rest_cc = pl.reg.intlv(rope_c, rope_c)
+        rope_ss, _rest_ss = pl.reg.intlv(pl.reg.neg(rope_s, rope_half), rope_s)
         for row in pl.hardware_loop(HEAD_TILE):
             rope_tail = pl.reg.load(src, row * 64, lanes=64)
             rope_value = pl.reg.convert(rope_tail, dtype=pl.FP32)
-            rope_even, rope_odd = pl.reg.dintlv(rope_value, rope_value)
-            rope_real = pl.reg.mula(pl.reg.mul(rope_odd, pl.reg.neg(rope_s, rope_half), rope_half), rope_even, rope_c, rope_half)
-            rope_imag = pl.reg.mula(pl.reg.mul(rope_even, rope_s, rope_half), rope_odd, rope_c, rope_half)
-            rope_rotated, _rope_unused = pl.reg.intlv(rope_real, rope_imag)
+            rope_adjacent = pl.reg.gather_lanes(rope_value, rope_swap)
+            rope_rotated = pl.reg.mula(pl.reg.mul(rope_adjacent, rope_ss, rope_full), rope_value, rope_cc, rope_full)
             rope_tail_out = pl.reg.convert(rope_rotated, dtype=pl.BF16, rounding="R", saturate=False)
             _rope_tail = pl.reg.store(nz, row * 16, rope_tail_out, block_stride=HEAD_TILE + 1)
     return out, nz
@@ -718,13 +772,15 @@ def _pack_query(
         idx = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
         c = pl.reg.gather(cosine, idx, half)
         s = pl.reg.gather(sine, idx, half)
+        full = pl.reg.full_mask(lanes=64)
+        swap = pl.reg.bitwise_xor(idx, pl.reg.broadcast(1, lanes=64, dtype=pl.UINT32), full)
+        cc, _rest_cc = pl.reg.intlv(c, c)
+        ss, _rest_ss = pl.reg.intlv(pl.reg.neg(s, half), s)
         for row in pl.hardware_loop(HEAD_TILE):
             tail = pl.reg.load(src, row * 64, lanes=64)
             value = pl.reg.convert(tail, dtype=pl.FP32)
-            even, odd = pl.reg.dintlv(value, value)
-            real = pl.reg.mula(pl.reg.mul(odd, pl.reg.neg(s, half), half), even, c, half)
-            imag = pl.reg.mula(pl.reg.mul(even, s, half), odd, c, half)
-            rotated, _unused = pl.reg.intlv(real, imag)
+            adjacent = pl.reg.gather_lanes(value, swap)
+            rotated = pl.reg.mula(pl.reg.mul(adjacent, ss, full), value, cc, full)
             out = pl.reg.convert(rotated, dtype=pl.BF16, rounding="R", saturate=False)
             _tail = pl.reg.store(nz, row * 16, out, block_stride=HEAD_TILE + 1)
     return nz
@@ -797,9 +853,10 @@ def _pack_nz(src: pl.Tile[[LANE_WIDTH], pl.BF16, pl.Mem.Vec]):
 @pl.jit.inline(auto_scope=False)
 def _sort_indices(
     ids: pl.Tile[[INDEX_TOPK + WINDOW_KEYS], pl.INT32, pl.Mem.Vec],
+    incoming: pl.Tile[[INDEX_TOPK + WINDOW_KEYS], pl.INT32, pl.Mem.Vec],
     bases: pl.Tile[[BASE_WORDS], pl.INT32, pl.Mem.Vec],
     start: pl.Scalar[pl.INDEX], length: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX],
-    lane: pl.Scalar[pl.INDEX], read_start: pl.Scalar[pl.INDEX],
+    lane: pl.Scalar[pl.INDEX],
 ):
     """Sort each pair and classify this lane's DMA while its indices are in registers."""
     limit = pl.cast(rows, pl.UINT32)
@@ -818,7 +875,7 @@ def _sort_indices(
         )
         offsets = pl.reg.index_gen(pl.cast(0 - lane * (KEY_TILE // 2), pl.INT32), lanes=KEY_TILE, dtype=pl.INT32)
         for block in pl.hardware_loop(length // KEY_TILE):
-            slot = pl.reg.load(ids, read_start + block * KEY_TILE, lanes=KEY_TILE)
+            slot = pl.reg.load(incoming, start + block * KEY_TILE, lanes=KEY_TILE)
             unsigned = pl.reg.interpret_cast(slot, dtype=pl.UINT32)
             even, odd = pl.reg.dintlv(unsigned, unsigned)
             small = pl.reg.minimum(even, odd, full)
@@ -1015,8 +1072,23 @@ def _unpack_fp4_panel(
 
 
 @pl.jit.inline(auto_scope=False)
+def _post_decode_kv(
+    kv_ring: pl.Tile[[L1_SLOTS * KEY_TILE, HEAD_DIM], pl.BF16, pl.Mem.Mat],
+    panel: pl.Tile[
+        [HEAD_TILE, HEAD_DIM], pl.BF16, pl.Mem.Vec,
+        pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major,
+                    fractal=512, compact=pl.CompactMode.row_plus_one),
+    ],
+    lane: pl.Scalar[pl.INDEX], slot: pl.Scalar[pl.INDEX],
+):
+    pl.system.wait_intra_block(pl.cast(KV_EVENT + slot, pl.INT32), pipe=pl.PipeType.MTE3)
+    _put = pl.tile.assemble(kv_ring, panel, [slot * KEY_TILE + lane * HEAD_TILE, 0])
+    pl.system.set_intra_block(pl.cast(KV_EVENT + slot, pl.INT32), pipe=pl.PipeType.MTE3)
+
+
+@pl.jit.inline(auto_scope=False)
 def _post_kv(
-    kv_ring: pl.Tile[[KV_SLOTS * KEY_TILE, HEAD_DIM], pl.BF16, pl.Mem.Mat],
+    kv_ring: pl.Tile[[L1_SLOTS * KEY_TILE, HEAD_DIM], pl.BF16, pl.Mem.Mat],
     panel: pl.Tile[
         [HEAD_TILE, HEAD_DIM], pl.BF16, pl.Mem.Vec,
         pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major,
@@ -1024,15 +1096,18 @@ def _post_kv(
     ],
     lane: pl.Scalar[pl.INDEX], block: pl.Scalar[pl.INDEX], seq: pl.Scalar[pl.INDEX],
 ):
-    slot = pl.cast(0, pl.INDEX)
-    if block > 0:
-        slot = (block - 1) % (KV_SLOTS - 1) + 1
-    if block >= KV_SLOTS or (block == 0 and seq > 0):
-        pl.system.wait_intra_block(pl.cast(KV_EVENT + slot, pl.INT32), pipe=pl.PipeType.MTE3)
+    logical = block % 3
+    slot = logical + 2 * (seq & 1)
+    if logical == 2:
+        slot = pl.cast(4, pl.INDEX)
+    if block >= 3:
+        pl.system.wait_intra_block(pl.cast(KV_EVENT + logical, pl.INT32), pipe=pl.PipeType.MTE3)
+    elif block == 0 and seq > 0:
+        pl.system.wait_intra_block(KV_EVENT + 3, pipe=pl.PipeType.MTE3)
     pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
     pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
     _put = pl.tile.assemble(kv_ring, panel, [slot * KEY_TILE + lane * HEAD_TILE, 0])
-    pl.system.set_intra_block(pl.cast(KV_EVENT + slot, pl.INT32), pipe=pl.PipeType.MTE3)
+    pl.system.set_intra_block(pl.cast(KV_EVENT + logical, pl.INT32), pipe=pl.PipeType.MTE3)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -1071,6 +1146,7 @@ def _online_softmax(
                     fractal=512),
     ],
     increment: pl.Scalar[pl.INT32], visible: pl.constexpr,
+    first_panel: pl.constexpr,
 ):
     """Keep raw QK maxima, the PV reference, two corrections and eight partial sums per head."""
     dots = pl.tile.reshape(scores, [HEAD_TILE * KEY_TILE])
@@ -1086,9 +1162,10 @@ def _online_softmax(
             word = pl.reg.load(ids, start, lanes=KEY_TILE)
             left, right = pl.reg.dintlv(word, word)
             offsets = pl.reg.bitwise_and(lanes, pl.reg.broadcast(7, lanes=64, dtype=pl.UINT32), cols)
-        old_alpha = pl.reg.load(state, 2 * HEAD_TILE, lanes=64)
-        prev_max = pl.reg.load(state, 0, lanes=64)
-        prev_ref = pl.reg.load(state, HEAD_TILE, lanes=64)
+        if not first_panel:
+            old_alpha = pl.reg.load(state, 2 * HEAD_TILE, lanes=64)
+            prev_max = pl.reg.load(state, 0, lanes=64)
+            prev_ref = pl.reg.load(state, HEAD_TILE, lanes=64)
         # Each 128-word NZ chunk holds eight heads and 16 adjacent keys.
         # Deinterleaving leaves eight even and eight odd keys per head.
         m0 = floor
@@ -1146,45 +1223,63 @@ def _online_softmax(
         pl.reg.mem_bar("VST_VLD")
         idx = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
         peaks = pl.reg.gather(peak_words, idx, heads)
-        running = pl.reg.maximum(peaks, prev_max, heads)
-        # FlashMLA scales the difference of raw maxima, including at the threshold.
-        diff = pl.reg.sub(running, prev_ref, heads)
-        delta = pl.reg.reduce_max(pl.reg.muls(diff, SOFTMAX_SCALE, heads), heads)
-        increase = pl.reg.broadcast(delta, lanes=64, dtype=pl.FP32)
-        rescale = pl.reg.compares(increase, RESCALE_THRESHOLD, heads, predicate="gt")
-        reference = pl.reg.select(rescale, running, prev_ref)
-        alpha = pl.reg.exp(pl.reg.muls(pl.reg.sub(prev_ref, reference, heads), SOFTMAX_SCALE, heads), heads)
-        pl.reg.mem_bar("VLD_VST")
+        if first_panel:
+            # The initial maximum and PV reference are the same lower bound.
+            running = peaks
+            reference = peaks
+        else:
+            running = pl.reg.maximum(peaks, prev_max, heads)
+            # FlashMLA scales the difference of raw maxima, including at the threshold.
+            diff = pl.reg.sub(running, prev_ref, heads)
+            delta = pl.reg.reduce_max(pl.reg.muls(diff, SOFTMAX_SCALE, heads), heads)
+            increase = pl.reg.broadcast(delta, lanes=64, dtype=pl.FP32)
+            rescale = pl.reg.compares(increase, RESCALE_THRESHOLD, heads, predicate="gt")
+            reference = pl.reg.select(rescale, running, prev_ref)
+            alpha = pl.reg.exp(pl.reg.muls(pl.reg.sub(prev_ref, reference, heads), SOFTMAX_SCALE, heads), heads)
+            pl.reg.mem_bar("VLD_VST")
         _maximum = pl.reg.store(state, 0, running, heads)
         _scale = pl.reg.store(state, HEAD_TILE, reference, heads)
         # Scale once per head, preserving the original FP32 multiplication order.
         scaled = pl.reg.muls(reference, SOFTMAX_SCALE, heads)
-        _previous = pl.reg.store(state, PREV_ALPHA, old_alpha, heads)
-        _alpha = pl.reg.store(state, 2 * HEAD_TILE, alpha, heads)
-        one = pl.reg.broadcast(increment, lanes=64, dtype=pl.INT32)
-        zero = pl.reg.broadcast(0, lanes=64, dtype=pl.INT32)
-        flag = pl.reg.interpret_cast(pl.reg.select(rescale, one, zero), dtype=pl.FP32)
-        _flag = pl.reg.store(state, FLAG_OFFSET, flag, heads)
+        if not first_panel:
+            _previous = pl.reg.store(state, PREV_ALPHA, old_alpha, heads)
+            _alpha = pl.reg.store(state, 2 * HEAD_TILE, alpha, heads)
+            one = pl.reg.broadcast(increment, lanes=64, dtype=pl.INT32)
+            zero = pl.reg.broadcast(0, lanes=64, dtype=pl.INT32)
+            flag = pl.reg.interpret_cast(pl.reg.select(rescale, one, zero), dtype=pl.FP32)
+            _flag = pl.reg.store(state, FLAG_OFFSET, flag, heads)
 
         # Carry eight FP32 sums per head across the four column groups.
         # Add the even/odd pair first to preserve the native rounding order.
         row_idx = pl.reg.shift_rights(lanes, 3, cols)
         row0 = pl.reg.adds(row_idx, 0, cols)
         scale0 = pl.reg.gather_lanes(scaled, row0)
-        corr0 = pl.reg.gather_lanes(alpha, row0)
-        sum0 = pl.reg.mul(pl.reg.load(state, SUM_BASE + 0, lanes=64), corr0, cols)
+        if first_panel:
+            sum0 = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
+        else:
+            corr0 = pl.reg.gather_lanes(alpha, row0)
+            sum0 = pl.reg.mul(pl.reg.load(state, SUM_BASE + 0, lanes=64), corr0, cols)
         row1 = pl.reg.adds(row_idx, 8, cols)
         scale1 = pl.reg.gather_lanes(scaled, row1)
-        corr1 = pl.reg.gather_lanes(alpha, row1)
-        sum1 = pl.reg.mul(pl.reg.load(state, SUM_BASE + 64, lanes=64), corr1, cols)
+        if first_panel:
+            sum1 = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
+        else:
+            corr1 = pl.reg.gather_lanes(alpha, row1)
+            sum1 = pl.reg.mul(pl.reg.load(state, SUM_BASE + 64, lanes=64), corr1, cols)
         row2 = pl.reg.adds(row_idx, 16, cols)
         scale2 = pl.reg.gather_lanes(scaled, row2)
-        corr2 = pl.reg.gather_lanes(alpha, row2)
-        sum2 = pl.reg.mul(pl.reg.load(state, SUM_BASE + 128, lanes=64), corr2, cols)
+        if first_panel:
+            sum2 = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
+        else:
+            corr2 = pl.reg.gather_lanes(alpha, row2)
+            sum2 = pl.reg.mul(pl.reg.load(state, SUM_BASE + 128, lanes=64), corr2, cols)
         row3 = pl.reg.adds(row_idx, 24, cols)
         scale3 = pl.reg.gather_lanes(scaled, row3)
-        corr3 = pl.reg.gather_lanes(alpha, row3)
-        sum3 = pl.reg.mul(pl.reg.load(state, SUM_BASE + 192, lanes=64), corr3, cols)
+        if first_panel:
+            sum3 = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
+        else:
+            corr3 = pl.reg.gather_lanes(alpha, row3)
+            sum3 = pl.reg.mul(pl.reg.load(state, SUM_BASE + 192, lanes=64), corr3, cols)
         for cg in pl.hardware_loop(4):
             if visible:
                 live0 = cols
@@ -1297,6 +1392,7 @@ def _consume_flush(
 @pl.jit.inline(auto_scope=False)
 def _normalize(
     state: pl.Tile[[STATE_SIZE], pl.FP32, pl.Mem.Vec],
+    prior_state: pl.Tile[[128], pl.FP32, pl.Mem.Vec],
     sinks: pl.Tile[[HEAD_TILE], pl.FP32, pl.Mem.Vec],
 ):
     """Use the released flag space for the denominator. Tail rescaling still needs alpha."""
@@ -1315,14 +1411,15 @@ def _normalize(
         mass = pl.reg.expdif(sink, pl.reg.muls(ref, SOFTMAX_SCALE, heads), live)
         total = pl.reg.add(denom, mass, heads)
         ones = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
-        _normalizer = pl.reg.store(state, 0, pl.reg.div(ones, total, live), heads)
+        _normalizer = pl.reg.store(prior_state, 0, pl.reg.div(ones, total, live))
+        _rotation = pl.reg.store(prior_state, 64, pl.reg.load(state, ANGLE_BASE, lanes=64))
     return state
 
 
 @pl.jit.inline(auto_scope=False)
 def _finish_mla(
     acc: pl.Tile[[LANE_WIDTH], pl.FP32, pl.Mem.Vec],
-    state: pl.Tile[[STATE_SIZE], pl.FP32, pl.Mem.Vec],
+    state: pl.Tile[[128], pl.FP32, pl.Mem.Vec],
     cosine: pl.Tile[[32], pl.FP32, pl.Mem.Vec],
     sine: pl.Tile[[32], pl.FP32, pl.Mem.Vec],
     retired: pl.Tile[[LANE_WIDTH], pl.FP32, pl.Mem.Vec],
@@ -1343,11 +1440,10 @@ def _finish_mla(
         idx = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
         c = pl.reg.gather(cosine, idx, half)
         s = pl.reg.gather(sine, idx, half)
-        # Two coefficient vectors encode the real and imaginary dot products.
-        rope_a, _unused_a = pl.reg.intlv(c, s)
-        rope_b, _unused_b = pl.reg.intlv(pl.reg.neg(s, mask), c)
-        low_bit = pl.reg.bitwise_and(idx, pl.reg.broadcast(1, lanes=64, dtype=pl.UINT32), mask)
-        perm = pl.reg.add(pl.reg.shift_rights(idx, 1, mask), pl.reg.shift_lefts(low_bit, 5, mask), mask)
+        # Adjacent real and imaginary components need opposite signs.
+        cc, _unused_a = pl.reg.intlv(c, c)
+        ss, _unused_b = pl.reg.intlv(s, pl.reg.neg(s, half))
+        perm = pl.reg.bitwise_xor(idx, pl.reg.broadcast(1, lanes=64, dtype=pl.UINT32), mask)
         for row in pl.hardware_loop(HEAD_TILE):
             for frag in pl.unroll(HEAD_DIM // 128 - 1):
                 offset = row * HEAD_DIM + frag * 128
@@ -1361,12 +1457,8 @@ def _finish_mla(
             offset = row * HEAD_DIM + HEAD_DIM - 128
             lo = pl.reg.load(acc, offset, lanes=64)
             src = pl.reg.load(acc, offset + 64, lanes=64)
-            # Lane pairs in the concatenated products belong to one output component.
-            real_terms = pl.reg.mul(src, rope_a, mask)
-            imag_terms = pl.reg.mul(src, rope_b, mask)
-            first, second = pl.reg.dintlv(real_terms, imag_terms)
-            pair_sums = pl.reg.add(first, second, mask)
-            rot = pl.reg.gather_lanes(pair_sums, perm)
+            adjacent = pl.reg.gather_lanes(src, perm)
+            rot = pl.reg.add(pl.reg.mul(src, cc, mask), pl.reg.mul(adjacent, ss, mask), mask)
             _last = pl.reg.store(acc, offset + 64, rot)
             even, odd = pl.reg.dintlv(lo, rot)
             pair_max = pl.reg.maximum(pl.reg.abs(even, mask), pl.reg.abs(odd, mask), mask)
@@ -1456,7 +1548,7 @@ def _load_query(
 
 @pl.jit.inline(auto_scope=False)
 def _post_first_kv(
-    kv_ring: pl.Tile[[KV_SLOTS * KEY_TILE, HEAD_DIM], pl.BF16, pl.Mem.Mat],
+    kv_ring: pl.Tile[[L1_SLOTS * KEY_TILE, HEAD_DIM], pl.BF16, pl.Mem.Mat],
     kv: pl.Tensor, ids: pl.Tile[[INDEX_TOPK + WINDOW_KEYS], pl.INT32, pl.Mem.Vec],
     bases: pl.Tile[[BASE_WORDS], pl.INT32, pl.Mem.Vec],
     lane: pl.Scalar[pl.INDEX], seq: pl.Scalar[pl.INDEX], direct_window: pl.Scalar[pl.INDEX], packed: pl.constexpr,
@@ -1464,7 +1556,7 @@ def _post_first_kv(
     if direct_window > 0:
         if seq > 0:
             # Consume the preceding query's credit. Only fallback panels signal readiness.
-            pl.system.wait_intra_block(KV_EVENT, pipe=pl.PipeType.MTE3)
+            pl.system.wait_intra_block(KV_EVENT + 3, pipe=pl.PipeType.MTE3)
     else:
         # Release the preceding query and wait for scalar reads of the base table.
         pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 6)
@@ -1490,15 +1582,15 @@ def _fetch_first_window(
     raw: pl.Tile[[HEAD_TILE, CACHE_ROW_TILE], pl.UINT8, pl.Mem.Vec],
     kv: pl.Tensor, ids: pl.Tile[[INDEX_TOPK + WINDOW_KEYS], pl.INT32, pl.Mem.Vec],
     bases: pl.Tile[[BASE_WORDS], pl.INT32, pl.Mem.Vec],
-    lane: pl.Scalar[pl.INDEX], event: pl.constexpr, packed: pl.constexpr,
+    lane: pl.Scalar[pl.INDEX], start: pl.Scalar[pl.INDEX], event: pl.constexpr, packed: pl.constexpr,
 ):
     """Read the classified window base, then start KV0 without waiting for KV1."""
     if packed:
         pl.system.set_flag(pl.PipeType.V, pl.PipeType.S, event)
         pl.system.wait_flag(pl.PipeType.V, pl.PipeType.S, event)
-        first_base = pl.tile.read(bases, [0])
+        first_base = pl.tile.read(bases, [start // KEY_TILE])
         _initial = _gather_into(
-            raw, kv, ids, pl.cast(0, pl.INDEX), lane, first_base, pl.cast(0, pl.INDEX),
+            raw, kv, ids, start, lane, first_base, pl.cast(0, pl.INDEX),
             CACHE_ROW_TILE, WINDOW_CACHE_BYTES, HEAD_TILE, pl.UINT8 if packed else pl.BF16, packed,
         )
         pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 4)
@@ -1506,6 +1598,7 @@ def _fetch_first_window(
 
 @pl.jit.inline(auto_scope=False)
 def _publish_query(
+    kv_ring: pl.Tile[[L1_SLOTS * KEY_TILE, HEAD_DIM], pl.BF16, pl.Mem.Mat],
     pending: pl.Tile[[3 * HEAD_TILE, COMPRESSED_CACHE_BYTES], pl.UINT8, pl.Mem.Vec],
     base_mem: pl.Tile[[BASE_WORDS], pl.INT32, pl.Mem.Vec],
     query_ring: pl.Tile[[LOCAL_H, 2 * HEAD_DIM], pl.BF16, pl.Mem.Mat], seq: pl.Scalar[pl.INDEX],
@@ -1522,25 +1615,16 @@ def _publish_query(
     bases = base_mem
     if not packed:
         pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 5)
-    # With only two panels, the second window is live until the last softmax.
-    elif keys <= WINDOW_KEYS or seq == 0:
-        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 5)
-        # For SWA the next window is staged in the unused compressed-index region.
-        src_window = pl.min(seq, 1) * WINDOW_KEYS
-        ids, bases = _sort_indices(ids, bases, 0, window, pl.tensor.dim(kv, 0), lane, src_window)
-    # Decode shares one vector function between the window and the rotary tail.
     if packed:
+        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 5)
+        ids, bases = _sort_indices(ids, ids, bases, 0, window, pl.tensor.dim(kv, 0), lane)
         first_raw = _first_window_slot(pending)
-        if keys <= WINDOW_KEYS or seq == 0:
-            _fetch_first_window(first_raw, kv, ids, bases, lane, 0, packed)
+        _fetch_first_window(first_raw, kv, ids, bases, lane, pl.cast(0, pl.INDEX), 0, packed)
         base = pl.tile.read(bases, [1])
         raw_window = _gather_rows(kv, ids, KEY_TILE, lane, base, CACHE_ROW_TILE, WINDOW_CACHE_BYTES, packed)
         pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 3)
-        if keys > WINDOW_KEYS and seq > 0:
-            # Window indices are already classified. CI only feeds the FP4 prefetch.
-            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 5)
         if keys > window:
-            ids, bases = _sort_indices(ids, bases, window, keys - window, pl.tensor.dim(extra, 0), lane, window)
+            ids, bases = _sort_indices(ids, ids, bases, window, keys - window, pl.tensor.dim(extra, 0), lane)
             pl.system.set_flag(pl.PipeType.V, pl.PipeType.S, 0)
         pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 4)
         initial, query_nz = _rotate_and_unpack(first_raw, pl.tile.reshape(query, [HEAD_TILE * 64]), cosine, sine)
@@ -1549,7 +1633,7 @@ def _publish_query(
             pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 4)
         pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
         pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
-        pl.system.tpush_to_aic(initial, split=1, id=1)
+        _post_decode_kv(kv_ring, initial, lane, pl.cast(0, pl.INDEX))
     else:
         query_nz = _pack_query(pl.tile.reshape(query, [HEAD_TILE * 64]), cosine, sine)
         pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
@@ -1564,7 +1648,7 @@ def _publish_query(
     pl.system.set_intra_block(pl.cast(QUERY_READY + slot, pl.INT32), pipe=pl.PipeType.MTE3)
     if not packed:
         # Start QK on a dense window while the vector core classifies the remaining panels.
-        _ordered, _bases = _sort_indices(ids, bases, 0, window, pl.tensor.dim(kv, 0), lane, 0)
+        _ordered, _bases = _sort_indices(ids, ids, bases, 0, window, pl.tensor.dim(kv, 0), lane)
     if packed:
         pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
         if keys > WINDOW_KEYS:
@@ -1572,19 +1656,20 @@ def _publish_query(
             pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 4)
             for prime in pl.range(2):
                 read_base = pl.tile.read(bases, [prime + 2])
-                _seed = _gather_into(pending, extra, ids, (prime + 2) * KEY_TILE, lane, read_base, prime * HEAD_TILE,
+                _seed = _gather_into(pending, extra, ids, (prime + 2) * KEY_TILE, lane, read_base, (prime + 1) * HEAD_TILE,
                                      COMPRESSED_CACHE_BYTES, COMPRESSED_CACHE_BYTES, 3 * HEAD_TILE, pl.UINT8 if packed else pl.BF16, packed)
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, prime)
+                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, prime + 1)
         pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
         pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 3)
         window_panel = _unpack_fp8_panel(raw_window)
         pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
         pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
-        pl.system.tpush_to_aic(window_panel, split=1, id=1)
+        _post_decode_kv(kv_ring, window_panel, lane, pl.cast(1, pl.INDEX))
 
 
 @pl.jit.inline(auto_scope=False)
 def _prime_kv(
+    kv_ring: pl.Tile[[L1_SLOTS * KEY_TILE, HEAD_DIM], pl.BF16, pl.Mem.Mat],
     pending: pl.Tile[[3 * HEAD_TILE, COMPRESSED_CACHE_BYTES], pl.UINT8, pl.Mem.Vec],
     angle_mem: pl.Tile[[1, 64], pl.FP32, pl.Mem.Vec],
     idx_mem: pl.Tile[[INDEX_TOPK + WINDOW_KEYS], pl.INT32, pl.Mem.Vec],
@@ -1596,9 +1681,9 @@ def _prime_kv(
 ):
     """Fetch indices and query data together before publishing the rotated query."""
     rows, cosine, sine, query = _load_query(angle_mem, idx_mem, q, cos, sin, rope_positions, indices, ci, token, lane, keys, packed)
-    _publish_query(pending, base_mem, query_ring, seq, rows, cosine, sine, query, kv, indices, extra, lane, keys, packed)
-    # Protect the first reuse of the published query and KV tiles. Later
-    # iterations retire these transfers with the preceding row's payload store.
+    _publish_query(kv_ring, pending, base_mem, query_ring, seq, rows, cosine, sine, query, kv, indices, extra, lane, keys, packed)
+    # Drain the startup copies before reusing the query and KV tiles.
+    # In the steady state each producer retires its own MTE3 transfers.
     pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 7)
     pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 7)
 
@@ -1624,10 +1709,7 @@ def _mla_vector(
 ):
     pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
     query_buf: pl.Ptr = pl.system.import_peer_buffer(name="query", peer_func="_mla_cube")
-    if packed:
-        kv_pipe = pl.system.import_peer_buffer(name="kv", peer_func="_mla_cube")
-    else:
-        kv_buf: pl.Ptr = pl.system.import_peer_buffer(name="kv", peer_func="_mla_cube")
+    kv_buf: pl.Ptr = pl.system.import_peer_buffer(name="kv", peer_func="_mla_cube")
     prob_buf = pl.system.import_peer_buffer(name="prob", peer_func="_mla_cube")
     # The AIC addresses these same two buffers. Interpret the raw score
     # words as four groups of 16 columns, without an NZ-to-ND copy.
@@ -1638,10 +1720,7 @@ def _mla_vector(
         [HEAD_TILE, HEAD_DIM], pl.FP32, pl.MemRef("B_Values"), pl.Mem.Vec,
     ] = pl.tile.create([HEAD_TILE, HEAD_DIM], pl.FP32, target_memory=pl.Mem.Vec)
     query_ring = pl.tile.from_buffer(query_buf, [LOCAL_H, 2 * HEAD_DIM], pl.BF16)
-    if not packed:
-        kv_ring = pl.tile.from_buffer(kv_buf, [KV_SLOTS * KEY_TILE, HEAD_DIM], pl.BF16)
-    if packed:
-        pl.system.aiv_initialize_pipe(v2c_consumer_buf=kv_pipe, dir_mask=2, slot_size=KV_BYTES, slot_num=KV_SLOTS, id=1)
+    kv_ring = pl.tile.from_buffer(kv_buf, [L1_SLOTS * KEY_TILE, HEAD_DIM], pl.BF16)
     pl.system.aiv_initialize_pipe(v2c_consumer_buf=prob_buf, dir_mask=2, slot_size=PROB_BYTES, slot_num=1, id=2)
     worker = pl.tile.get_block_idx()
     lane = pl.tile.get_subblock_idx()
@@ -1657,19 +1736,37 @@ def _mla_vector(
     next_window = pl.cast(0, pl.INDEX)
     next_end = pl.cast(0, pl.INDEX)
     next_count = keys
-    # Decode owns three 9 KiB raw FP4 slots across queries. MTE2 fills two
-    # during the preceding output and the third after the first P is posted.
+    # Decode shares three 9 KiB slots between the first raw window and FP4.
+    # Once the window is unpacked, prime panels 2 and 3 in slots 1 and 2.
     pending = pl.tile.create([3 * HEAD_TILE, COMPRESSED_CACHE_BYTES], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
+    if packed:
+        next_tail: pl.Tile[[HEAD_TILE, 64], pl.BF16, pl.MemRef("E_Tail"), pl.Mem.Vec] = pl.tile.create(
+            [HEAD_TILE, 64], pl.BF16, target_memory=pl.Mem.Vec,
+        )
     if first < last:
         if not packed:
             next_count, next_end, _first_row, next_window = _panel_plan(bounds, first, keys, packed)
         _prime_kv(
-            pending, trig, ids, bases, query_ring, pl.cast(0, pl.INDEX), q, cos, sin, rope_positions, kv, indices, extra, ci, first, lane, keys, packed,
+            kv_ring, pending, trig, ids, bases, query_ring, pl.cast(0, pl.INDEX), q, cos, sin, rope_positions, kv, indices, extra, ci, first, lane, keys, packed,
         )
         if not packed:
             _post_first_kv(kv_ring, kv, ids, bases, lane, pl.cast(0, pl.INDEX), next_window, packed)
+        if packed:
+            # Seed the SWA lookahead. Subsequent rows load the next tail
+            # and window indices before quantizing the current result.
+            if keys == WINDOW_KEYS and first + step < last:
+                qrows = pl.tensor.view(q, [pl.tensor.dim(q, 0) * LOCAL_H, HEAD_DIM])
+                _qt = pl.tile.gather_row(next_tail, qrows, [0, 0], [(first + step) * LOCAL_H + lane * HEAD_TILE, HEAD_DIM - 64],
+                                         [HEAD_TILE, 64], cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
+                table = pl.tile.reshape(ids, [1, INDEX_TOPK + WINDOW_KEYS])
+                _fw = pl.tile.gather_row(table, indices, [0, WINDOW_KEYS], [first + step, 0], [1, WINDOW_KEYS])
+                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 6)
+    if not packed:
+        raw0 = _new_raw(HEAD_DIM, packed)
+        raw1 = _new_raw(HEAD_DIM, packed)
+    state = pl.tile.create([STATE_SIZE], dtype=pl.FP32, target_memory=pl.Mem.Vec)
     for token in pl.range(first, last, step):
-        if not packed:
+        if not packed and token == first:
             # Decode already waits for the sort before starting its KV transfers.
             pl.system.set_flag(pl.PipeType.V, pl.PipeType.S, 7)
             pl.system.wait_flag(pl.PipeType.V, pl.PipeType.S, 7)
@@ -1679,67 +1776,188 @@ def _mla_vector(
         if not packed:
             # Refill the even and odd slots independently. The first two window panels may
             # already be in L1, while later nonconsecutive draws still need the AIV.
-            raw1 = _new_raw(HEAD_DIM, packed)
             if KEY_TILE < count and direct_window == 0:
                 second = pl.tile.read(bases, [1])
-                raw1 = _gather_into(raw1, kv, ids, KEY_TILE, lane, second, pl.cast(0, pl.INDEX),
+                _ready1 = _gather_into(raw1, kv, ids, KEY_TILE, lane, second, pl.cast(0, pl.INDEX),
                                     HEAD_DIM, HEAD_DIM, HEAD_TILE, pl.UINT8 if packed else pl.BF16, packed)
                 pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 1)
-            raw0 = _new_raw(HEAD_DIM, packed)
-            if 2 * KEY_TILE < count and 2 * KEY_TILE >= direct_end:
+            if (token == first or direct_window == 0) and 2 * KEY_TILE < count and 2 * KEY_TILE >= direct_end:
                 third = pl.tile.read(bases, [2])
-                raw0 = _gather_into(raw0, kv, ids, 2 * KEY_TILE, lane, third, pl.cast(0, pl.INDEX),
+                _ready0 = _gather_into(raw0, kv, ids, 2 * KEY_TILE, lane, third, pl.cast(0, pl.INDEX),
                                     HEAD_DIM, HEAD_DIM, HEAD_TILE, pl.UINT8 if packed else pl.BF16, packed)
                 pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
         trig_words = pl.tile.reshape(trig, [64])
-        state = pl.tile.create([STATE_SIZE], dtype=pl.FP32, target_memory=pl.Mem.Vec)
         acc = pl.tile.create([LANE_WIDTH], dtype=pl.FP32, target_memory=pl.Mem.Vec)
-        with pl.reg_scope():
-            floor = pl.reg.broadcast(FP32_LOWEST, lanes=64, dtype=pl.FP32)
-            zero = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
-            _max = pl.reg.store(state, 0, floor)
-            _initial = pl.reg.store(state, 2 * HEAD_TILE, zero)
-            offsets = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
-            # Save the current inverse rotation before MTE2 fetches the next query.
-            angular = pl.reg.gather(trig_words, offsets, pl.reg.full_mask(lanes=64))
-            _trig = pl.reg.store(state, ANGLE_BASE, angular)
-            for group in pl.hardware_loop(HEAD_TILE * SUM_LANES // 64):
-                _denom = pl.reg.store(state, SUM_BASE + group * 64, zero)
+        epoch = (token - first) // step
+        first_key = pl.cast(0, pl.INDEX)
+        if not packed:
+            if token > first and direct_window > 0:
+                first_key = pl.cast(KEY_TILE, pl.INDEX)
+                pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 4)
+        if first_key == 0:
+            with pl.reg_scope():
+                floor = pl.reg.broadcast(FP32_LOWEST, lanes=64, dtype=pl.FP32)
+                zero = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
+                _max = pl.reg.store(state, 0, floor)
+                _initial = pl.reg.store(state, 2 * HEAD_TILE, zero)
+                offsets = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
+                # Save the current inverse rotation before MTE2 fetches the next query.
+                angular = pl.reg.gather(trig_words, offsets, pl.reg.full_mask(lanes=64))
+                _trig = pl.reg.store(state, ANGLE_BASE, angular)
+                for group in pl.hardware_loop(HEAD_TILE * SUM_LANES // 64):
+                    _denom = pl.reg.store(state, SUM_BASE + group * 64, zero)
 
         flushed = pl.cast(0, pl.INT32)
-        epoch = (token - first) // step
         shift = (epoch & 7) * 2
+        index_start = pl.cast(0, pl.INDEX)
+        ahead_start = pl.cast(0, pl.INDEX)
+        if packed:
+            if count <= WINDOW_KEYS:
+                # The last SWA softmax still reads this window. Use the unused
+                # compressed index space to alternate the two windows.
+                index_start = (epoch & 1) * WINDOW_KEYS
+                ahead_start = WINDOW_KEYS - index_start
         stamp = pl.cast(3 << shift, pl.INT32)
         increment = pl.cast(1 << shift, pl.INT32)
         control_row = worker * 2 + ((epoch >> 3) & 1)
-        if lane == 0 and (epoch & 7) == 0:
-            pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
-            pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
-            # Reuse the zeroed denominator before softmax updates it. AIV0
-            # clears eight queries at a time, before QK0 is acknowledged.
-            # Alternate banks so the peer can still read the previous tail.
-            clear_words = pl.tile.reinterpret_view(state, pl.INT32, shape=[1, STATE_SIZE])
-            init = pl.tile.slice(clear_words, [1, PANEL_COUNT * 8], [0, SUM_BASE])
-            pl.store(init, [control_row, 0], flags)
-            # Complete the GM write before the scalar handoff to the peer.
-            pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.S, 6)
-            pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.S, 6)
         if packed:
-            next_tail = pl.tile.create([HEAD_TILE, 64], pl.BF16, target_memory=pl.Mem.Vec)
-        # Save the previous alpha so the peer-flag wait can overlap the current softmax.
-        for k in pl.range(0, count, KEY_TILE):
+            if lane == 0 and (epoch & 7) == 0:
+                pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+                pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+                # Reuse the zeroed denominator before softmax updates it. AIV0
+                # clears eight queries at a time, before QK0 is acknowledged.
+                # Alternate banks so the peer can still read the previous tail.
+                clear_words = pl.tile.reinterpret_view(state, pl.INT32, shape=[1, STATE_SIZE])
+                init = pl.tile.slice(clear_words, [1, PANEL_COUNT * 8], [0, SUM_BASE])
+                pl.store(init, [control_row, 0], flags)
+                # Complete the GM write before the scalar handoff to the peer.
+                pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.S, 6)
+                pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.S, 6)
+        else:
+            # Prime the other counter bank a full row before its next k=0 credit.
+            # At epoch zero initialize the current bank before the very first QK0.
+            if lane == 0 and (epoch == 0 or ((epoch & 7) == 7 and token + step < last)):
+                with pl.reg_scope(auto_sync=False):
+                    zeros = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
+                    _part0 = pl.reg.store(state, FLAG_OFFSET, zeros)
+                    _part1 = pl.reg.store(state, FLAG_OFFSET + 64, zeros, pl.reg.active_mask(HEAD_TILE, lanes=64))
+                pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+                pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+                clear_words = pl.tile.reinterpret_view(state, pl.INT32, shape=[1, STATE_SIZE])
+                init = pl.tile.slice(clear_words, [1, PANEL_COUNT * 8], [0, FLAG_OFFSET])
+                clear_row = worker * 2 + (((epoch + 1) >> 3) & 1)
+                pl.store(init, [clear_row, 0], flags)
+                # Complete the GM write before the scalar handoff to the peer.
+                pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.S, 6)
+                pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.S, 6)
+        if packed:
+            next_ci = pl.tile.create([INDEX_TOPK + WINDOW_KEYS], pl.INT32, target_memory=pl.Mem.Vec)
+            next_panel = pl.tile.create([HEAD_TILE, CACHE_ROW_TILE], pl.UINT8, target_memory=pl.Mem.Vec)
+        if packed:
+            if token > first:
+                pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 4)
+        loop_end = count
+        if packed:
+            if count == WINDOW_KEYS:
+                loop_end = pl.cast(0, pl.INDEX)
+                probabilities: pl.Tile[
+                    [HEAD_TILE, KEY_TILE], pl.BF16, pl.MemRef("C_Prob"), pl.Mem.Vec,
+                    pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major,
+                                fractal=512),
+                ] = pl.tile.create([HEAD_TILE, KEY_TILE], dtype=pl.BF16, target_memory=pl.Mem.Vec)
+                pl.system.wait_intra_block(QK_EVENT, pipe=pl.PipeType.V)
+                pl.tile.mark_remote_written(scores)
+                if pl.tile.read(bases, [PANEL_COUNT + (index_start) // KEY_TILE]) >= 0:
+                    _online_softmax(scores, ids, index_start, state, probabilities, increment, True, True)
+                else:
+                    _online_softmax(scores, ids, index_start, state, probabilities, increment, False, True)
+                pl.system.set_intra_block(QK_EVENT, pipe=pl.PipeType.V)
+                pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+                pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+                pl.system.tpush_to_aic(probabilities, split=1, id=2)
+                pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 1)
+                if token + step < last:
+                    # The current angle table is already saved in state. MTE2 can
+                    # fetch the next rotary tail while the AIC consumes this P tile.
+                    future = token + step
+                    pos_next = pl.tensor.read(rope_positions, [future], cache=pl.CachePolicy.DCACHE_BYPASS)
+                    angle_next = pl.cast(pl.max(pos_next, 0), pl.INDEX)
+                    pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 3)
+                    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 3)
+                    _ftrig = pl.tile.gather_row(trig, cos, [0, 0], [angle_next, 0], [1, 64])
+                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 6)
+                    _sorted, _first_bases = _sort_indices(
+                        ids, ids, bases, ahead_start, pl.cast(WINDOW_KEYS, pl.INDEX), pl.tensor.dim(kv, 0), lane,
+                    )
+                    future_raw = _first_window_slot(pending)
+                    _fetch_first_window(future_raw, kv, ids, bases, lane, ahead_start, 3, packed)
+                    second_base = pl.tile.read(bases, [ahead_start // KEY_TILE + 1])
+                    _second = _gather_into(
+                        next_panel, kv, ids, ahead_start + KEY_TILE, lane, second_base, pl.cast(0, pl.INDEX),
+                        CACHE_ROW_TILE, WINDOW_CACHE_BYTES, HEAD_TILE, pl.UINT8 if packed else pl.BF16, packed,
+                    )
+                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 3)
+                pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 1)
+                pl.system.wait_intra_block(QK_EVENT, pipe=pl.PipeType.V)
+                pl.tile.mark_remote_written(scores)
+                if pl.tile.read(bases, [PANEL_COUNT + (index_start + KEY_TILE) // KEY_TILE]) >= 0:
+                    _online_softmax(scores, ids, index_start + KEY_TILE, state, probabilities, increment, True, False)
+                else:
+                    _online_softmax(scores, ids, index_start + KEY_TILE, state, probabilities, increment, False, False)
+                pl.system.set_intra_block(QK_EVENT, pipe=pl.PipeType.V)
+                pl.system.set_flag(pl.PipeType.V, pl.PipeType.S, 0)
+                pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+                pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+                pl.system.tpush_to_aic(probabilities, split=1, id=2)
+                pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 1)
+                if token + step < last:
+                    next_cosine = pl.tile.reshape(pl.tile.slice(trig, [1, 32], [0, 0]), [32])
+                    next_sine = pl.tile.reshape(pl.tile.slice(trig, [1, 32], [0, 32]), [32])
+                    future_first = _first_window_slot(pending)
+                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 4)
+                    next_zero, rotary = _rotate_and_unpack(
+                        future_first, pl.tile.reshape(next_tail, [HEAD_TILE * 64]), next_cosine, next_sine,
+                    )
+                    pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+                    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+                    _post_decode_kv(kv_ring, next_zero, lane, ahead_start // KEY_TILE)
+                    slot = (epoch + 1) & 1
+                    if epoch > 0:
+                        pl.system.wait_intra_block(pl.cast(QUERY_FREE + slot, pl.INT32), pipe=pl.PipeType.MTE3)
+                    if slot == 0:
+                        _next0 = pl.tile.assemble(query_ring, rotary, [lane * HEAD_TILE, HEAD_DIM - 64])
+                    else:
+                        _next1 = pl.tile.assemble(query_ring, rotary, [lane * HEAD_TILE, 2 * HEAD_DIM - 64])
+                    pl.system.set_intra_block(pl.cast(QUERY_READY + slot, pl.INT32), pipe=pl.PipeType.MTE3)
+                    pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
+                pl.system.wait_flag(pl.PipeType.V, pl.PipeType.S, 0)
+                bits = pl.tile.reinterpret_view(state, pl.INT32)
+                trigger = pl.tile.read(bits, [FLAG_OFFSET])
+                if trigger > 0:
+                    # Two bits hold 0, 1 or 2. Never carry between queries.
+                    bump = pl.tile.reshape(bits, [1, STATE_SIZE])
+                    update = pl.tile.slice(bump, [1, 8], [0, FLAG_OFFSET])
+                    pl.store(update, [control_row, 8], flags, atomic=pl.AtomicType.Add)
+                    # Complete the GM write before the scalar handoff to the peer.
+                    pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.S, 6)
+                    pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.S, 6)
+                pl.system.set_intra_block(RESCALE_EVENT, pipe=pl.PipeType.S)
+
+        # Prefill can enter here at panel 1 if P0 was sent during the preceding
+        # output. The two-panel Decode path above has already sent both tiles.
+        for k in pl.range(first_key, loop_end, KEY_TILE):
             if k + KEY_TILE < count:
                 if packed:
                     if k + 2 * KEY_TILE < count:
                         idx = k // KEY_TILE + 2
-                        pos = (idx - 2) % 3
+                        pos = (idx - 1) % 3
                         pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, pos)
                         unpacked = _unpack_fp4_panel(pending, pos * HEAD_TILE * COMPRESSED_CACHE_BYTES)
                         if (idx + 3) * KEY_TILE < count:
                             pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, pos)
                         pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
                         pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
-                        pl.system.tpush_to_aic(unpacked, split=1, id=1)
+                        _post_decode_kv(kv_ring, unpacked, lane, idx % L1_SLOTS)
                         pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
                 else:
                     # Publish the next sparse panel before softmax. Keep each padded tile
@@ -1748,12 +1966,12 @@ def _mla_vector(
                         if (k // KEY_TILE) & 1 == 1:
                             pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
                             nz0 = _pack_nz(pl.tile.reshape(raw0, [LANE_WIDTH]))
-                            _post_kv(kv_ring, nz0, lane, k // KEY_TILE + 1, pl.cast(0, pl.INDEX))
+                            _post_kv(kv_ring, nz0, lane, k // KEY_TILE + 1, epoch)
                             pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
                         else:
                             pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 1)
                             nz1 = _pack_nz(pl.tile.reshape(raw1, [LANE_WIDTH]))
-                            _post_kv(kv_ring, nz1, lane, k // KEY_TILE + 1, pl.cast(0, pl.INDEX))
+                            _post_kv(kv_ring, nz1, lane, k // KEY_TILE + 1, epoch)
                             pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
             if not packed:
                 # The slot for KV[j+1] is free. Refill it with KV[j+3] while KV[j+2] stays live.
@@ -1762,18 +1980,82 @@ def _mla_vector(
                     pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
                     next_base = pl.tile.read(bases, [k // KEY_TILE + 3])
                     if (k // KEY_TILE) & 1 == 1:
-                        raw0 = _gather_into(raw0, kv, ids, k + 3 * KEY_TILE, lane, next_base, pl.cast(0, pl.INDEX),
+                        _ready0 = _gather_into(raw0, kv, ids, k + 3 * KEY_TILE, lane, next_base, pl.cast(0, pl.INDEX),
                                             HEAD_DIM, HEAD_DIM, HEAD_TILE, pl.UINT8 if packed else pl.BF16, packed)
                         pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
                     else:
-                        raw1 = _gather_into(raw1, kv, ids, k + 3 * KEY_TILE, lane, next_base, pl.cast(0, pl.INDEX),
+                        _ready1 = _gather_into(raw1, kv, ids, k + 3 * KEY_TILE, lane, next_base, pl.cast(0, pl.INDEX),
                                             HEAD_DIM, HEAD_DIM, HEAD_TILE, pl.UINT8 if packed else pl.BF16, packed)
                         pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 1)
+                if (k + 2 * KEY_TILE == count or (count == WINDOW_KEYS and first_key > 0)) and token + step < last:
+                    # K[last] has been packed. Its two raw slots are now idle.
+                    future = token + step
+                    pos = pl.tensor.read(rope_positions, [future], cache=pl.CachePolicy.DCACHE_BYPASS)
+                    angle = pl.cast(pl.max(pos, 0), pl.INDEX)
+                    pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 3)
+                    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 3)
+                    _rc = pl.tile.gather_row(trig, cos, [0, 0], [angle, 0], [1, 32])
+                    _rs = pl.tile.gather_row(trig, sin, [0, 32], [angle, 0], [1, 32])
+                    flat = pl.tile.reshape(raw1, [1, LANE_WIDTH])
+                    tail = pl.tile.reshape(pl.tile.slice(flat, [1, HEAD_TILE * 64], [0, 0]), [HEAD_TILE, 64])
+                    qrows = pl.tensor.view(q, [pl.tensor.dim(q, 0) * LOCAL_H, HEAD_DIM])
+                    _qt = pl.tile.gather_row(tail, qrows, [0, 0], [future * LOCAL_H + lane * HEAD_TILE, HEAD_DIM - 64],
+                                             [HEAD_TILE, 64], cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
+                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 5)
+                    next_count, next_end, _next_row, next_window = _panel_plan(bounds, token + step, keys, packed)
+                    index_space = pl.tile.reinterpret_view(raw0, pl.INT32, shape=[1, LANE_WIDTH // 2])
+                    staged = pl.tile.slice(index_space, [1, INDEX_TOPK + WINDOW_KEYS], [0, 0])
+                    _read_next = pl.tile.gather_row(staged, indices, [0, 0], [future, 0], [1, INDEX_TOPK + WINDOW_KEYS],
+                                                    valid_shape=[1, next_count])
+                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 6)
                 if k + KEY_TILE < count and ((k == 0 and direct_window == 0) or (k > 0 and k + KEY_TILE >= direct_end)):
                     pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
+                if k + KEY_TILE == count and token + step < last:
+                    # Send the next query before reusing the NZ tile for P[last].
+                    flat = pl.tile.reshape(raw1, [1, LANE_WIDTH])
+                    tail_q = pl.tile.reshape(pl.tile.slice(flat, [1, HEAD_TILE * 64], [0, 0]), [HEAD_TILE * 64])
+                    next_cos = pl.tile.reshape(pl.tile.slice(trig, [1, 32], [0, 0]), [32])
+                    next_sin = pl.tile.reshape(pl.tile.slice(trig, [1, 32], [0, 32]), [32])
+                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 5)
+                    q_nz = _pack_query(tail_q, next_cos, next_sin)
+                    pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 4)
+                    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 4)
+                    slot_next = (epoch + 1) & 1
+                    if epoch > 0:
+                        pl.system.wait_intra_block(pl.cast(QUERY_FREE + slot_next, pl.INT32), pipe=pl.PipeType.MTE3)
+                    if slot_next == 0:
+                        _q0 = pl.tile.assemble(query_ring, q_nz, [lane * HEAD_TILE, HEAD_DIM - 64])
+                    else:
+                        _q1 = pl.tile.assemble(query_ring, q_nz, [lane * HEAD_TILE, 2 * HEAD_DIM - 64])
+                    pl.system.set_intra_block(pl.cast(QUERY_READY + slot_next, pl.INT32), pipe=pl.PipeType.MTE3)
+                    pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 4)
+                    pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 4)
             if packed:
                 if k > 0:
                     pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 1)
+                # KV8 and KV9 are in L1. Post the next KV0 and both 32-head
+                # slices of its rotated Q before sending this row's P8.
+                if token + step < last and k + 2 * KEY_TILE == count:
+                    next_cosine = pl.tile.reshape(pl.tile.slice(trig, [1, 32], [0, 0]), [32])
+                    next_sine = pl.tile.reshape(pl.tile.slice(trig, [1, 32], [0, 32]), [32])
+                    future_first = _first_window_slot(pending)
+                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 4)
+                    next_zero, rotary = _rotate_and_unpack(
+                        future_first, pl.tile.reshape(next_tail, [HEAD_TILE * 64]), next_cosine, next_sine,
+                    )
+                    pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 4)
+                    pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+                    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+                    _post_decode_kv(kv_ring, next_zero, lane, ahead_start // KEY_TILE)
+                    slot = (epoch + 1) & 1
+                    if epoch > 0:
+                        pl.system.wait_intra_block(pl.cast(QUERY_FREE + slot, pl.INT32), pipe=pl.PipeType.MTE3)
+                    if slot == 0:
+                        _next0 = pl.tile.assemble(query_ring, rotary, [lane * HEAD_TILE, HEAD_DIM - 64])
+                    else:
+                        _next1 = pl.tile.assemble(query_ring, rotary, [lane * HEAD_TILE, 2 * HEAD_DIM - 64])
+                    pl.system.set_intra_block(pl.cast(QUERY_READY + slot, pl.INT32), pipe=pl.PipeType.MTE3)
+                    pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
             # Decode keeps P private so its previous MTE3 read can overlap
             # unpacking. Prefill shares NZ storage with P and waits before reuse.
             pl.system.wait_intra_block(QK_EVENT, pipe=pl.PipeType.V)
@@ -1790,10 +2072,10 @@ def _mla_vector(
                     pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major,
                                 fractal=512),
                 ] = pl.tile.create([HEAD_TILE, KEY_TILE], dtype=pl.BF16, target_memory=pl.Mem.Vec)
-            if pl.tile.read(bases, [PANEL_COUNT + k // KEY_TILE]) >= 0:
-                _online_softmax(scores, ids, k, state, probabilities, increment, True)
+            if pl.tile.read(bases, [PANEL_COUNT + (index_start + k) // KEY_TILE]) >= 0:
+                _online_softmax(scores, ids, index_start + k, state, probabilities, increment, True, False)
             else:
-                _online_softmax(scores, ids, k, state, probabilities, increment, False)
+                _online_softmax(scores, ids, index_start + k, state, probabilities, increment, False, False)
             pl.system.set_intra_block(QK_EVENT, pipe=pl.PipeType.V)
             if k > 0:
                 pl.system.set_flag(pl.PipeType.V, pl.PipeType.S, 0)
@@ -1802,7 +2084,7 @@ def _mla_vector(
             pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
             pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
             if packed:
-                if k + 2 * KEY_TILE < count:
+                if k + 2 * KEY_TILE < count or (token + step < last and k + 2 * KEY_TILE == count):
                     pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
             pl.system.tpush_to_aic(probabilities, split=1, id=2)
             if packed:
@@ -1810,7 +2092,7 @@ def _mla_vector(
             else:
                 pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
             if packed:
-                if k + 2 * KEY_TILE == count and token + step < last:
+                if k + 5 * KEY_TILE == count and token + step < last:
                     # The current angle table is already saved in state. MTE2 can
                     # fetch the next rotary tail while the AIC consumes this P tile.
                     future = token + step
@@ -1823,27 +2105,42 @@ def _mla_vector(
                     _qt = pl.tile.gather_row(next_tail, qrows, [0, 0], [future * LOCAL_H + lane * HEAD_TILE, HEAD_DIM - 64],
                                              [HEAD_TILE, 64], cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
                     table = pl.tile.reshape(ids, [1, INDEX_TOPK + WINDOW_KEYS])
-                    if count > WINDOW_KEYS:
-                        # The two window panels are retired. Only compressed indices remain live.
-                        _fw = pl.tile.gather_row(table, indices, [0, 0], [future, 0], [1, WINDOW_KEYS])
-                        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 6)
-                        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 6)
-                        _sorted, _first_bases = _sort_indices(ids, bases, 0, pl.cast(WINDOW_KEYS, pl.INDEX), pl.tensor.dim(kv, 0), lane, 0)
-                        # The last FP4 panel has been consumed. The earlier V->MTE2
-                        # event protects its slots. Event 0 still belongs to this softmax.
-                        future_raw = _first_window_slot(pending)
-                        _fetch_first_window(future_raw, kv, ids, bases, lane, 3, packed)
-                    else:
-                        # Keep k=1 live until the current row's final softmax consumes it.
-                        _ahead = pl.tile.gather_row(table, indices, [0, WINDOW_KEYS], [future, 0], [1, WINDOW_KEYS])
-                        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 5)
+                    _fw = pl.tile.gather_row(table, indices, [0, ahead_start], [future, 0], [1, WINDOW_KEYS])
+                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 6)
+                if k + 4 * KEY_TILE == count and token + step < last:
+                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 6)
+                    _sorted, _first_bases = _sort_indices(
+                        ids, ids, bases, ahead_start, pl.cast(WINDOW_KEYS, pl.INDEX), pl.tensor.dim(kv, 0), lane,
+                    )
+                    # KV8 has retired slot 1. KV9 only uses slot 2. Wait for this vector read
+                    # before reusing the FP4 slots for the next row's first panel.
+                    pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 4)
+                    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 4)
+                    future_raw = _first_window_slot(pending)
+                    _fetch_first_window(future_raw, kv, ids, bases, lane, ahead_start, 3, packed)
+                    second_base = pl.tile.read(bases, [ahead_start // KEY_TILE + 1])
+                    _second = _gather_into(
+                        next_panel, kv, ids, ahead_start + KEY_TILE, lane, second_base, pl.cast(0, pl.INDEX),
+                        CACHE_ROW_TILE, WINDOW_CACHE_BYTES, HEAD_TILE, pl.UINT8 if packed else pl.BF16, packed,
+                    )
+                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 3)
+                    raw_ci = pl.tile.reshape(next_ci, [1, INDEX_TOPK + WINDOW_KEYS])
+                    _fc = pl.tile.gather_row(raw_ci, ci, [0, WINDOW_KEYS], [token + step, 0], [1, INDEX_TOPK])
+                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 5)
+                if token + step < last and k + KEY_TILE == count:
+                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 5)
+                    _ci_ids, _ci_bases = _sort_indices(ids, next_ci, bases, WINDOW_KEYS, count - WINDOW_KEYS, pl.tensor.dim(extra, 0), lane)
+                    pl.system.set_flag(pl.PipeType.V, pl.PipeType.S, 4)
+            if not packed:
+                if k == KEY_TILE and token > first:
+                    pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 7)
             if k > KEY_TILE:
                 reset = _consume_flush(pv_box, acc, state, flags, control_row, k // KEY_TILE - 1, flushed, stamp, PREV_ALPHA)
                 flushed = flushed + reset
             if packed:
                 if k + 4 * KEY_TILE < count:
                     idx = k // KEY_TILE + 2
-                    nxt = idx % 3
+                    nxt = (idx + 1) % 3
                     if idx >= 3:
                         pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, nxt)
                     next_base = pl.tile.read(bases, [idx + 2])
@@ -1868,41 +2165,102 @@ def _mla_vector(
                 pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
         if packed:
             pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 1)
-        # Overlap the next query with the tail PV. Its flags are written only after
-        # the current output is consumed, even when the last panel forces a flush.
+        prior_state = pl.tile.create([128], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+        # Snapshot this row's normalization and inverse rotation before the
+        # next row can overwrite state. A final flush still needs its alpha.
         if packed:
-            state = _normalize(state, sinks)
+            _normalized = _normalize(state, prior_state, sinks)
             if token + step < last:
-                pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
-                pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
-                table = pl.tile.reshape(ids, [1, INDEX_TOPK + WINDOW_KEYS])
+                if count <= WINDOW_KEYS:
+                    pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
+                pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 3)
+                next_one = _unpack_fp8_panel(next_panel)
+                pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+                pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+                _post_decode_kv(kv_ring, next_one, lane, ahead_start // KEY_TILE + 1)
+                pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 4)
+                if count == WINDOW_KEYS and token + 2 * step < last:
+                    # The SWA rotation has consumed next_tail. Load the tail and
+                    # indices two rows ahead under a single MTE2 -> V event.
+                    pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 3)
+                    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 3)
+                    qrows = pl.tensor.view(q, [pl.tensor.dim(q, 0) * LOCAL_H, HEAD_DIM])
+                    _qt = pl.tile.gather_row(next_tail, qrows, [0, 0], [(token + 2 * step) * LOCAL_H + lane * HEAD_TILE, HEAD_DIM - 64],
+                                             [HEAD_TILE, 64], cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
+                    table = pl.tile.reshape(ids, [1, INDEX_TOPK + WINDOW_KEYS])
+                    _fw = pl.tile.gather_row(table, indices, [0, index_start], [token + 2 * step, 0], [1, WINDOW_KEYS])
+                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 6)
                 if count > WINDOW_KEYS:
-                    _fc = pl.tile.gather_row(table, ci, [0, WINDOW_KEYS], [token + step, 0], [1, INDEX_TOPK])
-                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 5)
-                next_cosine = pl.tile.reshape(pl.tile.slice(trig, [1, 32], [0, 0]), [32])
-                next_sine = pl.tile.reshape(pl.tile.slice(trig, [1, 32], [0, 32]), [32])
-                _publish_query(
-                    pending, bases, query_ring, epoch + 1, table, next_cosine, next_sine, next_tail, kv, indices, extra, lane, keys, packed,
-                )
+                    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.S, 4)
+                    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 4)
+                    for prime in pl.range(2):
+                        read_base = pl.tile.read(bases, [prime + 2])
+                        _seed = _gather_into(pending, extra, ids, (prime + 2) * KEY_TILE, lane, read_base, (prime + 1) * HEAD_TILE,
+                                             COMPRESSED_CACHE_BYTES, COMPRESSED_CACHE_BYTES, 3 * HEAD_TILE, pl.UINT8 if packed else pl.BF16, packed)
+                        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, prime + 1)
         else:
             if token + step < last:
-                next_count, next_end, _next_row, next_window = _panel_plan(bounds, token + step, keys, packed)
-                # Normalize the current query while MTE2 reads the next one.
-                pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 3)
-                pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 3)
-                rows, next_cosine, next_sine, next_query = _load_query(
-                    trig, ids, q, cos, sin, rope_positions, indices, ci, token + step, lane, keys, packed,
-                )
-                state = _normalize(state, sinks)
-                _publish_query(
-                    pending, bases, query_ring, (token - first) // step + 1, rows, next_cosine, next_sine, next_query, kv, indices, extra, lane, keys, packed,
-                )
-                _post_first_kv(kv_ring, kv, ids, bases, lane, (token - first) // step + 1, next_window, packed)
+                # The penultimate transfer parked the next indices in raw0.
+                # Sort them into the fixed index table after this row's last mask.
+                space = pl.tile.reinterpret_view(raw0, pl.INT32, shape=[1, LANE_WIDTH // 2])
+                ready = pl.tile.reshape(pl.tile.slice(space, [1, INDEX_TOPK + WINDOW_KEYS], [0, 0]), [INDEX_TOPK + WINDOW_KEYS])
+                pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 6)
+                _ordered, _bases = _sort_indices(ids, ready, bases, 0, next_count, pl.tensor.dim(kv, 0), lane)
+                # Reuse the fixed raw slots instead of allocating a third BF16 gather.
+                pl.system.set_flag(pl.PipeType.V, pl.PipeType.S, 6)
+                _normalized = _normalize(state, prior_state, sinks)
+                pl.system.wait_flag(pl.PipeType.V, pl.PipeType.S, 6)
+                if next_window > 0:
+                    pl.system.wait_intra_block(KV_EVENT + 3, pipe=pl.PipeType.MTE3)
+                else:
+                    base0 = pl.tile.read(bases, [0])
+                    _k0 = _gather_into(raw0, kv, ids, pl.cast(0, pl.INDEX), lane, base0, pl.cast(0, pl.INDEX),
+                                       HEAD_DIM, HEAD_DIM, HEAD_TILE, pl.UINT8 if packed else pl.BF16, packed)
+                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 2)
+                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 2)
+                    k0 = _pack_nz(pl.tile.reshape(raw0, [LANE_WIDTH]))
+                    pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 4)
+                    _post_kv(kv_ring, k0, lane, pl.cast(0, pl.INDEX), epoch + 1)
+                    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 4)
+                if next_window > 0 and 2 * KEY_TILE < next_count and 2 * KEY_TILE >= next_end:
+                    base2 = pl.tile.read(bases, [2])
+                    _k2 = _gather_into(raw0, kv, ids, 2 * KEY_TILE, lane, base2, pl.cast(0, pl.INDEX),
+                                       HEAD_DIM, HEAD_DIM, HEAD_TILE, pl.UINT8 if packed else pl.BF16, packed)
+                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
             else:
-                state = _normalize(state, sinks)
+                _normalized = _normalize(state, prior_state, sinks)
         if count > KEY_TILE:
             tail_reset = _consume_flush(pv_box, acc, state, flags, control_row, count // KEY_TILE - 1, flushed, stamp, 2 * HEAD_TILE)
             flushed = flushed + tail_reset
+        if not packed:
+            if token + step < last and next_window > 0:
+                # K0 and K1 are already resident. K2 is held in raw0 or L1.
+                # A first-panel softmax initializes the peaks and the partial sums.
+                # Retain a defined previous alpha and the next inverse rotation.
+                with pl.reg_scope(auto_sync=False):
+                    initial = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
+                    _seed = pl.reg.store(state, 2 * HEAD_TILE, initial, pl.reg.active_mask(HEAD_TILE, lanes=64))
+                    ids64 = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
+                    rotation = pl.reg.gather(trig_words, ids64, pl.reg.full_mask(lanes=64))
+                    _angle = pl.reg.store(state, ANGLE_BASE, rotation)
+                pl.system.wait_intra_block(QK_EVENT, pipe=pl.PipeType.V)
+                pl.tile.mark_remote_written(scores)
+                p0: pl.Tile[
+                    [HEAD_TILE, KEY_TILE], pl.BF16, pl.Mem.Vec,
+                    pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512),
+                ] = pl.tile.create([HEAD_TILE, KEY_TILE], pl.BF16, target_memory=pl.Mem.Vec)
+                next_inc = pl.cast(1 << (((epoch + 1) & 7) * 2), pl.INT32)
+                _online_softmax(scores, ids, pl.cast(0, pl.INDEX), state, p0, next_inc, True, True)
+                pl.system.set_intra_block(QK_EVENT, pipe=pl.PipeType.V)
+                pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+                pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+                pl.system.tpush_to_aic(p0, split=1, id=2)
+                pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 4)
+                if 3 * KEY_TILE < next_count and 3 * KEY_TILE >= next_end:
+                    base3 = pl.tile.read(bases, [3])
+                    _k3 = _gather_into(raw1, kv, ids, 3 * KEY_TILE, lane, base3, pl.cast(0, pl.INDEX),
+                                       HEAD_DIM, HEAD_DIM, HEAD_TILE, pl.UINT8 if packed else pl.BF16, packed)
+                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 1)
         # Use the final C2V tile directly unless a prior frame contributed to the output.
         pl.system.wait_intra_block(PV_EVENT, pipe=pl.PipeType.V)
         pl.tile.mark_remote_written(pv_box)
@@ -1915,17 +2273,22 @@ def _mla_vector(
                     current = pl.reg.load(output, block * 64, lanes=64)
                     _merged = pl.reg.store(output, block * 64, pl.reg.add(prior, current, mask))
             pl.system.barrier(pipe=pl.PipeType.V)
-        saved = pl.tile.reshape(state, [1, STATE_SIZE])
-        cosine = pl.tile.reshape(pl.tile.slice(saved, [1, 32], [0, ANGLE_BASE]), [32])
-        sine = pl.tile.reshape(pl.tile.slice(saved, [1, 32], [0, ANGLE_BASE + 32]), [32])
-        data, pairs = _finish_mla(output, state, cosine, sine, acc)
+        saved = pl.tile.reshape(prior_state, [1, 128])
+        cosine = pl.tile.reshape(pl.tile.slice(saved, [1, 32], [0, 64]), [32])
+        sine = pl.tile.reshape(pl.tile.slice(saved, [1, 32], [0, 96]), [32])
+        data, pairs = _finish_mla(output, prior_state, cosine, sine, acc)
         pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
         pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
         pl.system.set_intra_block(PV_EVENT, pipe=pl.PipeType.V)
         pl.store(pairs, [token * 4, lane * HEAD_TILE * 2], scratch, cache=pl.CachePolicy.NORMAL_LAST_VICTIM)
         pl.store(data, [token, lane * LANE_WIDTH], payload, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
-        pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
-        pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
+        if not packed:
+            if token + step < last:
+                pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 7)
+    if packed:
+        # Consume each final EMPTY, including unused slots on short rows.
+        for credit in pl.unroll(L1_SLOTS):
+            pl.system.wait_intra_block(pl.cast(KV_EVENT + credit, pl.INT32), pipe=pl.PipeType.MTE3)
     return flags, payload, scratch
 
 
