@@ -6,6 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+# ci: devices=2
 # ci: no-sim
 """Fused single-graph A3 W8A8 DSpark K=5 speculative decode (TP1/DP16 and TP2/DP8 on EP16).
 
@@ -16,13 +17,51 @@ Executes the full proposal-first speculative loop in one L3 dispatch per step:
   4. Target verify metadata + target embedding gather (`decode_prepare_verify`)
   5. On-device Engram n-gram hashing + Host-window table lookup (`dspark_engram_hash` + `_lookup_rows`)
   6. 40-layer Target verify forward (`decode_encoder` + `decode_decoder`, capturing L37-39 taps)
-  7. Target TP1/TP2 LM head + active-row rejection sampling (`dspark_rejection_sample`)
+  7. Target TP1/TP2 LM head + TP0-authoritative rejection sampling (`dspark_rejection_sample`)
   8. On-device greedy acceptance + state/Engram-history advance (`decode_accept_greedy`)
   9. Batched 3-layer accepted-context KV projection & publish (`_batched_context_stage`)
 """
 
 import pypto.language as pl
 import pypto.language.distributed as pld
+
+import config as C
+
+if __name__ == "__main__":
+    import sys as _sys
+
+    _compile_case = None
+    for _idx, _arg in enumerate(_sys.argv[1:]):
+        if _arg == "--compile-case" and _idx + 2 < len(_sys.argv):
+            _compile_case = _sys.argv[_idx + 2]
+            break
+        if _arg.startswith("--compile-case="):
+            _compile_case = _arg.partition("=")[2]
+            break
+    if _compile_case is not None:
+        _tp_s, _cap_s, _fused_s = _compile_case.split(",")
+        _tp, _cap, _fused = int(_tp_s), int(_cap_s), bool(int(_fused_s))
+        C.configure(
+            input_dtype="BF16",
+            tp=_tp,
+            dp=16 // _tp,
+            ep=16,
+            decode_capacity=_cap,
+            capture_decode_taps=True,
+            engram_storage="device",
+            fused_moe=_fused,
+        )
+    else:
+        C.configure(
+            input_dtype="BF16",
+            tp=2,
+            dp=8,
+            ep=16,
+            decode_capacity=16,
+            capture_decode_taps=True,
+            engram_storage="device",
+            fused_moe=False,
+        )
 
 from compressor import STATE_WIDTH
 from config import (
@@ -166,7 +205,7 @@ DRAFT_EXPERTS = S.experts
 DRAFT_LOCAL_EXPERTS = S.local_experts
 DRAFT_TOPK = S.top_k
 DRAFT_GATE_TOPK = 8
-DRAFT_MOE_TOKENS = DRAFT_CAPACITY
+DRAFT_MOE_TOKENS = TARGET_MOE_TOKENS
 MARKOV_GEMM_CAPACITY = 16
 GREEDY_ROWS_DYN = pl.dynamic("A3_DSPARK_GREEDY_ROWS_DYN")
 LM_HEAD_M_TILE = 16
@@ -176,6 +215,7 @@ LM_HEAD_VOCAB_TAIL = VOCAB_PER_TP % LM_HEAD_VOCAB_TILE
 LM_HEAD_CORES = 24
 TP_LOGITS_WIN_ROWS = DECODE_CAPACITY if TP_SIZE > 1 else 1
 TP_LOGITS_WIN_COLS = VOCAB if TP_SIZE > 1 else 16
+TP_SAMPLED_WIN_ROWS = DECODE_CAPACITY if TP_SIZE > 1 else 1
 ARGMAX_PANELS = 32
 ARGMAX_PANEL_CHUNKS = 16
 ARGMAX_PANEL_PAD = 16
@@ -391,6 +431,115 @@ def _project_tp_vocab_active(
                     )
             pl.write(logits, [0, 0], anchor)
     return logits
+
+
+@pl.jit.inline(auto_scope=False)
+def _broadcast_tp_sampled_ids(
+    sampled_ids: pl.Tensor,
+    sampled_window: pld.DistributedTensor,
+    sampled_done: pld.DistributedTensor,
+    active_rows: pl.Scalar[pl.INT32],
+    group_base: pl.Scalar[pl.INT32],
+    tp_rank: pl.Scalar[pl.INT32],
+):
+    """Broadcast TP0's sampled token decisions across the TP group and retire signals."""
+    if active_rows > 0:
+        m_tiles = (active_rows + LM_HEAD_M_TILE - 1) // LM_HEAD_M_TILE
+        m_rows = m_tiles * LM_HEAD_M_TILE
+        with pl.spmd(1, name_hint="a3_dspark_tp_sampled_push") as _spush_tid:
+            push_worker = pl.tile.get_block_idx()
+            if push_worker == 0 and tp_rank == 0:
+                for peer in pl.range(1, TP_SIZE):
+                    pld.tensor.put(
+                        dst=sampled_window,
+                        peer=group_base + peer,
+                        src=sampled_ids,
+                        dst_offsets=[0, 0],
+                        src_offsets=[0, 0],
+                        shape=[pl.cast(m_rows, pl.INDEX), SAMPLED_IDS_PAD],
+                        chunk_rows=LM_HEAD_M_TILE,
+                    )
+                    pld.system.notify(
+                        target=sampled_done,
+                        peer=group_base + peer,
+                        offsets=[0, 0],
+                        value=1,
+                        op=pld.NotifyOp.AtomicAdd,
+                    )
+        with pl.at(
+            level=pl.Level.CORE_GROUP,
+            name_hint="a3_dspark_tp_sampled_wait",
+            deps=[_spush_tid],
+            allow_early_resolve=False,
+        ) as _swait_tid:
+            if tp_rank != 0:
+                pld.system.wait(
+                    signal=sampled_done,
+                    offsets=[0, 0],
+                    expected=pl.cast(1, pl.INT32),
+                    cmp=pld.WaitCmp.Ge,
+                )
+        gather_workers = pl.max(1, pl.min(m_tiles, pl.system.available_aiv_count()))
+        with pl.spmd(
+            gather_workers, name_hint="a3_dspark_tp_sampled_gather", deps=[_swait_tid]
+        ) as _sgather_tid:
+            gather_worker = pl.tile.get_block_idx()
+            if tp_rank != 0:
+                for m_tile in pl.range(gather_worker, m_tiles, gather_workers):
+                    r0 = m_tile * LM_HEAD_M_TILE
+                    sampled_ids[r0 : r0 + LM_HEAD_M_TILE, 0:SAMPLED_IDS_PAD] = sampled_window[
+                        r0 : r0 + LM_HEAD_M_TILE, 0:SAMPLED_IDS_PAD
+                    ]
+        with pl.at(
+            level=pl.Level.CORE_GROUP,
+            name_hint="a3_dspark_tp_sampled_readback_notify",
+            deps=[_sgather_tid],
+        ) as _sread_notify_tid:
+            if tp_rank != 0:
+                pld.system.notify(
+                    sampled_done,
+                    peer=group_base + tp_rank,
+                    offsets=[0, 0],
+                    value=0,
+                    op=pld.NotifyOp.Set,
+                )
+                pld.system.notify(
+                    sampled_done,
+                    peer=group_base,
+                    offsets=[tp_rank, 0],
+                    value=1,
+                    op=pld.NotifyOp.AtomicAdd,
+                )
+        with pl.at(
+            level=pl.Level.CORE_GROUP,
+            name_hint="a3_dspark_tp_sampled_readback_wait",
+        ) as _sread_wait_tid:
+            if tp_rank == 0:
+                for peer in pl.range(1, TP_SIZE):
+                    pld.system.defer_wait(
+                        sampled_done,
+                        offsets=[peer, 0],
+                        expected=1,
+                        cmp=pld.WaitCmp.Ge,
+                    )
+        with pl.at(
+            level=pl.Level.CORE_GROUP,
+            name_hint="a3_dspark_tp_sampled_retire",
+            deps=[_sread_notify_tid, _sread_wait_tid],
+            allow_early_resolve=False,
+        ):
+            anchor = pl.read(sampled_ids, [0, 0])
+            if tp_rank == 0:
+                for peer in pl.range(1, TP_SIZE):
+                    pld.system.notify(
+                        sampled_done,
+                        peer=group_base,
+                        offsets=[peer, 0],
+                        value=0,
+                        op=pld.NotifyOp.Set,
+                    )
+            pl.write(sampled_ids, [0, 0], anchor)
+    return sampled_ids
 
 
 @pl.jit.inline(auto_scope=False)
@@ -1119,6 +1268,8 @@ def l2_decode_fwd_dspark(
     draft_logits_done: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     target_logits_window: pld.DistributedTensor[[TP_LOGITS_WIN_ROWS, TP_LOGITS_WIN_COLS], pl.FP32],
     target_logits_done: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
+    target_sampled_window: pld.DistributedTensor[[TP_SAMPLED_WIN_ROWS, SAMPLED_IDS_PAD], pl.INT32],
+    target_sampled_done: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     engram_req_ids: pld.DistributedTensor[[EP_SIZE, ENGRAM_CHUNK_IDS], pl.INT32],
     engram_out_win: pld.DistributedTensor[[EP_SIZE * ENGRAM_CHUNK_IDS, ENGRAM_HEAD_DIM], pl.BF16],
     engram_out_slots: pld.DistributedTensor[[EP_SIZE, ENGRAM_CHUNK_IDS], pl.INT32],
@@ -1341,16 +1492,26 @@ def l2_decode_fwd_dspark(
             _project_local_vocab_active(
                 target_normalized, lm_head_weight, target_logits, verify_active_tokens
             )
+            dspark_rejection_sample(
+                target_logits, draft_ids, active_widths,
+                sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds,
+                position_ids, target_sampled_ids, verify_active_tokens,
+            )
         else:
             _project_tp_vocab_active(
                 target_normalized, lm_head_weight, target_logits,
                 target_logits_window, target_logits_done, verify_active_tokens, group_base, tp_rank,
             )
-        dspark_rejection_sample(
-            target_logits, draft_ids, active_widths,
-            sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds,
-            position_ids, target_sampled_ids, verify_active_tokens,
-        )
+            if tp_rank == 0:
+                dspark_rejection_sample(
+                    target_logits, draft_ids, active_widths,
+                    sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds,
+                    position_ids, target_sampled_ids, verify_active_tokens,
+                )
+            _broadcast_tp_sampled_ids(
+                target_sampled_ids, target_sampled_window, target_sampled_done,
+                verify_active_tokens, group_base, tp_rank,
+            )
 
     # 5. On-device greedy accept + state/Engram-history advance + batched draft KV context publish.
     ctx_slots = pl.create_tensor([TARGET_CAPACITY], dtype=pl.INT64)
@@ -1528,7 +1689,8 @@ def l3_decode_fwd_dspark(
     ``TP_SIZE == 2`` with ``DECODE_CAPACITY in (16, 32, 80)`` (2, 4, or 12 request slots/DP).
     For ``TP_SIZE == 2``, both peers in a TP2 group must receive identical request slot mappings,
     ``propose_num_tokens``, ``moe_num_tokens``, and ``attention_num_tokens`` so every TP collective
-    is entered or skipped symmetrically.
+    is entered or skipped symmetrically; ``tp_rank == 0`` executes target rejection sampling and
+    broadcasts ``target_sampled_ids`` to ``tp_rank == 1`` before ``decode_accept_greedy``.
     """
     window_table.bind_dynamic(2, WINDOW_TABLE_DYN)
     c2a_index_block_table.bind_dynamic(2, C2A_TABLE_DYN)
@@ -1581,6 +1743,8 @@ def l3_decode_fwd_dspark(
     draft_logits_done_buf = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
     target_logits_window_buf = pld.alloc_window_buffer([TP_LOGITS_WIN_ROWS, TP_LOGITS_WIN_COLS], dtype=pl.FP32)
     target_logits_done_buf = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
+    target_sampled_window_buf = pld.alloc_window_buffer([TP_SAMPLED_WIN_ROWS, SAMPLED_IDS_PAD], dtype=pl.INT32)
+    target_sampled_done_buf = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
     engram_req_ids_buf = pld.alloc_window_buffer([EP_SIZE, ENGRAM_CHUNK_IDS], dtype=pl.INT32)
     engram_out_win_buf = pld.alloc_window_buffer([EP_SIZE * ENGRAM_CHUNK_IDS, ENGRAM_HEAD_DIM], dtype=pl.BF16)
     engram_out_slots_buf = pld.alloc_window_buffer([EP_SIZE, ENGRAM_CHUNK_IDS], dtype=pl.INT32)
@@ -1624,6 +1788,10 @@ def l3_decode_fwd_dspark(
             target_logits_window_buf, [TP_LOGITS_WIN_ROWS, TP_LOGITS_WIN_COLS], dtype=pl.FP32
         )
         target_logits_done = pld.window(target_logits_done_buf, [TP_SIZE, 1], dtype=pl.INT32)
+        target_sampled_window = pld.window(
+            target_sampled_window_buf, [TP_SAMPLED_WIN_ROWS, SAMPLED_IDS_PAD], dtype=pl.INT32
+        )
+        target_sampled_done = pld.window(target_sampled_done_buf, [TP_SIZE, 1], dtype=pl.INT32)
         engram_req_ids = pld.window(engram_req_ids_buf, [EP_SIZE, ENGRAM_CHUNK_IDS], dtype=pl.INT32)
         engram_out_win = pld.window(engram_out_win_buf, [EP_SIZE * ENGRAM_CHUNK_IDS, ENGRAM_HEAD_DIM], dtype=pl.BF16)
         engram_out_slots = pld.window(engram_out_slots_buf, [EP_SIZE, ENGRAM_CHUNK_IDS], dtype=pl.INT32)
@@ -1679,6 +1847,7 @@ def l3_decode_fwd_dspark(
             draft_routed_output, draft_combine_arrived,
             draft_output_window, draft_output_arrived, draft_ffn_window, draft_ffn_arrived,
             draft_logits_window, draft_logits_done, target_logits_window, target_logits_done,
+            target_sampled_window, target_sampled_done,
             engram_req_ids, engram_out_win, engram_out_slots,
             engram_req_arrived, engram_resp_arrived, engram_done_arrived,
             state_tokens[rank], state_meta[rank],
@@ -1691,3 +1860,479 @@ def l3_decode_fwd_dspark(
             rank,
             device=rank,
         )
+
+
+@pl.jit(auto_scope=False)
+def l2_validate_tp2_peer_accept(
+    slot_ids: pl.Tensor[[DSPARK_MAX_REQS], pl.INT32],
+    generations: pl.Tensor[[DSPARK_MAX_REQS], pl.INT32],
+    proposal_active: pl.Tensor[[DSPARK_MAX_REQS], pl.INT32],
+    draft_ids_step1: pl.Tensor[[DSPARK_MAX_REQS, DRAFT_QUERY_ROWS], pl.INT32],
+    logits_step1: pl.Tensor[[TARGET_CAPACITY, VOCAB], pl.FP32],
+    draft_ids_step2: pl.Tensor[[DSPARK_MAX_REQS, DRAFT_QUERY_ROWS], pl.INT32],
+    logits_step2: pl.Tensor[[TARGET_CAPACITY, VOCAB], pl.FP32],
+    sampling_temperatures: pl.Tensor[[DSPARK_MAX_REQS], pl.FP32],
+    sampling_top_ks: pl.Tensor[[DSPARK_MAX_REQS], pl.INT32],
+    sampling_top_ps: pl.Tensor[[DSPARK_MAX_REQS], pl.FP32],
+    sampling_seeds: pl.Tensor[[DSPARK_MAX_REQS], pl.INT64],
+    embedding: pl.Tensor[[16, D], pl.BF16],
+    freqs_cos: pl.Tensor[[2, 256, ROPE_HALF], pl.FP32],
+    freqs_sin: pl.Tensor[[2, 256, ROPE_HALF], pl.FP32],
+    window_table: pl.Tensor[[DSPARK_MAX_REQS, 2], pl.INT32],
+    window_ring_lens: pl.Tensor[[DSPARK_MAX_REQS], pl.INT32],
+    c2a_table: pl.Tensor[[DSPARK_MAX_REQS, 2], pl.INT32],
+    c1a_table: pl.Tensor[[DSPARK_MAX_REQS, 2], pl.INT32],
+    sampled_window: pld.DistributedTensor[[TP_SAMPLED_WIN_ROWS, SAMPLED_IDS_PAD], pl.INT32],
+    sampled_done: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
+    state_tokens: pl.InOut[pl.Tensor[[4, STATE_TOKEN_STORAGE], pl.INT64]],
+    state_meta: pl.InOut[pl.Tensor[[4, STATE_META_STORAGE], pl.INT32]],
+    accepted_ids_step1: pl.Out[pl.Tensor[[DSPARK_MAX_REQS, VERIFY_ROWS], pl.INT32]],
+    accepted_counts_step1: pl.Out[pl.Tensor[[DSPARK_MAX_REQS], pl.INT32]],
+    last_sampled_step1: pl.Out[pl.Tensor[[DSPARK_MAX_REQS], pl.INT64]],
+    ctx_slots_step1: pl.Out[pl.Tensor[[TARGET_CAPACITY], pl.INT64]],
+    accepted_ids: pl.Out[pl.Tensor[[DSPARK_MAX_REQS, VERIFY_ROWS], pl.INT32]],
+    accepted_counts: pl.Out[pl.Tensor[[DSPARK_MAX_REQS], pl.INT32]],
+    last_sampled: pl.Out[pl.Tensor[[DSPARK_MAX_REQS], pl.INT64]],
+    ctx_slots: pl.Out[pl.Tensor[[TARGET_CAPACITY], pl.INT64]],
+    rank: pl.Scalar[pl.INT32],
+):
+    """Two-step TP2 peer rejection-sampling broadcast and persistent slot-state validation."""
+    group_base = rank // TP_SIZE * TP_SIZE
+    tp_rank = rank % TP_SIZE
+    verify_active = pl.const(VERIFY_ROWS, pl.INT32)
+
+    active_widths = pl.create_tensor([DSPARK_MAX_REQS], dtype=pl.INT32)
+    state_block_table = pl.create_tensor([DSPARK_MAX_REQS, 1], dtype=pl.INT32)
+    target_x_hc = pl.create_tensor([TARGET_CAPACITY, HC_MULT, D], dtype=pl.FP32)
+    target_pre_mix = pl.create_tensor([TARGET_CAPACITY, HC_MULT], dtype=pl.FP32)
+    position_ids = pl.create_tensor([TARGET_CAPACITY], dtype=pl.INT32)
+    token_to_req = pl.create_tensor([TARGET_CAPACITY], dtype=pl.INT32)
+    window_slots = pl.create_tensor([TARGET_CAPACITY], dtype=pl.INT64)
+    window_indices = pl.create_tensor([TARGET_CAPACITY, WINDOW], dtype=pl.INT32)
+    c2a_slots = pl.create_tensor([TARGET_CAPACITY], dtype=pl.INT64)
+    c1a_slots = pl.create_tensor([TARGET_CAPACITY], dtype=pl.INT64)
+    query_start_loc = pl.create_tensor([DSPARK_MAX_REQS + 1], dtype=pl.INT32)
+    tap_rows = pl.create_tensor([TARGET_CAPACITY], dtype=pl.INT32)
+    sampled_ids = pl.create_tensor([TARGET_CAPACITY, SAMPLED_IDS_PAD], dtype=pl.INT32)
+    ctx_cos = pl.create_tensor([TARGET_CAPACITY, ROPE_HALF], dtype=pl.FP32)
+    ctx_sin = pl.create_tensor([TARGET_CAPACITY, ROPE_HALF], dtype=pl.FP32)
+
+    # Step 1: TP0 samples and broadcasts decisions over sampled_window; both peers advance slot state.
+    decode_prepare_verify(
+        slot_ids, generations, proposal_active, draft_ids_step1, state_tokens, state_meta,
+        embedding, window_table, window_ring_lens, c2a_table, c1a_table,
+        active_widths, state_block_table, target_x_hc, target_pre_mix,
+        position_ids, token_to_req, window_slots, window_indices,
+        c2a_slots, c1a_slots, query_start_loc, tap_rows,
+        verify_active,
+    )
+    if tp_rank == 0:
+        dspark_rejection_sample(
+            logits_step1, draft_ids_step1, active_widths,
+            sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds,
+            position_ids, sampled_ids, verify_active,
+        )
+    _broadcast_tp_sampled_ids(
+        sampled_ids, sampled_window, sampled_done, verify_active, group_base, tp_rank,
+    )
+    decode_accept_greedy(
+        slot_ids, generations, active_widths, sampled_ids,
+        state_tokens, state_meta, freqs_cos, freqs_sin,
+        accepted_ids_step1, accepted_counts_step1, last_sampled_step1,
+        ctx_slots_step1, ctx_cos, ctx_sin,
+    )
+
+    # Step 2: Reuse the same persistent sampled_window/sampled_done and committed slot state.
+    active_widths_step2 = pl.create_tensor([DSPARK_MAX_REQS], dtype=pl.INT32)
+    position_ids_step2 = pl.create_tensor([TARGET_CAPACITY], dtype=pl.INT32)
+    sampled_ids_step2 = pl.create_tensor([TARGET_CAPACITY, SAMPLED_IDS_PAD], dtype=pl.INT32)
+    decode_prepare_verify(
+        slot_ids, generations, proposal_active, draft_ids_step2, state_tokens, state_meta,
+        embedding, window_table, window_ring_lens, c2a_table, c1a_table,
+        active_widths_step2, state_block_table, target_x_hc, target_pre_mix,
+        position_ids_step2, token_to_req, window_slots, window_indices,
+        c2a_slots, c1a_slots, query_start_loc, tap_rows,
+        verify_active,
+    )
+    if tp_rank == 0:
+        dspark_rejection_sample(
+            logits_step2, draft_ids_step2, active_widths_step2,
+            sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds,
+            position_ids_step2, sampled_ids_step2, verify_active,
+        )
+    _broadcast_tp_sampled_ids(
+        sampled_ids_step2, sampled_window, sampled_done, verify_active, group_base, tp_rank,
+    )
+    decode_accept_greedy(
+        slot_ids, generations, active_widths_step2, sampled_ids_step2,
+        state_tokens, state_meta, freqs_cos, freqs_sin,
+        accepted_ids, accepted_counts, last_sampled,
+        ctx_slots, ctx_cos, ctx_sin,
+    )
+    return None
+
+
+@pl.jit.host
+def l3_validate_tp2_peer_accept(
+    slot_ids: pl.Tensor[[TP_SIZE, DSPARK_MAX_REQS], pl.INT32],
+    generations: pl.Tensor[[TP_SIZE, DSPARK_MAX_REQS], pl.INT32],
+    proposal_active: pl.Tensor[[TP_SIZE, DSPARK_MAX_REQS], pl.INT32],
+    draft_ids_step1: pl.Tensor[[TP_SIZE, DSPARK_MAX_REQS, DRAFT_QUERY_ROWS], pl.INT32],
+    logits_step1: pl.Tensor[[TP_SIZE, TARGET_CAPACITY, VOCAB], pl.FP32],
+    draft_ids_step2: pl.Tensor[[TP_SIZE, DSPARK_MAX_REQS, DRAFT_QUERY_ROWS], pl.INT32],
+    logits_step2: pl.Tensor[[TP_SIZE, TARGET_CAPACITY, VOCAB], pl.FP32],
+    sampling_temperatures: pl.Tensor[[TP_SIZE, DSPARK_MAX_REQS], pl.FP32],
+    sampling_top_ks: pl.Tensor[[TP_SIZE, DSPARK_MAX_REQS], pl.INT32],
+    sampling_top_ps: pl.Tensor[[TP_SIZE, DSPARK_MAX_REQS], pl.FP32],
+    sampling_seeds: pl.Tensor[[TP_SIZE, DSPARK_MAX_REQS], pl.INT64],
+    embedding: pl.Tensor[[TP_SIZE, 16, D], pl.BF16],
+    freqs_cos: pl.Tensor[[TP_SIZE, 2, 256, ROPE_HALF], pl.FP32],
+    freqs_sin: pl.Tensor[[TP_SIZE, 2, 256, ROPE_HALF], pl.FP32],
+    window_table: pl.Tensor[[TP_SIZE, DSPARK_MAX_REQS, 2], pl.INT32],
+    window_ring_lens: pl.Tensor[[TP_SIZE, DSPARK_MAX_REQS], pl.INT32],
+    c2a_table: pl.Tensor[[TP_SIZE, DSPARK_MAX_REQS, 2], pl.INT32],
+    c1a_table: pl.Tensor[[TP_SIZE, DSPARK_MAX_REQS, 2], pl.INT32],
+    state_tokens: pl.InOut[pl.Tensor[[TP_SIZE, 4, STATE_TOKEN_STORAGE], pl.INT64]],
+    state_meta: pl.InOut[pl.Tensor[[TP_SIZE, 4, STATE_META_STORAGE], pl.INT32]],
+    accepted_ids_step1: pl.Out[pl.Tensor[[TP_SIZE, DSPARK_MAX_REQS, VERIFY_ROWS], pl.INT32]],
+    accepted_counts_step1: pl.Out[pl.Tensor[[TP_SIZE, DSPARK_MAX_REQS], pl.INT32]],
+    last_sampled_step1: pl.Out[pl.Tensor[[TP_SIZE, DSPARK_MAX_REQS], pl.INT64]],
+    ctx_slots_step1: pl.Out[pl.Tensor[[TP_SIZE, TARGET_CAPACITY], pl.INT64]],
+    accepted_ids: pl.Out[pl.Tensor[[TP_SIZE, DSPARK_MAX_REQS, VERIFY_ROWS], pl.INT32]],
+    accepted_counts: pl.Out[pl.Tensor[[TP_SIZE, DSPARK_MAX_REQS], pl.INT32]],
+    last_sampled: pl.Out[pl.Tensor[[TP_SIZE, DSPARK_MAX_REQS], pl.INT64]],
+    ctx_slots: pl.Out[pl.Tensor[[TP_SIZE, TARGET_CAPACITY], pl.INT64]],
+):
+    """Run two-step TP2 peer rejection-sampling and slot-state check across 2 ranks."""
+    sampled_window_buf = pld.alloc_window_buffer([TP_SAMPLED_WIN_ROWS, SAMPLED_IDS_PAD], dtype=pl.INT32)
+    sampled_done_buf = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
+    for rank in pl.range(pld.world_size()):
+        sampled_window = pld.window(sampled_window_buf, [TP_SAMPLED_WIN_ROWS, SAMPLED_IDS_PAD], dtype=pl.INT32)
+        sampled_done = pld.window(sampled_done_buf, [TP_SIZE, 1], dtype=pl.INT32)
+        l2_validate_tp2_peer_accept(
+            slot_ids[rank], generations[rank], proposal_active[rank],
+            draft_ids_step1[rank], logits_step1[rank],
+            draft_ids_step2[rank], logits_step2[rank],
+            sampling_temperatures[rank], sampling_top_ks[rank], sampling_top_ps[rank], sampling_seeds[rank],
+            embedding[rank], freqs_cos[rank], freqs_sin[rank],
+            window_table[rank], window_ring_lens[rank], c2a_table[rank], c1a_table[rank],
+            sampled_window, sampled_done,
+            state_tokens[rank], state_meta[rank],
+            accepted_ids_step1[rank], accepted_counts_step1[rank],
+            last_sampled_step1[rank], ctx_slots_step1[rank],
+            accepted_ids[rank], accepted_counts[rank], last_sampled[rank], ctx_slots[rank],
+            rank,
+            device=rank,
+        )
+
+
+def _run_compile_case(platform: str) -> None:
+    del platform
+    from contextlib import nullcontext
+    import json
+    import os
+    from pathlib import Path
+    import shutil
+    import tempfile
+
+    from pypto import CacheConfig
+    from pypto.ir.distributed_compiled_program import DistributedConfig
+    from pypto.pypto_core import passes
+    from pypto.runtime import RunConfig
+
+    slots_env = os.environ.get("PYPTO_CI_PREPARE_SLOTS")
+    if slots_env:
+        from ci_device import _slot
+
+        compile_gate = _slot(Path(slots_env) / "compile")
+    else:
+        compile_gate = nullcontext()
+
+    build_dir = Path(tempfile.mkdtemp(prefix="dspark_tp2_codegen_"))
+    prev_cwd = Path.cwd()
+    prev_build_env = os.environ.get("PYPTO_PROG_BUILD_DIR")
+    try:
+        os.environ["PYPTO_PROG_BUILD_DIR"] = str(build_dir)
+        os.chdir(build_dir)
+        runtime = "tensormap_and_ringbuffer"
+        run_cfg = RunConfig(
+            codegen_only=True,
+            cache_config=CacheConfig(enabled=False),
+            distributed_config=DistributedConfig(
+                runtime=runtime,
+                device_ids=list(range(EP_SIZE)),
+                num_sub_workers=0,
+            ),
+        )
+        with compile_gate, passes.PassContext([], runtime=passes.runtime_kind_from_name(runtime)):
+            compiled = l3_decode_fwd_dspark.compile(config=run_cfg)
+        meta = json.loads((Path(compiled.output_dir) / "distributed_meta.json").read_text())
+        if meta["distributed_config"]["device_ids"] != list(range(EP_SIZE)):
+            raise AssertionError(f"unexpected compiled device_ids: {meta}")
+    finally:
+        os.chdir(prev_cwd)
+        if prev_build_env is None:
+            os.environ.pop("PYPTO_PROG_BUILD_DIR", None)
+        else:
+            os.environ["PYPTO_PROG_BUILD_DIR"] = prev_build_env
+        shutil.rmtree(build_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    import argparse
+    from concurrent.futures import ThreadPoolExecutor
+    import subprocess
+    import sys
+
+    import torch
+    from golden import TensorSpec, ratio_allclose, run
+
+    parser = argparse.ArgumentParser(description="Compile TP2 fused DSpark capacities and validate peer state.")
+    parser.add_argument("-p", "--platform", dest="backend_type", choices=["a2a3"], default="a2a3")
+    parser.add_argument("-d", "--device", default="0,1", help="two allocated devices for TP2 peer check")
+    parser.add_argument("--sim", dest="execution_mode", action="store_true")
+    parser.add_argument("--compile-only", action="store_true")
+    parser.add_argument("--skip-matrix", action="store_true", help="skip subprocess codegen matrix")
+    parser.add_argument("--compile-case", default=None, help="internal: TP,CAPACITY,FUSED_MOE")
+    args = parser.parse_args()
+
+    if args.compile_case is not None:
+        _run_compile_case(args.backend_type)
+        raise SystemExit(0)
+
+    if not args.skip_matrix:
+        cases = (
+            (2, 16, 0),
+            (2, 32, 0),
+            (2, 80, 0),
+            (2, 80, 1),
+            (1, 32, 0),
+        )
+
+        def _spawn_case(case: tuple[int, int, int]) -> tuple[tuple[int, int, int], int, str]:
+            tp_v, cap_v, fused_v = case
+            tag = f"{tp_v},{cap_v},{fused_v}"
+            proc = subprocess.run(
+                [sys.executable, __file__, "-p", args.backend_type, "--compile-case", tag],
+                capture_output=True,
+                text=True,
+            )
+            return case, proc.returncode, (proc.stdout + proc.stderr).strip()
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            for case, rc, output in pool.map(_spawn_case, cases):
+                print(f"[DSPARK-CODEGEN] tp={case[0]} cap={case[1]} fused_moe={bool(case[2])} rc={rc}", flush=True)
+                if rc != 0:
+                    raise SystemExit(f"compile failed for {case}:\n{output}")
+
+    devices = [int(d) for d in args.device.split(",") if d.strip()]
+    if not args.compile_only and (len(devices) != TP_SIZE or len(set(devices)) != TP_SIZE):
+        parser.error("TP2 peer validation requires two distinct devices (-d d0,d1) or --compile-only")
+
+    from decode_metadata import DRAFT_CONTEXT_PAGES, DRAFT_SLOT_STRIDE, STATE_META_WIDTH
+    from pypto.ir.distributed_compiled_program import DistributedConfig
+    from sample import ACCEPT_STREAM, CORRECTION_STREAM, TARGET_STREAM, _golden_compact_cdf_sample, _golden_compact_top1024, golden_uniform
+
+    def _sample_step_reference(logits_1d: torch.Tensor, drafts_1d: torch.Tensor, start_pos: int, seed: int):
+        sampled = torch.zeros((VERIFY_ROWS, SAMPLED_IDS_PAD), dtype=torch.int32)
+        for step in range(VERIFY_ROWS):
+            top_ids, w = _golden_compact_top1024(logits_1d[step], 1.0, 2, 1.0)
+            total = float(w.sum().item())
+            fallback = int(top_ids[0].item())
+            pos = start_pos + step
+            if step < DRAFT_QUERY_ROWS:
+                draft_tok = int(drafts_1d[step].item())
+                match = top_ids == draft_tok
+                w_draft = float(w[match].sum().item()) if bool(match.any()) else 0.0
+                u_acc = golden_uniform(seed, pos, ACCEPT_STREAM)
+                if total > 0.0 and float(torch.tensor(u_acc * total, dtype=torch.float32).item()) < w_draft:
+                    sampled[step, 0] = draft_tok
+                    sampled[step, 1] = 1
+                else:
+                    w_rem = w.clone()
+                    if bool(match.any()):
+                        w_rem[match] = 0.0
+                    if float(w_rem.sum().item()) > 0.0:
+                        tok = _golden_compact_cdf_sample(
+                            top_ids, w_rem, golden_uniform(seed, pos, CORRECTION_STREAM), fallback
+                        )
+                    else:
+                        tok = draft_tok
+                    sampled[step, 0] = tok
+                    sampled[step, 1] = -1
+            else:
+                sampled[step, 0] = _golden_compact_cdf_sample(
+                    top_ids, w, golden_uniform(seed, pos, TARGET_STREAM), fallback
+                )
+                sampled[step, 1] = 0
+        matched = 0
+        for step in range(DRAFT_QUERY_ROWS):
+            flag = int(sampled[step, 1].item())
+            tok = int(sampled[step, 0].item())
+            if flag > 0 or (flag == 0 and tok == int(drafts_1d[step].item())):
+                matched = step + 1
+            else:
+                break
+        accepted = matched + 1
+        next_tok = int(sampled[matched, 0].item())
+        acc_ids = torch.full((VERIFY_ROWS,), -1, dtype=torch.int32)
+        for idx in range(matched):
+            acc_ids[idx] = int(drafts_1d[idx].item())
+        acc_ids[matched] = next_tok
+        return matched, accepted, next_tok, acc_ids
+
+    # Counterexample fixture: identical logits on both TP2 peers, but seed=0 on TP0 vs seed=2 on TP1.
+    logits_base = torch.full((TARGET_CAPACITY, VOCAB), -1e4, dtype=torch.float32)
+    logits_base[:VERIFY_ROWS, 3] = 1.0
+    logits_base[:VERIFY_ROWS, 4] = 0.99
+    draft_step1 = torch.zeros((DSPARK_MAX_REQS, DRAFT_QUERY_ROWS), dtype=torch.int32)
+    draft_step1[0] = torch.tensor([3, 3, 3, 3, 3], dtype=torch.int32)
+    draft_step2 = torch.zeros((DSPARK_MAX_REQS, DRAFT_QUERY_ROWS), dtype=torch.int32)
+    draft_step2[0] = torch.tensor([4, 3, 4, 3, 4], dtype=torch.int32)
+
+    # Confirm the fixture truly diverges if peers sampled independently with seed=0 vs seed=2.
+    _, acc_seed0, _, _ = _sample_step_reference(logits_base[:VERIFY_ROWS], draft_step1[0], 20, 0)
+    _, acc_seed2, _, _ = _sample_step_reference(logits_base[:VERIFY_ROWS], draft_step1[0], 20, 2)
+    assert acc_seed0 != acc_seed2, f"expected divergent local counts for seeds 0 vs 2, got {acc_seed0}"
+
+    slot_ids = torch.tensor([[0, -1], [0, -1]], dtype=torch.int32)
+    generations = torch.tensor([[1, 0], [1, 0]], dtype=torch.int32)
+    proposal_active = torch.tensor([[1, 0], [1, 0]], dtype=torch.int32)
+    temps = torch.tensor([[1.0, 1.0], [1.0, 1.0]], dtype=torch.float32)
+    top_ks = torch.tensor([[2, 2], [2, 2]], dtype=torch.int32)
+    top_ps = torch.tensor([[1.0, 1.0], [1.0, 1.0]], dtype=torch.float32)
+    seeds = torch.tensor([[0, 0], [2, 0]], dtype=torch.int64)
+
+    state_tokens_init = torch.zeros((TP_SIZE, 4, STATE_TOKEN_STORAGE), dtype=torch.int64)
+    state_tokens_init[:, 0, 0] = 5
+    state_meta_init = torch.zeros((TP_SIZE, 4, STATE_META_STORAGE), dtype=torch.int32)
+    state_meta_init[:, 0, :STATE_META_WIDTH] = torch.tensor(
+        [1, 1, 20, 20, 0, 256, 9, 8, 7], dtype=torch.int32
+    )
+
+    def _golden_tp2_peer_accept(tensors):
+        def _ring_row(slot_id: int, pos: int) -> int:
+            return (
+                slot_id * DRAFT_SLOT_STRIDE
+                + ((pos // BLOCK_SIZE) % DRAFT_CONTEXT_PAGES) * BLOCK_SIZE
+                + pos % BLOCK_SIZE
+            )
+
+        m1, acc1, next1, ids1 = _sample_step_reference(logits_base[:VERIFY_ROWS], draft_step1[0], 20, 0)
+        old_toks1 = [5, 3, 3, 3, 3, 3]
+        old_hist1 = [9, 8, 7]
+        hist1 = [old_toks1[m1 - h] if m1 >= h else old_hist1[h - m1 - 1] for h in range(3)]
+        anchor2 = 20 + acc1
+
+        m2, acc2, next2, ids2 = _sample_step_reference(
+            logits_base[:VERIFY_ROWS], draft_step2[0], anchor2, 0
+        )
+        old_toks2 = [next1, *draft_step2[0].tolist()]
+        hist2 = [old_toks2[m2 - h] if m2 >= h else hist1[h - m2 - 1] for h in range(3)]
+        anchor3 = anchor2 + acc2
+
+        tensors["accepted_ids_step1"].fill_(-1)
+        tensors["accepted_counts_step1"].zero_()
+        tensors["last_sampled_step1"].zero_()
+        tensors["ctx_slots_step1"].fill_(-1)
+        tensors["accepted_ids"].fill_(-1)
+        tensors["accepted_counts"].zero_()
+        tensors["last_sampled"].zero_()
+        tensors["ctx_slots"].fill_(-1)
+        for peer in range(TP_SIZE):
+            tensors["accepted_ids_step1"][peer, 0] = ids1
+            tensors["accepted_counts_step1"][peer, 0] = acc1
+            tensors["last_sampled_step1"][peer, 0] = next1
+            for off in range(acc1):
+                tensors["ctx_slots_step1"][peer, off] = _ring_row(0, 20 + off)
+            tensors["accepted_ids"][peer, 0] = ids2
+            tensors["accepted_counts"][peer, 0] = acc2
+            tensors["last_sampled"][peer, 0] = next2
+            for off in range(acc2):
+                tensors["ctx_slots"][peer, off] = _ring_row(0, anchor2 + off)
+            tensors["state_tokens"][peer, 0, 0] = next2
+            tensors["state_tokens"][peer, 0, 1:6] = draft_step2[0].to(torch.int64)
+            tensors["state_meta"][peer, 0, :STATE_META_WIDTH] = torch.tensor(
+                [1, 1, anchor3, anchor3, 0, 256, *hist2], dtype=torch.int32
+            )
+
+    specs = [
+        TensorSpec("slot_ids", list(slot_ids.shape), slot_ids.dtype, init_value=slot_ids),
+        TensorSpec("generations", list(generations.shape), generations.dtype, init_value=generations),
+        TensorSpec("proposal_active", list(proposal_active.shape), proposal_active.dtype, init_value=proposal_active),
+        TensorSpec(
+            "draft_ids_step1",
+            [TP_SIZE, DSPARK_MAX_REQS, DRAFT_QUERY_ROWS],
+            torch.int32,
+            init_value=draft_step1.unsqueeze(0).expand(TP_SIZE, -1, -1).clone(),
+        ),
+        TensorSpec(
+            "logits_step1",
+            [TP_SIZE, TARGET_CAPACITY, VOCAB],
+            torch.float32,
+            init_value=logits_base.unsqueeze(0).expand(TP_SIZE, -1, -1).clone(),
+        ),
+        TensorSpec(
+            "draft_ids_step2",
+            [TP_SIZE, DSPARK_MAX_REQS, DRAFT_QUERY_ROWS],
+            torch.int32,
+            init_value=draft_step2.unsqueeze(0).expand(TP_SIZE, -1, -1).clone(),
+        ),
+        TensorSpec(
+            "logits_step2",
+            [TP_SIZE, TARGET_CAPACITY, VOCAB],
+            torch.float32,
+            init_value=logits_base.unsqueeze(0).expand(TP_SIZE, -1, -1).clone(),
+        ),
+        TensorSpec("sampling_temperatures", list(temps.shape), temps.dtype, init_value=temps),
+        TensorSpec("sampling_top_ks", list(top_ks.shape), top_ks.dtype, init_value=top_ks),
+        TensorSpec("sampling_top_ps", list(top_ps.shape), top_ps.dtype, init_value=top_ps),
+        TensorSpec("sampling_seeds", list(seeds.shape), seeds.dtype, init_value=seeds),
+        TensorSpec("embedding", [TP_SIZE, 16, D], torch.bfloat16, init_value=1.0),
+        TensorSpec("freqs_cos", [TP_SIZE, 2, 256, ROPE_HALF], torch.float32, init_value=0.5),
+        TensorSpec("freqs_sin", [TP_SIZE, 2, 256, ROPE_HALF], torch.float32, init_value=-0.5),
+        TensorSpec("window_table", [TP_SIZE, DSPARK_MAX_REQS, 2], torch.int32, init_value=0),
+        TensorSpec("window_ring_lens", [TP_SIZE, DSPARK_MAX_REQS], torch.int32, init_value=2),
+        TensorSpec("c2a_table", [TP_SIZE, DSPARK_MAX_REQS, 2], torch.int32, init_value=0),
+        TensorSpec("c1a_table", [TP_SIZE, DSPARK_MAX_REQS, 2], torch.int32, init_value=0),
+        TensorSpec("state_tokens", list(state_tokens_init.shape), state_tokens_init.dtype, init_value=state_tokens_init),
+        TensorSpec("state_meta", list(state_meta_init.shape), state_meta_init.dtype, init_value=state_meta_init),
+        TensorSpec("accepted_ids_step1", [TP_SIZE, DSPARK_MAX_REQS, VERIFY_ROWS], torch.int32),
+        TensorSpec("accepted_counts_step1", [TP_SIZE, DSPARK_MAX_REQS], torch.int32),
+        TensorSpec("last_sampled_step1", [TP_SIZE, DSPARK_MAX_REQS], torch.int64),
+        TensorSpec("ctx_slots_step1", [TP_SIZE, TARGET_CAPACITY], torch.int64),
+        TensorSpec("accepted_ids", [TP_SIZE, DSPARK_MAX_REQS, VERIFY_ROWS], torch.int32),
+        TensorSpec("accepted_counts", [TP_SIZE, DSPARK_MAX_REQS], torch.int32),
+        TensorSpec("last_sampled", [TP_SIZE, DSPARK_MAX_REQS], torch.int64),
+        TensorSpec("ctx_slots", [TP_SIZE, TARGET_CAPACITY], torch.int64),
+    ]
+    exact = ratio_allclose(atol=0.0, rtol=0.0, max_error_ratio=0.0)
+    compare = {
+        name: exact
+        for name in (
+            "state_tokens", "state_meta",
+            "accepted_ids_step1", "accepted_counts_step1", "last_sampled_step1", "ctx_slots_step1",
+            "accepted_ids", "accepted_counts", "last_sampled", "ctx_slots",
+        )
+    }
+    run_cfg = {
+        "backend_type": args.backend_type,
+        "execution_mode": args.execution_mode,
+        "distributed_config": DistributedConfig(
+            runtime="tensormap_and_ringbuffer",
+            device_ids=devices[:TP_SIZE] if len(devices) >= TP_SIZE else [0, 1],
+            num_sub_workers=0,
+        ),
+    }
+    result = run(
+        fn=l3_validate_tp2_peer_accept,
+        specs=specs,
+        golden_fn=_golden_tp2_peer_accept,
+        config=run_cfg,
+        compare_fn=compare,
+        compile_only=args.compile_only,
+        persistent=True,
+        reset_persistent_windows=False,
+    )
+    if not result.passed:
+        raise SystemExit(result.error or 1)

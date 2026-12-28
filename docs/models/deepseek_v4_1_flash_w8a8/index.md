@@ -102,11 +102,14 @@ slots/DP) before importing `decode_fwd_dspark`. Request slot `req` occupies
 fixed slices `[req * 5, req * 5 + 5)` in the proposal slab and
 `[req * 6, req * 6 + 6)` in the verification slab, so callers must pass
 slot-end row spans (`(last_active_req + 1) * 5` and `(last_active_req + 1) * 6`,
-or `0` when idle) in `propose_num_tokens` and `attention_num_tokens`. When
-`tp=2`, both peers in each TP2 group must receive identical per-slot request
-mappings, `propose_num_tokens`, `moe_num_tokens`, and `attention_num_tokens` so
-that `_project_tp_vocab_active`, `decode_tp_output_post`, and
-`prefill_ffn_restore` enter or skip TP collectives symmetrically.
+or `0` when idle) in `propose_num_tokens` and `attention_num_tokens`. When `tp=2`, both peers in each TP2 group must receive identical per-slot
+request mappings, `propose_num_tokens`, `moe_num_tokens`, and
+`attention_num_tokens` so that `_project_tp_vocab_active`,
+`decode_tp_output_post`, and `prefill_ffn_restore` enter or skip TP collectives
+symmetrically; target rejection sampling runs on `tp_rank == 0` using that
+peer's sampling parameters/seeds and broadcasts `target_sampled_ids` across the
+TP2 pair before `decode_accept_greedy` so both peers commit identical prefixes
+and slot state.
 
 For device-side embedding lookup, `input_pack.l3_input_pack` gathers rows from
 a dynamically sized `embedding` table (`[EP_SIZE, VOCAB_DYN, D]`, BF16) and
