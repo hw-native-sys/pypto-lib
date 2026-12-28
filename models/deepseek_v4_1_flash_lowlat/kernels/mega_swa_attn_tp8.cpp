@@ -15,6 +15,15 @@
 #include <pto/pto-inst.hpp>
 
 namespace {
+#ifdef PAIRED_REUSE
+using namespace fresh;
+enum Arg {
+    COSINE = 17, SINE, WINDOW_SLOTS, WINDOW_INDICES, X_HC_IN = 28, PRE_MIX = 30, WINDOW = 25,
+    MESH_WINDOW = 26, MESH_SIGNAL = 27, OUT = 29, HC_MIX = 24, WORKSPACE = 31,
+    WIN_CTX = 32, SIG_CTX, RANK, EPOCH, TOKENS, RESIDUAL = X_HC_IN
+};
+constexpr int SWA_MAX_T = 8;
+#else
 enum Arg {
     X_HC_IN, PRE_MIX, NORM_WEIGHT, FUNCTION, HC_SCALE, HC_BASE,
     WQA, SQA, Q_NORM, WQB, SQB, WKV, SKV, KV_NORM, SINK,
@@ -34,6 +43,7 @@ constexpr Arg WIN_CTX = TOKENS;
 constexpr Arg SIG_CTX = TOKENS;
 constexpr Arg RANK = TOKENS;
 constexpr Arg EPOCH = TOKENS;
+#endif
 
 constexpr int aligned(int bytes) { return (bytes + 511) & ~511; }
 enum Field {
@@ -57,7 +67,11 @@ enum Field {
 constexpr int WORKSPACE_BYTES = MIXES + 64 * 32 * 4 + 512;
 static_assert(QUERY == 349696 && ATTN_OUT == 480768 && PAYLOAD == 611840);
 static_assert(MIXES == 696320 && WORKSPACE_BYTES == 705024);
+#ifdef PAIRED_REUSE
+template <class T> __aicore__ inline __gm__ T* data(reuse_pair::LayerArgs args, Field field);
+#else
 template <class T> __aicore__ inline __gm__ T* data(__gm__ int64_t* args, Field field);
+#endif
 
 #if defined(__DAV_CUBE__)
 constexpr Arg PARTIAL = OUT;
@@ -68,6 +82,18 @@ __aicore__ inline int64_t row_stride(__gm__ int64_t*, Field) { return 4096; }
 } // namespace
 #include "mega_attn_impl.hpp"
 #include "mega_hc_mesh.hpp"
+#if defined(PAIRED_REUSE) && defined(__DAV_CUBE__)
+namespace {
+template <int K, int N, int Width, int WeightBase = 0>
+__aicore__ inline void preload(Args args, fresh::Weight weight, fresh::Weight scale, int panel) {
+    Mat<K, N> w;
+    ScaleB<K, N> sw;
+    TASSIGN(w, WeightBase);
+    TASSIGN(sw, WeightBase + K * N);
+    load_panel<K, N, Width>(w, sw, data<F8>(args, weight), data<E8>(args, scale), panel);
+}
+} // namespace
+#endif
 #include "mega_reuse_qkv_vf.hpp"
 
 namespace {
@@ -133,10 +159,15 @@ static_assert(256 * 64 * 2 == L0_BANK && 2 * L0_BANK <= 64 * 1024);
 static_assert(2 * 16 * 64 * 4 <= PV_BASE && PV_BASE + 2 * 16 * 512 * 4 <= 256 * 1024);
 
 __aicore__ inline void swa_back_cube(Args args, int worker, int active) {
+#ifdef PAIRED_REUSE
+    constexpr bool DirectOutput = true;
+#else
+    constexpr bool DirectOutput = false;
+#endif
     remapped_oa_ob_cube<2, false, 16, KEY_L1, QUERY_L1, PROB_L1, SCORE_UB, VALUE_UB,
                         L0_BANK, PV_BASE, SCORE_READY, PROB_READY, VALUE_READY, SWA_AIC_QUERY_DONE,
                         SWA_LOCAL_KV_L1_READY, SWA_LOCAL_PAYLOAD_READY, SWA_LOCAL_OA_READY, SWA_LOCAL_HC_READY,
-                        false>(args, worker, active);
+                        DirectOutput>(args, worker, active);
 }
 #endif
 
@@ -308,6 +339,7 @@ __aicore__ inline void swa_back_vector(Args args, int worker, int active) {
 #endif
 } // namespace
 
+#ifndef PAIRED_REUSE
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     set_atomic_none();
     const int worker = get_block_idx(args);
@@ -330,3 +362,4 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
 #endif
     pipe_barrier(PIPE_ALL);
 }
+#endif

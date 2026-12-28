@@ -25,11 +25,31 @@
 #include "mega_reuse_qkv_vf.hpp"
 
 using namespace pto;
+#ifdef K7_TARGET_TAP
+#include "pure_k7_draft/target_schedule.hpp"
+#endif
 
 namespace {
 using Args = __gm__ int64_t*;
 using BF = bfloat16_t;
 
+#ifdef K7_TARGET_TAP
+enum Arg {
+    W, NORM_WEIGHT, ACTIVE_WIDTHS, SLOT_IDS, GENERATIONS,
+    MESH_RESIDUAL, MESH_PARTIAL, MESH_HC_MIX,
+    TAPS, TAP_WEIGHT, TAP_SCALE, TAP_NORM, CONTEXT_WEIGHT, CONTEXT_SCALE, EMBEDDING_WEIGHT, MESH_WINDOW, MESH_SIGNAL,
+    STATE_TOKENS, STATE_META, X_HC, WINNERS_WIN, LOGITS_WIN, SIGNAL,
+    DECISIONS, WORKSPACE, CONTEXT_WS, ACCEPT_IDS, ACCEPT_COUNTS, SAMPLED,
+    LAST_SAMPLED, ANCHORS, QUERY_POS,
+    WIN_CTX, LOGITS_CTX, SIG_CTX, MESH_WIN_CTX, MESH_SIG_CTX, RANK, FIXED, BANKS, TABLE_PAGES
+};
+static_assert(WORKSPACE == 24 && CONTEXT_WS == 25 && WIN_CTX == 32 && BANKS == 39);
+#elif defined(DSPARK_FUSED_FRAME)
+using namespace fused_tail;
+using Arg = WaveArg;
+constexpr Arg X_NORM = DRAFT_X_HC, X_HC = DRAFT_X_HC, PRE_MIX = DRAFT_PRE_MIX;
+constexpr Arg NORM_WEIGHT = FINAL_NORM, W = LM_WEIGHT, OUT = BASE_SHARD, COLLAPSED_OUT = HEAD_HIDDEN;
+#else
 enum Arg {
     // In (0..13)
     X_NORM,
@@ -68,6 +88,7 @@ enum Arg {
 };
 static_assert(X_NORM == 0 && MESH_RESIDUAL == 9 && X_HC == 14 && WINNERS_WIN == 15);
 static_assert(OUT == 18 && WORKSPACE == 21 && WIN_CTX == 22 && MESH_WIN_CTX == 25 && MODE == 29);
+#endif
 
 constexpr int M = 16;
 constexpr int K = 5120;
@@ -149,11 +170,41 @@ __aicore__ inline int cluster_tile_count(int worker, int workers) {
     return worker < total ? (total - 1 - worker) / workers + 1 : 0;
 }
 
+// Balanced Draft schedule from the K=7 native head.
+__aicore__ inline int balanced_tile_count(int worker) {
+    if (worker < 22)
+        return 4;
+    if (worker < 25)
+        return 6;
+    return 5;
+}
+
+__aicore__ inline void balanced_tile_info(int worker, int iter, int& col, int& width) {
+    constexpr int N128_COLS = 118 * 128;
+    constexpr int N64_COLS = N128_COLS + 10 * 64;
+    if (iter < 3) {
+        col = (iter * 32 + worker) * 128;
+        width = 128;
+    } else if (iter == 3 && worker < 22) {
+        col = (96 + worker) * 128;
+        width = 128;
+    } else if (iter == 3) {
+        col = N128_COLS + (worker - 22) * 64;
+        width = 64;
+    } else if (iter == 4) {
+        col = N64_COLS + (worker - 22) * 32;
+        width = 32;
+    } else {
+        col = N64_COLS + (10 + worker - 22) * 32;
+        width = 32;
+    }
+}
+
 template <int N>
-__aicore__ inline void load_w_stage(__gm__ BF* weight, int tile, int stage, int slot) {
+__aicore__ inline void load_w_stage(__gm__ BF* weight, int col, int stage, int slot) {
     using NZ = GlobalTensor<BF, Shape<1, N / 16, K_STAGE / 16, 16, 16>,
                             pto::Stride<K * WIDTH, K * 16, 256, 16, 1>, Layout::NZ>;
-    NZ src(weight + static_cast<int64_t>(tile) * N_TILE * K + static_cast<int64_t>(stage) * K_STAGE * 16);
+    NZ src(weight + static_cast<int64_t>(col) * K + static_cast<int64_t>(stage) * K_STAGE * 16);
     Mat<K_STAGE, N> w;
     TASSIGN(w, X_BYTES + slot * B_SLOT_BYTES);
     TLOAD<pto::TLoadL2Hint::NotAllocKeep>(w, src);
@@ -167,10 +218,10 @@ __aicore__ inline void load_x_stage(__gm__ BF* x_gm, int stage) {
     TLOAD(x_stage, x_src);
 }
 
-template <int N>
+template <int N, bool ShortK = false>
 __aicore__ inline void compute_stage(Mat<M, K>& x, int stage, int slot, int acc_bank, event_t acc_ev) {
     // Preserve both reduction widths used by the reference BF16 projection (128 for N128, 256 for N32).
-    constexpr int K_SUB = N == TAIL ? 256 : 128;
+    constexpr int K_SUB = N == TAIL && !ShortK ? 256 : 128;
     constexpr int STEPS = K_STAGE / K_SUB;
     static_assert(STEPS * K_SUB == K_STAGE);
     static_assert(M * K_SUB * sizeof(BF) <= L0A_BYTES && K_SUB * N * sizeof(BF) <= L0B_BYTES);
@@ -202,25 +253,39 @@ __aicore__ inline void compute_stage(Mat<M, K>& x, int stage, int slot, int acc_
     }
 }
 
-template <int N, int LiveRows, bool SignalAiv>
-__aicore__ inline void store_tile(__gm__ BF* out, int tile, int iter, int acc_bank, event_t acc_ev) {
+template <int N, int LiveRows, bool SignalAiv, bool Tap>
+__aicore__ inline void store_tile(__gm__ BF* out, int col, int iter, int acc_bank, event_t acc_ev) {
     set_flag(PIPE_M, PIPE_FIX, acc_ev);
     wait_flag(PIPE_M, PIPE_FIX, acc_ev);
     Tile<TileType::Acc, float, M, N, BLayout::ColMajor, LiveRows, N, SLayout::RowMajor, 1024> acc;
     TASSIGN(acc, acc_bank * ACC_BYTES);
-    ND<BF, LiveRows, N, WIDTH> dst(out + tile * N_TILE);
+#ifdef K7_TARGET_TAP
+    static_assert(Tap && SignalAiv && LiveRows == 8);
+    Tile<TileType::Vec, BF, LiveRows, N> tile;
+    TASSIGN(tile, tap_schedule::raw(iter));
+    TEXTRACT<decltype(tile), decltype(acc), AccToVecMode::SingleModeVec0>(tile, acc, 0, 0);
+#else
+    ND<BF, LiveRows, N, WIDTH> dst(out + col);
     TSTORE(dst, acc);
+#endif
     if constexpr (SignalAiv)
         set_intra_block(PIPE_FIX, LM_LOCAL_TILE_BASE + iter);
     set_flag(PIPE_FIX, PIPE_M, acc_ev);
 }
 
-template <bool Primed, int LiveRows, bool SignalAiv>
+template <bool Primed, int LiveRows, bool SignalAiv, bool Tap = false>
 __aicore__ inline void cube_project(Args args, int worker, int workers) {
+#ifdef K7_TARGET_TAP
+    auto x_gm = workspace_ptr(args)->norm_x;
+    auto weight = tensor_data<BF>(args, W);
+    __gm__ BF* out = nullptr;
+    const int num_tiles = tap_schedule::tiles(worker);
+#else
     auto x_gm = Primed ? workspace_ptr(args)->norm_x : tensor_data<BF>(args, X_NORM);
     auto weight = tensor_data<BF>(args, W);
     auto out = tensor_data<BF>(args, OUT);
-    const int num_tiles = cluster_tile_count(worker, workers);
+    const int num_tiles = SignalAiv ? cluster_tile_count(worker, workers) : balanced_tile_count(worker);
+#endif
     const int total_steps = num_tiles * STAGES;
 
     Mat<M, K> x;
@@ -234,7 +299,7 @@ __aicore__ inline void cube_project(Args args, int worker, int workers) {
     // Every cluster's first tile (iter == 0) has tile = worker < 32 < 126, so width == N_TILE.
     if constexpr (Primed) {
         for (int s = 0; s < RING_SLOTS; ++s) {
-            load_w_stage<N_TILE>(weight, worker, s, s);
+            load_w_stage<N_TILE>(weight, worker * N_TILE, s, s);
             set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(s));
         }
         mega_sync::aic_wait_aiv0<LM_LOCAL_X_READY, PIPE_MTE2>();
@@ -246,7 +311,7 @@ __aicore__ inline void cube_project(Args args, int worker, int workers) {
     } else {
         for (int s = 0; s < RING_SLOTS; ++s) {
             load_x_stage<LiveRows>(x_gm, s);
-            load_w_stage<N_TILE>(weight, worker, s, s);
+            load_w_stage<N_TILE>(weight, worker * N_TILE, s, s);
             set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(s));
         }
     }
@@ -258,8 +323,21 @@ __aicore__ inline void cube_project(Args args, int worker, int workers) {
         const int acc_bank = iter & 1;
         const auto acc_ev = static_cast<event_t>(4 + acc_bank);
         int tile = 0;
+        int tile_col = 0;
+        int tile_width = N_TILE;
         bool is_tail = false;
-        tile_info(worker, workers, iter, tile, is_tail);
+#ifdef K7_TARGET_TAP
+        tap_schedule::at(worker, iter, tile_col, tile_width);
+#else
+        if constexpr (SignalAiv) {
+            tile_info(worker, workers, iter, tile, is_tail);
+            tile_col = tile * N_TILE;
+            tile_width = is_tail ? TAIL : N_TILE;
+        } else {
+            balanced_tile_info(worker, iter, tile_col, tile_width);
+            is_tail = tile_width == TAIL;
+        }
+#endif
 
         wait_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(slot));
         if constexpr (Primed) {
@@ -269,10 +347,18 @@ __aicore__ inline void cube_project(Args args, int worker, int workers) {
                 wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID6);
         }
 
-        if (is_tail)
-            compute_stage<TAIL>(x, stage, slot, acc_bank, acc_ev);
+        if (tile_width == 128)
+            compute_stage<128>(x, stage, slot, acc_bank, acc_ev);
+        else if (tile_width == 64)
+            compute_stage<64>(x, stage, slot, acc_bank, acc_ev);
+#ifdef K7_TARGET_TAP
+        // Only the original final N32 panel used K256. Preserve K128
+        // on the new N32 slices cut from the full vocabulary tiles.
+        else if (tile_col != WIDTH - TAIL)
+            compute_stage<TAIL, true>(x, stage, slot, acc_bank, acc_ev);
+#endif
         else
-            compute_stage<N_TILE>(x, stage, slot, acc_bank, acc_ev);
+            compute_stage<TAIL>(x, stage, slot, acc_bank, acc_ev);
 
         const int next_idx = idx + RING_SLOTS;
         if (next_idx < total_steps) {
@@ -281,22 +367,39 @@ __aicore__ inline void cube_project(Args args, int worker, int workers) {
             const int n_iter = next_idx / STAGES;
             const int n_stage = next_idx - n_iter * STAGES;
             int n_tile = 0;
+            int n_col = 0;
+            int n_width = N_TILE;
             bool n_tail = false;
-            tile_info(worker, workers, n_iter, n_tile, n_tail);
+#ifdef K7_TARGET_TAP
+            tap_schedule::at(worker, n_iter, n_col, n_width);
+#else
+            if constexpr (SignalAiv) {
+                tile_info(worker, workers, n_iter, n_tile, n_tail);
+                n_col = n_tile * N_TILE;
+                n_width = n_tail ? TAIL : N_TILE;
+            } else {
+                balanced_tile_info(worker, n_iter, n_col, n_width);
+                n_tail = n_width == TAIL;
+            }
+#endif
             if (n_iter == 0)
                 load_x_stage<LiveRows>(x_gm, n_stage);
-            if (n_tail)
-                load_w_stage<TAIL>(weight, n_tile, n_stage, slot);
+            if (n_width == 128)
+                load_w_stage<128>(weight, n_col, n_stage, slot);
+            else if (n_width == 64)
+                load_w_stage<64>(weight, n_col, n_stage, slot);
             else
-                load_w_stage<N_TILE>(weight, n_tile, n_stage, slot);
+                load_w_stage<TAIL>(weight, n_col, n_stage, slot);
             set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(slot));
         }
 
         if (stage == STAGES - 1) {
-            if (is_tail)
-                store_tile<TAIL, LiveRows, SignalAiv>(out, tile, iter, acc_bank, acc_ev);
+            if (tile_width == 128)
+                store_tile<128, LiveRows, SignalAiv, Tap>(out, tile_col, iter, acc_bank, acc_ev);
+            else if (tile_width == 64)
+                store_tile<64, LiveRows, SignalAiv, Tap>(out, tile_col, iter, acc_bank, acc_ev);
             else
-                store_tile<N_TILE, LiveRows, SignalAiv>(out, tile, iter, acc_bank, acc_ev);
+                store_tile<TAIL, LiveRows, SignalAiv, Tap>(out, tile_col, iter, acc_bank, acc_ev);
         }
         if (++slot == RING_SLOTS)
             slot = 0;
@@ -319,8 +422,13 @@ __aicore__ inline void flush_line(__gm__ void* ptr) {
 
 template <class T>
 __aicore__ inline T fresh(__gm__ T* ptr) {
+#ifdef K7_TARGET_TAP
+    static_assert(sizeof(T) == 4);
+    return static_cast<T>(ld_dev(reinterpret_cast<__gm__ uint32_t*>(ptr), 0));
+#else
     flush_line((__gm__ void*)ptr);
     return *reinterpret_cast<volatile __gm__ T*>(ptr);
+#endif
 }
 
 using mega_sync::peer_address;
@@ -403,6 +511,7 @@ __aicore__ inline uint64_t pack_winner(float score, int32_t token) {
            static_cast<uint32_t>(token);
 }
 
+#ifndef K7_TARGET_TAP
 __aicore__ inline void run_hc_head_norm(Args args, int v, int active_rows, bool store_collapsed) {
     auto ws = workspace_ptr(args);
     if (v < active_rows) {
@@ -449,13 +558,22 @@ __aicore__ inline void run_hc_head_norm(Args args, int v, int active_rows, bool 
     }
 }
 
+#endif
+#include "pure_k7_draft/head_mesh.hpp"
+
 template <bool WriteXhc, bool StoreCollapsed>
 __aicore__ inline void run_fused_mesh_head_norm(Args args, int v, int active_rows) {
     auto ws = workspace_ptr(args);
     const int rank = static_cast<int>(args[RANK]);
+#ifdef K7_TARGET_TAP
+    constexpr int epoch = 81;
+#elif defined(DSPARK_FUSED_FRAME)
+    constexpr int epoch = 88;
+#else
     const int epoch = static_cast<int>(args[MESH_EPOCH]);
+#endif
     const int laneRow = ((epoch - 1) & 1) * 128;
-    mega_sync::one_hop_mesh_exchange<LM_AIV_MESH_READY>(
+    head_mesh<LM_AIV_MESH_READY>(
         v, rank, epoch, args[MESH_WIN_CTX], tensor_data<BF>(args, MESH_PARTIAL),
         tensor_data<BF>(args, MESH_WINDOW), tensor_data<int32_t>(args, MESH_SIGNAL));
 
@@ -466,7 +584,12 @@ __aicore__ inline void run_fused_mesh_head_norm(Args args, int v, int active_row
         auto win = tensor_data<BF>(args, MESH_WINDOW);
         auto res = tensor_data<float>(args, MESH_RESIDUAL);
         auto xhc = tensor_data<float>(args, X_HC);
+#ifdef K7_TARGET_TAP
+        static_assert(!StoreCollapsed);
+        __gm__ BF* col_out = nullptr;
+#else
         auto col_out = tensor_data<BF>(args, COLLAPSED_OUT);
+#endif
         if (row_group < 2)
             mesh_hc_post_strip<3, true, WriteXhc, StoreCollapsed>(mix, win, res, xhc, ws->collapsed, col_out, row_group * 3, col, laneRow);
         else if (active_rows >= 8)
@@ -503,6 +626,240 @@ __aicore__ inline void run_fused_mesh_head_norm(Args args, int v, int active_row
     }
 }
 
+#ifndef DSPARK_FUSED_FRAME
+#ifdef K7_TARGET_TAP
+// A whole tagged score/token is a single publication. The peer's tap
+// grant already retired the clear for this rank and row. Each sender
+// owns one row for every destination, including the local reduction.
+constexpr uint32_t WinnerReady = 1u << 31;
+static_assert(NO_TOKEN < WinnerReady && VOCAB < NO_TOKEN);
+__aicore__ inline __gm__ uint64_t* winner_slot(Args args, int sender, int row) {
+    auto* records = tensor_data<int32_t>(args, WINNERS_WIN);
+    return reinterpret_cast<__gm__ uint64_t*>(
+        records + (sender * TARGET_ROWS + row) * row_stride(args, WINNERS_WIN));
+}
+
+__aicore__ inline int32_t exchange_row(Args args, int row, int rank, uint64_t local) {
+    auto* src = winner_slot(args, rank, row);
+#pragma unroll
+    for (int i = 1; i < TP; ++i)
+        st_dev(local | WinnerReady, peer_address(src, args[WIN_CTX], rank ^ i), 0);
+    dsb(DSB_DDR);
+
+    float score = __builtin_bit_cast(float, static_cast<uint32_t>(local >> 32));
+    int32_t token = static_cast<int32_t>(local);
+    uint64_t words[TP - 1];
+    for (unsigned polls = 0;; ++polls) {
+        uint32_t ready = WinnerReady;
+#pragma unroll
+        for (int i = 1; i < TP; ++i) {
+            words[i - 1] = ld_dev(winner_slot(args, rank ^ i, row), 0);
+            ready &= static_cast<uint32_t>(words[i - 1]);
+        }
+        if (ready) break;
+        if (polls == 8000000) trap();
+    }
+#pragma unroll
+    for (int i = 0; i < TP - 1; ++i)
+        merge_winner(score, token, __builtin_bit_cast(float, static_cast<uint32_t>(words[i] >> 32)),
+                     static_cast<int32_t>(words[i] & ~WinnerReady));
+    return token == NO_TOKEN ? 0 : token;
+}
+#endif
+
+__aicore__ inline void finish_greedy(Args args, int v, int rank, __gm__ Workspace* ws,
+                                     __gm__ BF* shard, uint32_t phase) {
+#ifdef K7_TARGET_TAP
+    // Winners can launch independently once all panel stores retire.
+    int32_t best_id = 0;
+    if (v < TARGET_ROWS) {
+        mega_sync::refresh_all_peers(args[WIN_CTX]);
+        dsb(DSB_DDR);
+    }
+#endif
+    mega_sync::aiv_wait<LM_AIV_LOCAL_DONE, PIPE_MTE2>();
+    if (v < TARGET_ROWS) {
+        // Fold 32 cluster winners for row v into ws->local_win[v].
+        Vec<uint32_t, 1, 64> pairs;
+        TASSIGN(pairs, 0);
+        ND<uint32_t, 1, 64> src(reinterpret_cast<__gm__ uint32_t*>(ws->cluster_win[v]));
+        TLOAD<pto::TLoadL2Hint::NotAllocKeep>(pairs, src);
+        Vec<uint32_t, 1, 8> winner;
+        TASSIGN(winner, 256);
+        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        foldWinnerPairsVF<decltype(pairs), decltype(winner)>(winner.data(), pairs.data());
+        set_flag(PIPE_V, PIPE_S, EVENT_ID0);
+        wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+        const uint64_t word = (uint64_t(winner.GetValue(1)) << 32) | winner.GetValue(0);
+#ifdef K7_TARGET_TAP
+        best_id = exchange_row(args, v, rank, word);
+    }
+#else
+        st_dev(word, &ws->local_win[v], 0);
+        set_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
+        wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
+        mega_sync::aiv_signal_after_scalar<LM_AIV_FOLD_DONE>();
+    } else {
+        mega_sync::aiv_signal<LM_AIV_FOLD_DONE>();
+    }
+#endif
+
+    if (v >= 8) {
+#ifdef K7_TARGET_TAP
+        // Forty independent copies cover the first row while the eight
+        // winner reducers exchange their records on the other window.
+        constexpr int Chunk = 3232;
+        static_assert(5 * Chunk == WIDTH && 8 + TP * 5 <= 64);
+        if (v < 8 + TP * 5) {
+            const int peer = (v - 8) / 5, offset = (v - 8) % 5 * Chunk;
+            Vec<BF, 1, Chunk> row;
+            mega_sync::load_vec<BF, 1, Chunk>(row, 0, shard + offset);
+            auto* dst = tensor_data<BF>(args, LOGITS_WIN) + rank * WIDTH + offset;
+            if (peer != rank) {
+                refresh_peers(args[LOGITS_CTX], rank, peer);
+                dsb(DSB_DDR);
+                dst = peer_address(dst, args[LOGITS_CTX], peer);
+            }
+            PtoSetWaitFlag<PIPE_MTE2, PIPE_MTE3>();
+            mega_sync::store_vec<BF, 1, Chunk>(dst, row);
+        }
+#else
+        if (v < 8 + TP) {
+            // Publish row 0 BF16 shard to all 8 peers' LOGITS_WIN completely in parallel with
+            // AIVs 0..7's WINNERS_WIN HCCS exchange + verification (never stalls WINNERS_WIN!).
+            constexpr int PUB_TILE = 3232;
+            constexpr int PUB_CHUNKS = WIDTH / PUB_TILE;
+            static_assert(PUB_CHUNKS * PUB_TILE == WIDTH);
+            const int peer = v - 8;
+            auto logits_win = tensor_data<BF>(args, LOGITS_WIN);
+            __gm__ BF* dst_base = logits_win + rank * WIDTH;
+            if (peer != rank) {
+                refresh_peers(args[LOGITS_CTX], rank, peer);
+                dsb(DSB_DDR);
+                dst_base = peer_address(logits_win, args[LOGITS_CTX], peer) + rank * WIDTH;
+            }
+            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
+            for (int c = 0; c < PUB_CHUNKS; ++c) {
+                const int bank = c & 1;
+                const auto ev = static_cast<event_t>(bank);
+                Vec<BF, 1, PUB_TILE> chunk;
+                TASSIGN(chunk, bank * 8192);
+                wait_flag(PIPE_MTE3, PIPE_MTE2, ev);
+                ND<BF, 1, PUB_TILE> src(shard + c * PUB_TILE);
+                TLOAD(chunk, src);
+                set_flag(PIPE_MTE2, PIPE_MTE3, ev);
+                wait_flag(PIPE_MTE2, PIPE_MTE3, ev);
+                ND<BF, 1, PUB_TILE> dst(dst_base + c * PUB_TILE);
+                TSTORE(dst, chunk);
+                set_flag(PIPE_MTE3, PIPE_MTE2, ev);
+            }
+            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
+            set_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
+            wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
+            dsb(DSB_DDR);
+        }
+        mega_sync::aiv_wait<LM_AIV_FOLD_DONE, PIPE_MTE3>();
+#endif
+        return;
+    }
+
+#ifndef K7_TARGET_TAP
+    // AIVs 0..7 wait for local fold, publish local_win via direct st_dev to 7 remote peers,
+    // then wait & verify rows 0..TARGET_ROWS-1 (zero TNOTIFY / zero cache flush).
+    mega_sync::aiv_wait<LM_AIV_FOLD_DONE, PIPE_S>();
+    dsb(DSB_DDR);
+    auto win_gm = tensor_data<int32_t>(args, WINNERS_WIN);
+    auto sig_gm = tensor_data<int32_t>(args, SIGNAL);
+    const int64_t win_stride = row_stride(args, WINNERS_WIN);
+    const int64_t sig_stride = row_stride(args, SIGNAL);
+
+    if (v < TP - 1) {
+        const int peer = v >= rank ? v + 1 : v;
+        refresh_peers(args[WIN_CTX], rank, peer);
+        refresh_peers(args[SIG_CTX], rank, peer);
+        dsb(DSB_DDR);
+        auto remote_win = peer_address(win_gm, args[WIN_CTX], peer) +
+                          static_cast<int64_t>(rank) * TARGET_ROWS * win_stride;
+        for (int r = 0; r < TARGET_ROWS; ++r) {
+            uint64_t word = ld_dev(&ws->local_win[r], 0);
+            st_dev(word, reinterpret_cast<__gm__ uint64_t*>(remote_win + r * win_stride), 0);
+        }
+        dsb(DSB_DDR);
+        auto remote_sig = reinterpret_cast<__gm__ uint32_t*>(
+            peer_address(sig_gm, args[SIG_CTX], peer) + static_cast<int64_t>(rank) * sig_stride);
+        st_dev(phase, remote_sig, 0);
+        dsb(DSB_DDR);
+    }
+
+    if (v < TARGET_ROWS) {
+        for (int p = 0; p < TP; ++p) {
+            if (p == rank)
+                continue;
+            auto local_sig = reinterpret_cast<__gm__ uint32_t*>(
+                sig_gm + static_cast<int64_t>(p) * sig_stride);
+            while (ld_dev(local_sig, 0) < phase) {}
+        }
+        dsb(DSB_DDR);
+
+        uint64_t local_word = ld_dev(&ws->local_win[v], 0);
+        float best_v = __builtin_bit_cast(float, static_cast<uint32_t>(local_word >> 32));
+        int32_t best_id = static_cast<int32_t>(static_cast<uint32_t>(local_word));
+        for (int p = 0; p < TP; ++p) {
+            if (p == rank)
+                continue;
+            auto rec = reinterpret_cast<__gm__ uint64_t*>(
+                win_gm + (static_cast<int64_t>(p) * TARGET_ROWS + v) * win_stride);
+            uint64_t word = ld_dev(rec, 0);
+            float cv = __builtin_bit_cast(float, static_cast<uint32_t>(word >> 32));
+            int32_t cid = static_cast<int32_t>(static_cast<uint32_t>(word));
+            merge_winner(best_v, best_id, cv, cid);
+        }
+        if (best_id == NO_TOKEN)
+            best_id = 0;
+#else
+    {
+#endif
+        const int32_t width = fresh(tensor_data<int32_t>(args, ACTIVE_WIDTHS));
+        const int32_t live_rows = width > 1 ? width : 1;
+        if (v < live_rows) {
+            int32_t flag = 0;
+            const int32_t slot = fresh(tensor_data<int32_t>(args, SLOT_IDS));
+            if (slot == 0 && v < width - 1) {
+                auto meta = tensor_data<int32_t>(args, STATE_META);
+                auto tokens = tensor_data<int64_t>(args, STATE_TOKENS);
+#ifdef K7_TARGET_TAP
+                if (fresh(meta + 1) == fresh(tensor_data<int32_t>(args, GENERATIONS))) {
+                    const int32_t proposal = static_cast<int32_t>(
+                        ld_dev(reinterpret_cast<__gm__ uint64_t*>(tokens + v + 1), 0));
+#else
+                flush_line(meta);
+                if (meta[1] == fresh(tensor_data<int32_t>(args, GENERATIONS))) {
+                    flush_line(tokens);
+                    flush_line(tokens + TARGET_ROWS - 1);
+                    const int32_t proposal = static_cast<int32_t>(tokens[v + 1]);
+#endif
+                    flag = (best_id == proposal) ? 1 : -1;
+                }
+            }
+            Vec<int32_t, 1, 8> dec;
+            TASSIGN(dec, 4096);
+            TEXPANDS(dec, int32_t{0});
+            set_flag(PIPE_V, PIPE_S, EVENT_ID0);
+            wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+            dec.SetValue(0, best_id);
+            dec.SetValue(1, flag);
+            set_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
+            wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
+            ND<int32_t, 1, 8> dec_dst(tensor_data<int32_t>(args, DECISIONS) + v * 8);
+            TSTORE(dec_dst, dec);
+        }
+    }
+}
+
+#ifndef K7_TARGET_TAP
 template <int N>
 __aicore__ inline void scan_logit_tile(__gm__ BF* shard, int tile, int32_t base_tok, Vec<uint32_t, 1, 16>& res) {
     Vec<BF, TARGET_ROWS, N> buf;
@@ -572,157 +929,14 @@ __aicore__ inline void aiv_greedy(Args args, int worker, int workers, int lane, 
         mega_sync::aiv_signal<LM_AIV_LOCAL_DONE>();
     }
 
-    mega_sync::aiv_wait<LM_AIV_LOCAL_DONE, PIPE_MTE2>();
-    if (v < TARGET_ROWS) {
-        // Fold 32 cluster winners for row v into ws->local_win[v].
-        Vec<uint32_t, 1, 64> pairs;
-        TASSIGN(pairs, 0);
-        ND<uint32_t, 1, 64> src(reinterpret_cast<__gm__ uint32_t*>(ws->cluster_win[v]));
-        TLOAD<pto::TLoadL2Hint::NotAllocKeep>(pairs, src);
-        Vec<uint32_t, 1, 8> winner;
-        TASSIGN(winner, 256);
-        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        foldWinnerPairsVF<decltype(pairs), decltype(winner)>(winner.data(), pairs.data());
-        set_flag(PIPE_V, PIPE_S, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
-        const uint64_t word = (uint64_t(winner.GetValue(1)) << 32) | winner.GetValue(0);
-        st_dev(word, &ws->local_win[v], 0);
-        set_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
-        wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
-        mega_sync::aiv_signal_after_scalar<LM_AIV_FOLD_DONE>();
-    } else {
-        mega_sync::aiv_signal<LM_AIV_FOLD_DONE>();
-    }
-
-    if (v >= 8) {
-        mega_sync::aiv_wait<LM_AIV_FOLD_DONE, PIPE_MTE3>();
-        if (v < 8 + TP) {
-            // Publish row 0 BF16 shard to all 8 peers' LOGITS_WIN completely in parallel with
-            // AIVs 0..7's WINNERS_WIN HCCS exchange + verification (never stalls WINNERS_WIN!).
-            constexpr int PUB_TILE = 3232;
-            constexpr int PUB_CHUNKS = WIDTH / PUB_TILE;
-            static_assert(PUB_CHUNKS * PUB_TILE == WIDTH);
-            const int peer = v - 8;
-            auto shard = tensor_data<BF>(args, OUT);
-            auto logits_win = tensor_data<BF>(args, LOGITS_WIN);
-            __gm__ BF* dst_base = logits_win + rank * WIDTH;
-            if (peer != rank) {
-                refresh_peers(args[LOGITS_CTX], rank, peer);
-                dsb(DSB_DDR);
-                dst_base = peer_address(logits_win, args[LOGITS_CTX], peer) + rank * WIDTH;
-            }
-            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
-            for (int c = 0; c < PUB_CHUNKS; ++c) {
-                const int bank = c & 1;
-                const auto ev = static_cast<event_t>(bank);
-                Vec<BF, 1, PUB_TILE> chunk;
-                TASSIGN(chunk, bank * 8192);
-                wait_flag(PIPE_MTE3, PIPE_MTE2, ev);
-                ND<BF, 1, PUB_TILE> src(shard + c * PUB_TILE);
-                TLOAD(chunk, src);
-                set_flag(PIPE_MTE2, PIPE_MTE3, ev);
-                wait_flag(PIPE_MTE2, PIPE_MTE3, ev);
-                ND<BF, 1, PUB_TILE> dst(dst_base + c * PUB_TILE);
-                TSTORE(dst, chunk);
-                set_flag(PIPE_MTE3, PIPE_MTE2, ev);
-            }
-            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
-            set_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
-            wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
-            dsb(DSB_DDR);
-        }
-        return;
-    }
-
-    // AIVs 0..7 wait for local fold, publish local_win via direct st_dev to 7 remote peers,
-    // then wait & verify rows 0..TARGET_ROWS-1 (zero TNOTIFY / zero cache flush).
-    mega_sync::aiv_wait<LM_AIV_FOLD_DONE, PIPE_S>();
-    dsb(DSB_DDR);
-    auto win_gm = tensor_data<int32_t>(args, WINNERS_WIN);
-    auto sig_gm = tensor_data<int32_t>(args, SIGNAL);
-    const int64_t win_stride = row_stride(args, WINNERS_WIN);
-    const int64_t sig_stride = row_stride(args, SIGNAL);
-
-    if (v < TP - 1) {
-        const int peer = v >= rank ? v + 1 : v;
-        refresh_peers(args[WIN_CTX], rank, peer);
-        refresh_peers(args[SIG_CTX], rank, peer);
-        dsb(DSB_DDR);
-        auto remote_win = peer_address(win_gm, args[WIN_CTX], peer) +
-                          static_cast<int64_t>(rank) * TARGET_ROWS * win_stride;
-        for (int r = 0; r < TARGET_ROWS; ++r) {
-            uint64_t word = ld_dev(&ws->local_win[r], 0);
-            st_dev(word, reinterpret_cast<__gm__ uint64_t*>(remote_win + r * win_stride), 0);
-        }
-        dsb(DSB_DDR);
-        auto remote_sig = reinterpret_cast<__gm__ uint32_t*>(
-            peer_address(sig_gm, args[SIG_CTX], peer) + static_cast<int64_t>(rank) * sig_stride);
-        st_dev(uint32_t{1}, remote_sig, 0);
-        dsb(DSB_DDR);
-    }
-
-    if (v < TARGET_ROWS) {
-        for (int p = 0; p < TP; ++p) {
-            if (p == rank)
-                continue;
-            auto local_sig = reinterpret_cast<__gm__ uint32_t*>(
-                sig_gm + static_cast<int64_t>(p) * sig_stride);
-            while (ld_dev(local_sig, 0) == 0) {}
-        }
-        dsb(DSB_DDR);
-
-        uint64_t local_word = ld_dev(&ws->local_win[v], 0);
-        float best_v = __builtin_bit_cast(float, static_cast<uint32_t>(local_word >> 32));
-        int32_t best_id = static_cast<int32_t>(static_cast<uint32_t>(local_word));
-        for (int p = 0; p < TP; ++p) {
-            if (p == rank)
-                continue;
-            auto rec = reinterpret_cast<__gm__ uint64_t*>(
-                win_gm + (static_cast<int64_t>(p) * TARGET_ROWS + v) * win_stride);
-            uint64_t word = ld_dev(rec, 0);
-            float cv = __builtin_bit_cast(float, static_cast<uint32_t>(word >> 32));
-            int32_t cid = static_cast<int32_t>(static_cast<uint32_t>(word));
-            merge_winner(best_v, best_id, cv, cid);
-        }
-        if (best_id == NO_TOKEN)
-            best_id = 0;
-
-        const int32_t width = fresh(tensor_data<int32_t>(args, ACTIVE_WIDTHS));
-        const int32_t live_rows = width > 1 ? width : 1;
-        if (v < live_rows) {
-            int32_t flag = 0;
-            const int32_t slot = fresh(tensor_data<int32_t>(args, SLOT_IDS));
-            if (slot == 0 && v < width - 1) {
-                auto meta = tensor_data<int32_t>(args, STATE_META);
-                flush_line(meta);
-                if (meta[1] == fresh(tensor_data<int32_t>(args, GENERATIONS))) {
-                    auto tokens = tensor_data<int64_t>(args, STATE_TOKENS);
-                    flush_line(tokens);
-                    flush_line(tokens + TARGET_ROWS - 1);
-                    const int32_t proposal = static_cast<int32_t>(tokens[v + 1]);
-                    flag = (best_id == proposal) ? 1 : -1;
-                }
-            }
-            Vec<int32_t, 1, 8> dec;
-            TASSIGN(dec, 4096);
-            TEXPANDS(dec, int32_t{0});
-            set_flag(PIPE_V, PIPE_S, EVENT_ID0);
-            wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
-            dec.SetValue(0, best_id);
-            dec.SetValue(1, flag);
-            set_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
-            wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
-            ND<int32_t, 1, 8> dec_dst(tensor_data<int32_t>(args, DECISIONS) + v * 8);
-            TSTORE(dec_dst, dec);
-        }
-    }
+    finish_greedy(args, v, rank, ws, tensor_data<BF>(args, OUT), 1);
 }
+#endif
+#endif
 #endif
 } // namespace
 
+#if !defined(K7_TARGET_TAP) && !defined(DSPARK_FUSED_FRAME)
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     set_atomic_none();
     const int worker = get_block_idx(args);
@@ -731,12 +945,14 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
 #if defined(__DAV_CUBE__)
     const auto saved = get_ctrl();
     set_ctrl(sbitset0(saved, pto::MAD_MODE_BIT));
-    if (mode == 1 || mode == 3)
-        cube_project<true, TARGET_ROWS, true>(args, worker, workers);
-    else if (mode == 2 || mode == 4)
-        cube_project<true, DRAFT_ROWS, false>(args, worker, workers);
-    else
+    // Modes 1..4 alternate target and draft. Keep the dispatch free
+    // of relocatable jump tables even for the standalone entry point.
+    if (mode < 1 || mode > 4)
         cube_project<false, M, false>(args, worker, workers);
+    else if (mode & 1)
+        cube_project<true, TARGET_ROWS, true>(args, worker, workers);
+    else
+        cube_project<true, DRAFT_ROWS, false>(args, worker, workers);
     set_ctrl(saved);
 #elif defined(__DAV_VEC__)
     if (mode == 0)
@@ -762,3 +978,4 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
 #endif
     pipe_barrier(PIPE_ALL);
 }
+#endif

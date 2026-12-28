@@ -78,6 +78,7 @@ __aicore__ inline int64_t row_stride(__gm__ int64_t*, Field) { return 4096; }
 #include "mega_hc_mesh.hpp"
 #include "mega_reuse_qkv_vf.hpp"
 
+#ifndef PAIRED_REUSE
 namespace {
 static_assert(PART_COUNT == 5 && PART_STRIDE == 4224);
 using QBPipe = TPipe<0, Direction::DIR_C2V, 4096, 2, 2, true>;
@@ -358,23 +359,25 @@ __aicore__ inline void cube_layer(Args args, int block, int active = 8) {
         // 4-chunk compressed QK -> V0 (SplitQ=true overlaps chunks 0..2 with V0 rotary tail!);
         // 4-chunk bit-exact 1x128 window QK -> V1 on 8 win_owner clusters (reuses resident L0A Q).
         attn_v2::compute_qk16<false, false, GATHER_KV_LO, GATHER_KV_HI, attn_v2::QK_ACC_BASE, gather::SCORE_UB,
-                              L_SCORE_READY, true>(GATHER_Q_WIDE);
+                              L_SCORE_READY, true, true>(GATHER_Q_WIDE);
         if (has_win) {
             mega_sync::aic_wait_both<L_WIN_KV_STAGED, PIPE_MTE1>();
             attn_v2::compute_qk16<true, true, R_WIN_KV_LO, R_WIN_KV_HI, attn_v2::WIN_QK_ACC_BASE, gather::SCORE_UB,
-                                  L_SCORE_READY, false>(GATHER_Q_WIDE);
+                                  L_SCORE_READY, false, false>(GATHER_Q_WIDE);
         }
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID6);
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
         // Consume WQB L0C [0..8 KiB) Fixpipe retirement (signaled before compute_qk16 -> zero store_qk16 stall!).
         wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
         auto* parts = data<float>(args, PARTS_V2);
-        attn_v2::compute_pv16<attn_v2::SA_P_L1, GATHER_KV_LO, GATHER_KV_HI, 0, L_P_READY, false>(
-            parts + (tok * SPLITS + 1 + cidx) * SPLIT_STRIDE);
+        attn_v2::compute_pv16<attn_v2::SA_P_L1, GATHER_KV_LO, GATHER_KV_HI, 0, L_P_READY, false, true>(
+            parts + (tok * SPLITS + 1 + cidx) * SPLIT_STRIDE, args, block);
         if (has_win) {
             attn_v2::compute_pv16<attn_v2::SA_WIN_P_L1, R_WIN_KV_LO, R_WIN_KV_HI, 32768, L_P_READY, true>(
-                parts + (tok * SPLITS) * SPLIT_STRIDE);
+                parts + (tok * SPLITS) * SPLIT_STRIDE, args, block);
         }
         wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID4);
-        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID6);
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID5);
         set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
         wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
     } else if constexpr (!FullBatch) {
@@ -384,7 +387,7 @@ __aicore__ inline void cube_layer(Args args, int block, int active = 8) {
     // Phase 3. Back (grouped MergeLow/MergeHigh -> O-A -> LatentLow/LatentHigh -> O-B).
     attn_v2::run_oa_ob_cube<C_ALL_PARTS, C_MERGE_LO, C_MERGE_HI, C_LATENT_LO, C_LATENT_HI,
                             L_PARTS_READY, L_MERGE_READY, L_LATENT_READY>(
-        args, block, saved, OA_SCALES_V2, hc_output(args));
+        args, block, saved, OA_SCALES_V2, hc_output(args), FullBatch || live_tok);
     set_ctrl(saved);
 }
 #endif
@@ -577,12 +580,6 @@ __aicore__ inline void vector_layer(Args args, int block, int active = 8) {
     auto* mix = data<float>(args, MOE_MIX);
     mesh_normalize_tickets<0, 32, 0, 32, L_RESIDUAL_READY, L_NORM_READY>(
         args, v, live_rows, mix, mix + 64, mix + 128, nullptr, true);
-#ifdef PAIRED_REUSE
-    // Hidden-state RMS is consumed by Sinkhorn after V_JOINT_STATS.
-    // Release QKV first and overlap this reduction with Cube projection.
-    if (v == 0)
-        compute_inv_rms(args, live_rows);
-#endif
     // Drain prior normalize() UB stores/reads before front reuses UB.
     set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
     wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
@@ -733,7 +730,6 @@ __aicore__ inline void vector_layer(Args args, int block, int active = 8) {
 } // namespace reuse_v2
 } // namespace
 
-#ifndef PAIRED_REUSE
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     set_atomic_none();
     const int worker = get_block_idx(args);

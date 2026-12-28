@@ -65,6 +65,9 @@ template <class T> __aicore__ inline __gm__ T* data(draft_group::Layer<true> arg
 template <class T> __aicore__ inline __gm__ T* data(__gm__ int64_t* args, Field field);
 #endif
 } // namespace
+#ifdef GROUP_DRAFT_MOE
+#include "pure_k7_draft/draft_moe_prolog.hpp"
+#else
 #include "routed_nz_impl.hpp"
 #define DSPARK_HC_PRODUCER
 #include "mega_hc_mesh.hpp"
@@ -73,11 +76,7 @@ template <class T> __aicore__ inline __gm__ T* data(__gm__ int64_t* args, Field 
 #include "mega_moe_prolog_vf.hpp"
 #undef MEGA_MOE_PROLOG_IMPL
 
-#ifdef GROUP_DRAFT_MOE
-__aicore__ inline void run_draft_moe(Args args) {
-#else
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
-#endif
     set_atomic_none();
     int worker = get_block_idx(args);
     int workers = get_block_num(args);
@@ -121,3 +120,4 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
 #endif
     pipe_barrier(PIPE_ALL);
 }
+#endif

@@ -54,6 +54,15 @@ void confidenceVF(typename Result::TileDType __out__ result, typename Input::Til
 
 namespace {
 using namespace pto;
+#ifdef DSPARK_FUSED_FRAME
+using namespace fused_tail;
+using Arg = WaveArg;
+constexpr Arg WINDOW = MARKOV_LOGITS_WINDOW, SIGNAL = MARKOV_LOGITS_DONE;
+constexpr Arg WIN_CTX = MARKOV_WIN_CTX, SIG_CTX = MARKOV_SIG_CTX;
+constexpr Arg MESH_SIG = MESH_SIGNAL, ENGRAM_SIG = ENGRAM_SIGNAL, TARGET_SIG = TARGET_SIGNAL;
+// Stochastic metadata is unused by the fused greedy path.
+constexpr Arg SEEDS = SLOT_IDS, FIRST_POSITIONS = SLOT_IDS;
+#else
 enum Arg {
     BASE_SHARD, HEAD_HIDDEN, ANCHOR_IDS, MARKOV_W1, MARKOV_W2, CONF_WEIGHT,
     TEMPERATURES, TOP_KS, TOP_PS, SEEDS, FIRST_POSITIONS, SLOT_IDS, GENERATIONS,
@@ -61,10 +70,12 @@ enum Arg {
     WORKSPACE, DRAFT_IDS, CONFIDENCES, COMMITTED, HANDLED, WIN_CTX, SIG_CTX, RANK, MODE
 };
 static_assert(MESH_SIG == 17 && WORKSPACE == 20 && HANDLED == 24 && WIN_CTX == 25 && MODE == 28);
+#endif
 
 constexpr int MODE_FORCE_GREEDY = 1;
 constexpr int MODE_COMPACT_GREEDY = 2;
 constexpr int MODE_CLEAR_SIGNALS = 4;
+constexpr int MODE_LM_HANDOFF = 8;
 constexpr int32_t PROPOSAL_POINT_MASS = 0x44535001;
 constexpr int STATE_PROPOSAL_FORMAT = 6;
 constexpr int MESH_SIGNAL_ROWS = 2 * ((dspark::WIDTH + 1) / 2);
@@ -108,12 +119,24 @@ __aicore__ inline int64_t row_stride(Args args, Arg arg) {
     return reinterpret_cast<__gm__ Tensor*>(args[arg])->strides[0];
 }
 
+constexpr int SLOT_BYTES = MASS_STRIDE * sizeof(float);
+constexpr int MAX_MAILBOX_BASE = STEPS * VOCAB * sizeof(float) + 512;
+
+__aicore__ inline __gm__ float* mailbox(Args args, int offset, int step, int peer) {
+    auto window = reinterpret_cast<__gm__ uint8_t*>(tensor_data<BF>(args, WINDOW));
+    return reinterpret_cast<__gm__ float*>(window + offset + (step * TP + peer) * SLOT_BYTES);
+}
+
 constexpr uint32_t GREEDY_VALID_BIT = 0x80000000u;
 static_assert(VOCAB < GREEDY_VALID_BIT);
 
 __aicore__ inline int previous(Args args, __gm__ Scratch* scratch, int step) {
     int64_t token = step == 0
+#ifdef DSPARK_FUSED_FRAME
+        ? static_cast<int64_t>(ld_dev(tensor_data<uint64_t>(args, ANCHOR_IDS), 0))
+#else
         ? fresh(tensor_data<int64_t>(args, ANCHOR_IDS))
+#endif
         : static_cast<int64_t>(static_cast<int32_t>(
               ld_dev(reinterpret_cast<__gm__ uint32_t*>(&scratch->selected[step - 1].token), 0)));
     return token >= 0 && token < VOCAB ? static_cast<int>(token) : 0;
@@ -299,8 +322,6 @@ __aicore__ inline void wait_peers(Args args, int round, int rows = 1) {
 
 constexpr int EXP_BASE = 0;
 constexpr int HIDDEN = 5120;
-constexpr int SLOT_BYTES = MASS_STRIDE * sizeof(float);
-constexpr int MAX_MAILBOX_BASE = STEPS * VOCAB * sizeof(float) + 512;
 constexpr int MASS_MAILBOX_BASE = MAX_MAILBOX_BASE + STEPS * TP * SLOT_BYTES;
 constexpr uint32_t PROPOSAL_STREAM = 0x1D7EBC31u;
 static_assert(STEPS * VOCAB * sizeof(float) <= MAX_MAILBOX_BASE);
@@ -310,11 +331,6 @@ static_assert(STEPS * LANES <= 64 && SUBS == 505);
 __aicore__ inline __gm__ float* exp_row(Args args, int step) {
     auto window = reinterpret_cast<__gm__ uint8_t*>(tensor_data<BF>(args, WINDOW));
     return reinterpret_cast<__gm__ float*>(window + EXP_BASE) + step * VOCAB;
-}
-
-__aicore__ inline __gm__ float* mailbox(Args args, int offset, int step, int peer) {
-    auto window = reinterpret_cast<__gm__ uint8_t*>(tensor_data<BF>(args, WINDOW));
-    return reinterpret_cast<__gm__ float*>(window + offset + (step * TP + peer) * SLOT_BYTES);
 }
 
 // UB [0, 32768) stages transfers. Keep scores live above it through the max exchange.
@@ -566,8 +582,7 @@ __aicore__ inline void preload_conf_weight(Args args) {
     loaded();
 }
 
-__aicore__ inline float confidence_cached(Args args, __gm__ Scratch* scratch, int step) {
-    int token = previous(args, scratch, step);
+__aicore__ inline float confidence_for_token(Args args, int step, int token) {
     Vec<BF, 1, HIDDEN> hidden;
     Vec<BF, 1, K> embedding;
     Vec<BF, 1, HIDDEN + K> input;
@@ -589,6 +604,10 @@ __aicore__ inline float confidence_cached(Args args, __gm__ Scratch* scratch, in
     set_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
     wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
     return val;
+}
+
+__aicore__ inline float confidence_cached(Args args, __gm__ Scratch* scratch, int step) {
+    return confidence_for_token(args, step, previous(args, scratch, step));
 }
 
 __aicore__ inline void send_exp_row(Args args, int rank, int worker, int step) {
@@ -655,12 +674,22 @@ __aicore__ inline void normalize(Args args, __gm__ Scratch* scratch, int id) {
 }
 
 __aicore__ inline bool can_commit(Args args) {
+#ifdef DSPARK_FUSED_FRAME
+    auto* meta = tensor_data<uint32_t>(args, STATE_META);
+    const auto slot = ld_dev(tensor_data<uint32_t>(args, SLOT_IDS), 0);
+    const auto generation = ld_dev(tensor_data<uint32_t>(args, GENERATIONS), 0);
+    const int64_t pos = static_cast<int32_t>(ld_dev(meta + 2, 0));
+    const int32_t limit = static_cast<int32_t>(ld_dev(meta + 5, 0));
+    return !slot && ld_dev(meta, 0) == 1 && ld_dev(meta + 1, 0) == generation &&
+           !ld_dev(meta + 4, 0) && pos + STEPS < limit;
+#else
     if (fresh(tensor_data<int32_t>(args, SLOT_IDS)) != 0)
         return false;
     int expected = fresh(tensor_data<int32_t>(args, GENERATIONS));
     auto meta = tensor_data<int32_t>(args, STATE_META);
     flush_line(meta);
     return meta[0] == 1 && meta[1] == expected && meta[4] == 0 && int64_t(meta[2]) + STEPS < meta[5];
+#endif
 }
 
 __aicore__ inline void store_probs(Args args, __gm__ Scratch* scratch, int id, bool stochastic) {
@@ -963,6 +992,7 @@ __aicore__ inline void propose(Args args, int worker, int lane, int rank, float 
 #endif
 } // namespace
 
+#ifndef DSPARK_FUSED_FRAME
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     set_atomic_none();
 #if defined(__DAV_VEC__)
@@ -993,7 +1023,16 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     else
         cube<PANEL>(args, worker, rank);
 #elif defined(__DAV_VEC__)
-    propose(args, worker, get_sub_block_id(args), rank, temp, mode);
+    const int lane = get_sub_block_id(args);
+    if ((mode & MODE_LM_HANDOFF) != 0 && lane == 0) {
+        wait_intra_block(PIPE_S, 10);
+        dcci((__gm__ void*)0, cache_line_t::ENTIRE_DATA_CACHE);
+        dsb(DSB_DDR);
+        set_flag(PIPE_S, PIPE_MTE2, EVENT_ID7);
+        wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID7);
+    }
+    propose(args, worker, lane, rank, temp, mode);
 #endif
     pipe_barrier(PIPE_ALL);
 }
+#endif
