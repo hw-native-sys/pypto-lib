@@ -52,7 +52,7 @@ from quant import (
 from rope_tables import precompute_rope_tables, rope_row_ids
 from flashmla import merge_prefill_indices, prefill_mla
 from utils import (
-    PrefillAttentionInputs, heap_align, make_prefill_plan, paged_slots,
+    PrefillAttentionInputs, PrefillIndexWorkspace, heap_align, make_prefill_plan, paged_slots,
     prefill_attention_peak, prefill_batch_layout, prefill_dense_tile, prefill_dense_width, prefill_fixture_lengths,
     prefill_head_tail_rows, prefill_index_metadata, prefill_index_query_buffers, prefill_indexed_bytes,
     prefill_max_row_keys, prefill_store_tail, prefill_window_pages,
@@ -1612,42 +1612,236 @@ def _compressor_bytes(local, current, count):
     return 2 * heap_align(local * HEAD_DIM * 4) + tails + pooled + latent + keys
 
 
-def _index_bytes(chunk, keys):
+def _cp1_scores(plan, active, max_row_keys, index_q, gather, positions, mhc):
+    """Score tiles share two BF16 buffers. Q-B waits for scoring, merge waits for TopK."""
+    projected = plan.buffer(prefill_index_query_buffers(active)[0], index_q)
+    tile = prefill_dense_tile(max_row_keys, max_query_rows=8192, score_budget_mib=1024)
+    packs, scores, selections = [], [], []
+    for start in range(0, active, tile):
+        chunk = min(tile, active - start)
+        pack = plan.task(index_q, positions)
+        weights = plan.task(mhc)
+        ready = (selections[-2],) if len(selections) >= 2 else ()
+        score = plan.task(gather, pack, weights, *ready)
+        select = plan.task(score)
+        projected.add(pack)
+        _, scale_bytes, query_bytes, weight_bytes = prefill_index_query_buffers(chunk)
+        plan.buffer(scale_bytes, pack, score)
+        plan.buffer(query_bytes, pack, score)
+        plan.buffer(weight_bytes, weights, score)
+        plan.buffer(chunk * prefill_dense_width(max_row_keys) * 2, score, select)
+        packs.append(pack)
+        scores.append(score)
+        selections.append(select)
+    return packs, scores, selections
+
+
+def _cp_index_bytes(chunk, keys):
     if keys <= INDEX_TOPK:
-        return (0, 0) if CP_SIZE == 1 else (0, 0, 0)
+        return 0, 0, 0
     projected, scales, payload, weights = prefill_index_query_buffers(chunk)
-    width = prefill_dense_width(keys)
-    if CP_SIZE == 1:
-        # Double-buffered score tiles reuse BF16 logits after two iterations.
-        score_tile = prefill_dense_tile(keys, max_query_rows=8192, score_budget_mib=1024)
-        first = min(chunk, score_tile)
-        second = min(max(0, chunk - score_tile), score_tile)
-        logits = heap_align(first * width * 2) + (heap_align(second * width * 2) if second else 0)
-        return scales + payload + weights + max(projected, logits), 0
-    logits = heap_align(chunk * width * 2)
+    logits = heap_align(chunk * prefill_dense_width(keys) * 2)
     return scales + payload + weights + projected, 0, logits
+
+
+def _c2a_gather_rows(keys, max_row_keys, requests):
+    """Count Index-K rows consumed by scoring, excluding unused shared slots."""
+    return min(keys, requests * max_row_keys) if max_row_keys > INDEX_TOPK else 0
+
+
+def c2a_encoder_workspace(active, keys, max_row_keys, requests, live_buffers):
+    """Place dense CP1 scores and Q alongside the forward's persistent buffers."""
+    from utils import PrefillWorkspace, _mx_bytes
+
+    plan = PrefillWorkspace()
+    live = plan.task()
+    for size in live_buffers:
+        plan.buffer(size, live)
+    # The encoder supplies positions and hidden states independently of the gather.
+    entry = plan.task()
+    gather = plan.task()
+    count = _c2a_gather_rows(keys, max_row_keys, requests)
+    key_users = plan.buffer(count * (INDEX_DIM // 2), gather)
+    scale_users = plan.buffer(count * 4, gather)
+    _, scores, _ = _cp1_scores(plan, active, max_row_keys, plan.task(entry), gather, entry, entry)
+    key_users.update(scores)
+    scale_users.update(scores)
+    # Q can reuse the end of an earlier score tile if the tail leaves enough room.
+    rows = heap_align(active, PREFILL_QKV_M_TILE)
+    plan.buffer(rows * Q_WIDTH * 2, plan.task(*scores))
+    return _mx_bytes(rows, Q_LORA) + plan.span()
 
 
 def c2a_full_workspace(local, current, count, active, keys, max_row_keys, requests):
     compressor = _compressor_bytes(local, current, count)
-    # Match the batch-wide Index-K gather in c2a_workspace_rows.
-    gather_rows = 1 if max_row_keys <= INDEX_TOPK else min(keys, requests * max_row_keys)
-    # CP1 projects Q and Index-Q once for the batch. Only CP splits the outer query loop.
-    query_tile = max(1, active) if CP_SIZE == 1 else prefill_dense_tile(max_row_keys)
+    if CP_SIZE == 1:
+        # Dense encoder scoring is budgeted separately with the overlapping Engram lookups.
+        return prefill_attention_peak(local, local, count, full_rows=active, indexed=compressor)
+    # c2a_workspace_rows keeps one scratch row even when direct mapping skips scoring.
+    gather_rows = max(1, _c2a_gather_rows(keys, max_row_keys, requests))
     indexed = prefill_indexed_bytes(
-        active, gather_rows, query_tile, _index_bytes,
-        max_row_keys=max_row_keys, compressor=compressor,
-        reusable_depth=0 if CP_SIZE == 1 else 2,
+        active, gather_rows, prefill_dense_tile(max_row_keys), _cp_index_bytes,
+        max_row_keys=max_row_keys, compressor=compressor, reusable_depth=2,
     )
     return prefill_attention_peak(local, local, count, indexed=indexed)
 
 
+def _c2a_publication(plan, inputs, count):
+    """Plan the compact compressor used by CP1 and requests shorter than the CP group."""
+    requests = inputs.by_name["index_block_table"].shape[1]
+    cache_rows = inputs.by_name["compressed_cache"].shape[1] * C2A_STORAGE_ROWS
+    capacity = inputs.current
+    if CP_SIZE == 1:
+        positions, position_users = plan.positions, plan.position_users
+        source, window = plan.mhc, plan.window
+        pair_capacity = min(capacity, (capacity + requests) // 2)
+    else:
+        # Short CP restores the full hidden input, then reuses the receive window for KV.
+        positions = plan.task()
+        position_users = plan.buffer(inputs.global_positions, positions)
+        send = plan.task(plan.mhc)
+        gather = plan.task(send)
+        source = plan.task(gather)
+        plan.buffer(inputs.local * CP_SIZE * D * 2, gather, source)
+        window = plan.cp_window(count, gather)
+        pair_capacity = CP_SIZE
+    offsets = plan.task()
+    owners = plan.task(offsets, positions)
+    metadata = plan.task(owners)
+    position_users.add(owners)
+    plan.buffer((requests + 1) * 4, offsets, owners)
+    plan.buffer(cache_rows * 4, offsets, owners, metadata)
+
+    compress = plan.task(source)
+    if CP_SIZE > 1:
+        plan.buffer(capacity * D * 2, source, compress)
+    pool = plan.task(compress, metadata)
+    commit = plan.task(pool)
+    normalize = plan.task(commit)
+    project = plan.task(normalize)
+    publish = plan.task(project)
+    plan.kv_users.add(plan.task(normalize, window))
+    plan.buffer(4 * heap_align(pair_capacity, 8) * 4, owners, metadata, pool, normalize, publish)
+    for _ in range(2):  # FP32 values and gates
+        plan.buffer(capacity * HEAD_DIM * 4, compress, pool, commit)
+    # Pooling and Index-K only need completed pairs and possible carry-in rows.
+    pairs = min(count, (count + requests) // 2)
+    pair_bytes = heap_align(pairs, 8) * HEAD_DIM * 2
+    plan.buffer(pair_bytes, pool, normalize)
+    plan.buffer(pair_bytes, normalize, project)
+    plan.buffer(heap_align(pairs, 64) * INDEX_DIM * 2, project, publish)
+    return publish
+
+
+def _c2a_cp_publication(plan, inputs, count):
+    """CP exchanges state tails, pooled pairs and window KV in successive epochs."""
+    positions = plan.task()
+    compress = plan.task(plan.mhc)
+    pack = plan.task(compress)
+    send_tails = plan.task(pack)
+    tails = plan.task(send_tails)
+    pool = plan.task(tails)
+    send_pairs = plan.task(pool)
+    gather = plan.task(send_pairs)
+    publish = plan.task(gather, positions)
+    commit = plan.task(publish)
+    project = plan.task(publish)
+    ready = plan.task(project, commit)
+
+    plan.buffer(inputs.global_positions, positions, publish, ready)
+    for _ in range(2):  # FP32 values and gates
+        plan.buffer(inputs.local * HEAD_DIM * 4, compress, pack, pool)
+    tail_bytes = 2 * STATE_CAPACITY * 4 * HEAD_DIM * 2
+    plan.buffer(tail_bytes, pack, send_tails)
+    plan.buffer(CP_SIZE * tail_bytes, tails, pool, commit)
+    half = (inputs.current + 4 * CP_SIZE - 1) // (4 * CP_SIZE)
+    pair_bytes = 2 * half * HEAD_DIM * 2
+    plan.buffer(pair_bytes, pool, send_pairs)
+    plan.buffer(CP_SIZE * pair_bytes, gather, publish)
+    plan.buffer(inputs.current * HEAD_DIM * 2, publish, project)
+    plan.buffer(heap_align(count, 64) * INDEX_DIM * 2, project, ready)
+    history = plan.cp_window(count, gather)
+    plan.kv_users.add(plan.task(publish, history))
+    return ready
+
+
+def _c2a_cp_span(inputs, count, active, max_row_keys, gather_rows):
+    """CP projects Q-B and Index-Q independently for each local query tile."""
+    plan = PrefillIndexWorkspace(inputs)
+    if count < CP_SIZE:
+        published = _c2a_publication(plan, inputs, count)
+    else:
+        published = _c2a_cp_publication(plan, inputs, count)
+    plan.prepare_queries(published, gather_rows=gather_rows if active else 0)
+    tile = prefill_dense_tile(max_row_keys)
+    prev_done = prev2_done = ()
+    for start in range(0, active, tile):
+        chunk = min(tile, active - start)
+        plan.query(chunk)
+        if not gather_rows:
+            mapped = plan.task(published)
+            plan.attention(chunk, plan.qb, plan.q_users, mapped)
+            continue
+        score, select = plan.score(chunk, *prev2_done)
+        prev2_done, prev_done = prev_done, (select,)
+        plan.buffer(chunk * prefill_dense_width(max_row_keys) * 2, score, select)
+        plan.output(chunk, score, select)
+    return plan.span()
+
+
+def _c2a_full_span(inputs, active, max_row_keys, gather_rows, output_rows):
+    """Plan the CP1 standalone graph, including the score dependency of Q-B."""
+    plan = PrefillIndexWorkspace(inputs)
+    published = _c2a_publication(plan, inputs, active)
+    plan.prepare_queries(published, gather_rows=gather_rows)
+    # CP1 allocates MLA scratch before current_kv, then MLA scales. All three
+    # can tie at 1024 bytes per row, so HBG needs this allocation order.
+    scratch_users = plan.reserve_mla_scratch(active)
+    plan.buffer(active * HEAD_DIM * 2, plan.window, plan.publish)
+    norm = plan.task(plan.qa)
+    plan.projection.add(norm)
+    rows = heap_align(active, PREFILL_QKV_M_TILE)
+    payload = plan.buffer(rows * Q_LORA, norm)
+    scales = plan.buffer(rows * (Q_LORA // MX_GROUP), norm)
+    if gather_rows:
+        # Q-B waits for all scores. The merge also waits for every TopK selection.
+        index_q = plan.task(norm)
+        payload.add(index_q)
+        scales.add(index_q)
+        packs, scores, selections = _cp1_scores(
+            plan, active, max_row_keys, index_q, plan.gather, plan.positions, plan.mhc,
+        )
+        plan.position_users.update(packs)
+        plan.key_users.update(scores)
+        plan.scale_users.update(scores)
+    else:
+        mapped = plan.task(published)
+        scores = selections = [mapped]
+    qb = plan.task(norm, *scores)
+    payload.add(qb)
+    scales.add(qb)
+    query = plan.buffer(rows * Q_WIDTH * 2, qb)
+    plan.attention(active, qb, query, *selections, output_rows=output_rows, scratch_users=scratch_users)
+    return plan.span()
+
+
 def prefill_c2a_full_ring_heap(specs, args):
-    inputs = PrefillAttentionInputs(specs, args, "main_slots", "index_cache", "index_block_table")
+    inputs = PrefillAttentionInputs(specs, args, "main_slots", "index_cache", "index_block_table", "compressed_cache")
     max_row_keys = prefill_max_row_keys(inputs.by_name)
     requests = inputs.by_name["index_block_table"].shape[-2]
+    gather_rows = _c2a_gather_rows(inputs.keys, max_row_keys, requests)
     peak = 0
     for count, active in inputs.workloads:
+        if CP_SIZE == 1 and active:
+            # The cluster count is known only at dispatch. Mixed O projection sizes
+            # its buffers from active rows, staged O projection from the full output.
+            # Plan both layouts because allocation size also determines placement order.
+            for output_rows in {active, inputs.by_name["output"].shape[1]}:
+                peak = max(peak, _c2a_full_span(inputs, active, max_row_keys, gather_rows, output_rows))
+            continue
+        if CP_SIZE > 1 and count:
+            peak = max(peak, _c2a_cp_span(inputs, count, active, max_row_keys, gather_rows))
+            continue
         work = c2a_full_workspace(inputs.local, inputs.current, count, active, inputs.keys, max_row_keys, requests)
         peak = max(peak, inputs.entry + inputs.writers + inputs.owners + work)
     return inputs.indexed_heap(peak)
@@ -1767,8 +1961,26 @@ if __name__ == "__main__":
         return specs, dict(run_kwargs["config"], ring_heap=prefill_c2a_full_ring_heap(specs, case))
 
     check_prefill_heaps(args, launch, (
-        (8192, [4096, 4096], 38751, (1,) * 4), (8192, [4096, 4096], 38752, (2, 1, 1, 1)),
+        (4096, [9] * 63, 29758, (1,) * 4),
+        (4096, [9] * 63, 29759, (2, 1, 1, 1)),
+        # On 16-row boundaries the MLA scales also tie with scratch and current_kv.
+        (4096, [9] * 64, 29304, (1,) * 4),
+        (4096, [8] * 74, 25300, (2, 1, 1, 1)),
+        (8192, [4096, 4096], 47617, (1,) * 4), (8192, [4096, 4096], 47618, (2, 1, 1, 1)),
+        # C2A allocates Index-K after MegaMHC even when their payload sizes tie.
+        (10432, [30] * 20 + [22], [80702] * 20 + [64699], (2, 1, 1, 1)),
+        (10432, [30] * 20 + [22], [80702] * 20 + [64700], (1,) * 4),
+        (32768, [8] * 8, 149135, (1,) * 4),
+        (32768, [8] * 8, 149136, (2, 1, 1, 1)),
+        (32768, [64], 131008, (1,) * 4),
+        (32768, [6144], 65536, (2, 1, 1, 1)),
     ))
+    check_prefill_heaps(args, launch, (
+        (32768, [1], 994351, (1,) * 4), (32768, [8193], 123393, (1,) * 4),
+        # Score tiles can reuse their storage after the previous TopK in the same slot.
+        (32768, [8193], 141313, (1,) * 4),
+        (32768, [8193], 231936, (1,) * 4), (32768, [8193], 231937, (2, 1, 1, 1)),
+    ), cp=2)
     for case in prefill_index_validation_cases(args, ratio=2):
         specs, run_kwargs["config"] = launch(case)
         result = run(

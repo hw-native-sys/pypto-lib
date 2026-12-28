@@ -1491,7 +1491,7 @@ def c1a_full_workspace(local, current, count, active, keys, max_row_keys, *, pub
 
 def _full_span(inputs, count, active, max_row_keys):
     """Track compressor, KV and dense index buffers across the standalone graph."""
-    plan = PrefillIndexWorkspace(inputs)
+    plan = PrefillIndexWorkspace(inputs, entry_keys=inputs.keys)
     compress = plan.task(plan.mhc)
     if CP_SIZE > 1:
         # Compressor and window KV share the CP receive window in consecutive epochs.
@@ -1501,20 +1501,12 @@ def _full_span(inputs, count, active, max_row_keys):
         source = plan.task(gather)
         plan.buffer(shard, compress, send)
         plan.buffer(shard * CP_SIZE, gather, source)
-        send_kv = plan.task(gather, plan.window)
-        gather_kv = plan.task(send_kv)
-        restore = plan.task(gather_kv)
-        history = plan.task(restore)
-        plan.kv_users.update((restore, history))
-        plan.buffer(shard, plan.window, send_kv)
-        plan.buffer(shard * CP_SIZE, gather_kv, restore)
-        plan.buffer(count * HEAD_DIM * 2, restore, plan.task(history))
+        history = plan.cp_window(count, gather)
         positions = plan.task()
         position_users = plan.buffer(inputs.global_positions, positions)
     else:
         source = compress
         history = plan.window
-        plan.buffer(active * HEAD_DIM * 2, plan.window, plan.publish)
         positions = plan.positions
         position_users = plan.position_users
     latent = plan.task(source, positions)
@@ -1525,7 +1517,11 @@ def _full_span(inputs, count, active, max_row_keys):
     plan.buffer(inputs.current * HEAD_DIM * 2, source, latent)
     plan.buffer(inputs.current * HEAD_DIM * 2, latent, project_key)
     plan.buffer(inputs.current * INDEX_DIM * 2, project_key, publish_key)
-    plan.gather_keys(inputs.keys, publish_key)
+    plan.prepare_queries(publish_key)
+    if CP_SIZE == 1:
+        # At full capacity current_kv ties with both compressor buffers.
+        # The generated graph allocates it after the Q-A/window projection.
+        plan.buffer(active * HEAD_DIM * 2, plan.window, plan.publish)
 
     tile = prefill_dense_tile(max_row_keys)
     prev_done = ()
@@ -1533,19 +1529,12 @@ def _full_span(inputs, count, active, max_row_keys):
     for start in range(0, active, tile):
         chunk = min(tile, active - start)
         plan.query(chunk)
-        score = plan.task(plan.gather, plan.pack, plan.weights, *prev2_done)
-        select = plan.task(score)
+        # Both selections must release the logits slot before the next use.
+        score, select = plan.score(chunk, *prev2_done)
         block_max = plan.task(score)
         pool = plan.task(block_max)
-        done = (select, pool)
-        prev2_done = prev_done
-        prev_done = done
-        projected, scales, payload, weights = prefill_index_query_buffers(chunk)
+        prev2_done, prev_done = prev_done, (select, pool)
         logits, blocks = _dense_buffers(chunk, max_row_keys)
-        plan.buffer(scales, plan.pack, score)
-        plan.buffer(projected, plan.index_q, plan.pack)
-        plan.buffer(payload, plan.pack, score)
-        plan.buffer(weights, plan.weights, score)
         plan.buffer(logits, score, select, block_max)
         plan.buffer(blocks, block_max, pool)
         plan.buffer(chunk * 4, block_max, pool)
@@ -1677,6 +1666,12 @@ if __name__ == "__main__":
         return specs, dict(run_kwargs["config"], ring_heap=prefill_c1a_full_ring_heap(specs, case))
 
     check_prefill_heaps(args, launch, (
+        # The CP1 window write maps push both sides of the 620-row tie above 1 GiB.
+        (10368, [30] * 20 + [20], [40336] * 20 + [32324], (2, 1, 1, 1)),
+        (10368, [30] * 20 + [20], [40336] * 20 + [32325], (2, 1, 1, 1)),
+        # With four fewer rows, placing Index-K first at the MegaMHC tie saves a heap tier.
+        (10368, [30] * 20 + [16], [40336] * 20 + [32328], (2, 1, 1, 1)),
+        (10368, [30] * 20 + [16], [40336] * 20 + [32329], (1,) * 4),
         (8192, [64] * 8, 57344, (1,) * 4), (8192, [64] * 8, 100469, (1,) * 4),
         (8192, [64] * 8, 100470, (2, 1, 1, 1)),
         (8192, [64] * 8, 101470, (1,) * 4), (8192, [64] * 8, 101471, (2, 1, 1, 1)),
@@ -1687,6 +1682,7 @@ if __name__ == "__main__":
     check_prefill_heaps(args, launch, (
         (8192, [8192], 100352, (1,) * 4), (8192, [8192], 100353, (2, 1, 1, 1)),
         (8192, [8192], 122880, (2, 1, 1, 1)),
+        (32768, [64], 850000, (1,) * 4),
     ), cp=2)
     for case in prefill_index_validation_cases(args, ratio=1):
         specs, run_kwargs["config"] = launch(case)
