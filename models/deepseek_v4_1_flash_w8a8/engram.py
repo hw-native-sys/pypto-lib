@@ -158,6 +158,7 @@ def engram_gate(
     out: pl.Tensor,
     output_fp32: pl.constexpr,
     kv_bf16: pl.constexpr,
+    decode: pl.constexpr,
 ):
     """Gate projected keys and values into each residual stream copy."""
     t_dim = pl.tensor.dim(kv, 0)
@@ -167,7 +168,7 @@ def engram_gate(
     t_blocks = (t_dim + T_TILE - 1) // T_TILE
     gate_tiles = t_blocks * HC_MULT
     gate_workers = pl.max(1, pl.min(gate_tiles, pl.system.available_aiv_count()))
-    for gate_worker in pl.spmd(gate_workers, name_hint="engram_gate"):
+    for gate_worker in pl.spmd(gate_workers, name_hint="engram_gate", allow_early_resolve=decode):
         for block in pl.range(gate_worker, gate_tiles, gate_workers):
             t0 = (block // HC_MULT) * T_TILE
             c = block % HC_MULT
@@ -298,19 +299,19 @@ def make_engram_from_rows(*, prefill):
             else:
                 engram_unrotate(x, rotation, original_query)
             pl.dump_tag(original_query)
-            engram_gate(kv, weight, original_query, x, out, output_fp32=True, kv_bf16=True)
+            engram_gate(kv, weight, original_query, x, out, output_fp32=True, kv_bf16=True, decode=False)
         else:
             original_query = pl.create_tensor([tokens, HC_MULT, D], dtype=pl.FP32)
             if tokens == 1:
                 engram_unrotate(x, rotation, original_query)
                 pl.dump_tag(original_query)
-                engram_gate(kv, weight, original_query, x, out, output_fp32=True, kv_bf16=True)
+                engram_gate(kv, weight, original_query, x, out, output_fp32=True, kv_bf16=True, decode=True)
             else:
                 kv_fp32 = pl.create_tensor([tokens, KV_OUT], dtype=pl.FP32)
                 engram_cast_to_fp32(kv, kv_fp32)
                 engram_unrotate(x, rotation, original_query)
                 pl.dump_tag(original_query)
-                engram_gate(kv_fp32, weight, original_query, x, out, output_fp32=True, kv_bf16=False)
+                engram_gate(kv_fp32, weight, original_query, x, out, output_fp32=True, kv_bf16=False, decode=True)
         return out
 
     return engram_from_rows

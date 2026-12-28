@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Contract checks for DeepSeek-V4.1 Flash W8A8 A3 fused DSpark TP1/TP2 configurations."""
+"""Contract checks for DeepSeek-V4.1 Flash W8A8 A3 DSpark configurations."""
 
 from __future__ import annotations
 
@@ -17,6 +17,15 @@ import pytest
 
 
 MODEL_DIR = Path(__file__).resolve().parents[2] / "models" / "deepseek_v4_1_flash_w8a8"
+
+
+def test_tp4_context_accepts_resident_taps_and_draft_cache():
+    """Keep the TP4 handoff rank-local and update the draft cache in place."""
+    tree = ast.parse((MODEL_DIR / "dspark_context.py").read_text())
+    entry = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "l3_context")
+    params = {arg.arg: ast.unparse(arg.annotation) for arg in entry.args.args}
+    assert params["taps"] == "pl.Array[16, pl.Tensor[[ROWS, TAP_WIDTH], pl.BF16]]"
+    assert params["cache"] == "pl.InOut[pl.Array[16, pl.Tensor[[LAYERS, CACHE_ROWS, K], pl.BF16]]]"
 
 
 def test_decode_fwd_dspark_aligns_draft_moe_rows_and_broadcasts_tp_samples():

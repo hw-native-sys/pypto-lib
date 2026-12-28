@@ -286,53 +286,53 @@ def l2_drafter(
 
 @pl.jit.host
 def l3_drafter(
-    hc_attn_fn: pl.Tensor[[EP_SIZE, N_LAYERS * MIX_HC, HC_DIM], pl.FP32],
-    hc_attn_scale: pl.Tensor[[EP_SIZE, N_LAYERS * 3], pl.FP32],
-    hc_attn_base: pl.Tensor[[EP_SIZE, N_LAYERS * MIX_HC], pl.FP32],
-    attn_norm_weight: pl.Tensor[[EP_SIZE, N_LAYERS * D], pl.BF16],
-    wq_a: pl.Tensor[[EP_SIZE, N_LAYERS, D, Q_LORA], QA_KV_DTYPE, pl.NZ],
-    q_norm_weight: pl.Tensor[[EP_SIZE, N_LAYERS * Q_LORA], pl.BF16],
-    wq_b: pl.Tensor[[EP_SIZE, N_LAYERS, Q_LORA, LOCAL_H * HEAD_DIM], pl.INT8, pl.NZ],
-    wkv: pl.Tensor[[EP_SIZE, N_LAYERS, D, HEAD_DIM], QA_KV_DTYPE, pl.NZ],
-    kv_norm_weight: pl.Tensor[[EP_SIZE, N_LAYERS * HEAD_DIM], pl.BF16],
-    attn_sink: pl.Tensor[[EP_SIZE, N_LAYERS * LOCAL_H], pl.FP32],
-    wo_a: pl.Tensor[[EP_SIZE, N_LAYERS * LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.BF16, pl.NZ],
-    wo_b: pl.Tensor[[EP_SIZE, N_LAYERS, LOCAL_O_WIDTH, D], pl.BF16, pl.NZ],
+    hc_attn_fn: pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS * MIX_HC, HC_DIM], pl.FP32]],
+    hc_attn_scale: pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS * 3], pl.FP32]],
+    hc_attn_base: pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS * MIX_HC], pl.FP32]],
+    attn_norm_weight: pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS * D], pl.BF16]],
+    wq_a: pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS, D, Q_LORA], QA_KV_DTYPE, pl.NZ]],
+    q_norm_weight: pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS * Q_LORA], pl.BF16]],
+    wq_b: pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS, Q_LORA, LOCAL_H * HEAD_DIM], pl.INT8, pl.NZ]],
+    wkv: pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS, D, HEAD_DIM], QA_KV_DTYPE, pl.NZ]],
+    kv_norm_weight: pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS * HEAD_DIM], pl.BF16]],
+    attn_sink: pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS * LOCAL_H], pl.FP32]],
+    wo_a: pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS * LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.BF16, pl.NZ]],
+    wo_b: pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS, LOCAL_O_WIDTH, D], pl.BF16, pl.NZ]],
     token_rope_cos: pl.Tensor[[EP_SIZE, DECODE_CAPACITY, ROPE_DIM // 2], pl.FP32],
     token_rope_sin: pl.Tensor[[EP_SIZE, DECODE_CAPACITY, ROPE_DIM // 2], pl.FP32],
     window_slots: pl.Tensor[[EP_SIZE, CAPACITY], pl.INT64],
     window_indices: pl.Tensor[[EP_SIZE, CAPACITY, S.attention_indices], pl.INT32],
-    hc_ffn_fn: pl.Tensor[[EP_SIZE, N_LAYERS * MIX_HC, HC_DIM], pl.FP32],
-    hc_ffn_scale: pl.Tensor[[EP_SIZE, N_LAYERS * 3], pl.FP32],
-    hc_ffn_base: pl.Tensor[[EP_SIZE, N_LAYERS * MIX_HC], pl.FP32],
-    ffn_norm_weight: pl.Tensor[[EP_SIZE, N_LAYERS * D], pl.BF16],
-    gate_weight: pl.Tensor[[EP_SIZE, N_LAYERS * N_EXPERTS, D], pl.FP32],
-    correction_bias: pl.Tensor[[EP_SIZE, N_LAYERS * N_EXPERTS], pl.FP32],
-    routed_w1: pl.Tensor[[EP_SIZE, N_LAYERS * N_LOCAL_EXPERTS, MOE_INTER, D], pl.INT8],
-    routed_w2: pl.Tensor[[EP_SIZE, N_LAYERS * N_LOCAL_EXPERTS, D, MOE_INTER], pl.INT8],
-    routed_w3: pl.Tensor[[EP_SIZE, N_LAYERS * N_LOCAL_EXPERTS, MOE_INTER, D], pl.INT8],
-    shared_w13: pl.Tensor[[EP_SIZE, N_LAYERS, D, 2 * MOE_INTER], pl.INT8, pl.NZ],
-    shared_w2: pl.Tensor[[EP_SIZE, N_LAYERS, MOE_INTER, D], pl.INT8, pl.NZ],
+    hc_ffn_fn: pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS * MIX_HC, HC_DIM], pl.FP32]],
+    hc_ffn_scale: pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS * 3], pl.FP32]],
+    hc_ffn_base: pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS * MIX_HC], pl.FP32]],
+    ffn_norm_weight: pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS * D], pl.BF16]],
+    gate_weight: pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS * N_EXPERTS, D], pl.FP32]],
+    correction_bias: pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS * N_EXPERTS], pl.FP32]],
+    routed_w1: pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS * N_LOCAL_EXPERTS, MOE_INTER, D], pl.INT8]],
+    routed_w2: pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS * N_LOCAL_EXPERTS, D, MOE_INTER], pl.INT8]],
+    routed_w3: pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS * N_LOCAL_EXPERTS, MOE_INTER, D], pl.INT8]],
+    shared_w13: pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS, D, 2 * MOE_INTER], pl.INT8, pl.NZ]],
+    shared_w2: pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS, MOE_INTER, D], pl.INT8, pl.NZ]],
     moe_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
     attention_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
-    wq_a_scale: pl.Tensor[[EP_SIZE, N_LAYERS * 1, Q_LORA], pl.FP32],
-    wq_b_scale: pl.Tensor[[EP_SIZE, N_LAYERS * 1, LOCAL_H * HEAD_DIM], pl.FP32],
-    wkv_scale: pl.Tensor[[EP_SIZE, N_LAYERS * 1, HEAD_DIM], pl.FP32],
-    routed_w1_scale: pl.Tensor[[EP_SIZE, N_LAYERS * (N_LOCAL_EXPERTS * 1), MOE_INTER], pl.FP32],
-    routed_w2_scale: pl.Tensor[[EP_SIZE, N_LAYERS * (N_LOCAL_EXPERTS * 1), D], pl.FP32],
-    routed_w3_scale: pl.Tensor[[EP_SIZE, N_LAYERS * (N_LOCAL_EXPERTS * 1), MOE_INTER], pl.FP32],
-    shared_w1_scale: pl.Tensor[[EP_SIZE, N_LAYERS * 1, MOE_INTER], pl.FP32],
-    shared_w2_scale: pl.Tensor[[EP_SIZE, N_LAYERS * 1, D], pl.FP32],
-    shared_w3_scale: pl.Tensor[[EP_SIZE, N_LAYERS * 1, MOE_INTER], pl.FP32],
-    final_norm_weight: pl.Tensor[[EP_SIZE, D], pl.BF16],
-    lm_head_weight: pl.Tensor[[EP_SIZE, VOCAB_PER_TP, D], pl.BF16],
+    wq_a_scale: pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS * 1, Q_LORA], pl.FP32]],
+    wq_b_scale: pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS * 1, LOCAL_H * HEAD_DIM], pl.FP32]],
+    wkv_scale: pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS * 1, HEAD_DIM], pl.FP32]],
+    routed_w1_scale: pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS * (N_LOCAL_EXPERTS * 1), MOE_INTER], pl.FP32]],
+    routed_w2_scale: pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS * (N_LOCAL_EXPERTS * 1), D], pl.FP32]],
+    routed_w3_scale: pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS * (N_LOCAL_EXPERTS * 1), MOE_INTER], pl.FP32]],
+    shared_w1_scale: pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS * 1, MOE_INTER], pl.FP32]],
+    shared_w2_scale: pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS * 1, D], pl.FP32]],
+    shared_w3_scale: pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS * 1, MOE_INTER], pl.FP32]],
+    final_norm_weight: pl.Array[EP_SIZE, pl.Tensor[[D], pl.BF16]],
+    lm_head_weight: pl.Array[EP_SIZE, pl.Tensor[[VOCAB_PER_TP, D], pl.BF16]],
     logit_row_indices: pl.Tensor[[EP_SIZE, MAX_LOGIT_ROWS], pl.INT32],
     x_hc: pl.InOut[pl.Tensor[[EP_SIZE, CAPACITY, HC_MULT, D], pl.FP32]],
     pre_mix: pl.InOut[pl.Tensor[[EP_SIZE, CAPACITY, HC_MULT], pl.FP32]],
-    draft_cache: pl.InOut[pl.Tensor[[EP_SIZE, N_LAYERS, CACHE_ROWS, HEAD_DIM], pl.BF16]],
-    logits: pl.Out[pl.Tensor[[EP_SIZE, MAX_LOGIT_ROWS, VOCAB], pl.FP32]],
+    draft_cache: pl.InOut[pl.Array[EP_SIZE, pl.Tensor[[N_LAYERS, CACHE_ROWS, HEAD_DIM], pl.BF16]]],
+    logits: pl.Out[pl.Array[EP_SIZE, pl.Tensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32]]],
     sampled_ids: pl.Out[pl.Tensor[[EP_SIZE, MAX_LOGIT_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
-    draft_hidden: pl.Out[pl.Tensor[[EP_SIZE, CAPACITY, D], pl.BF16]],
+    draft_hidden: pl.Out[pl.Array[EP_SIZE, pl.Tensor[[CAPACITY, D], pl.BF16]]],
     execute_layers: pl.Scalar[pl.INT32] = 1,
 ):
     recv_meta_buffer = pld.alloc_window_buffer([EP_SIZE, N_LOCAL_EXPERTS], dtype=pl.INT32)
@@ -477,13 +477,15 @@ def validate_drafter(devices, *, sim=False):
         if name == "execute_layers":
             specs.append(ScalarSpec(name, torch.int32, 1, compile_runtime=True))
             continue
-        annotation = param.annotation
-        shape = list(annotation.shape)
+        annotation = getattr(param.annotation, "inner", param.annotation)
+        stacked = isinstance(annotation, pl.Array)
+        tensor = annotation.dtype if stacked else annotation
+        shape = [annotation.extent, *tensor.shape] if stacked else list(tensor.shape)
         if name in ("wq_a", "wq_b", "wkv", "wo_a", "wo_b", "shared_w13", "shared_w2"):
             ranks, matrices, k, n = shape
-            block = 16 if annotation.dtype == pl.BF16 else 32
-            shape = [ranks * matrices, n // block, k // 16, 16, block]
-        specs.append(TensorSpec(name, shape, dtypes[annotation.dtype], init_value=values.get(name, 0)))
+            block = 16 if tensor.dtype == pl.BF16 else 32
+            shape = [ranks, matrices, n // block, k // 16, 16, block]
+        specs.append(TensorSpec(name, shape, dtypes[tensor.dtype], init_value=values.get(name, 0)))
 
     def golden(tensors):
         hidden = source[0, :rows].clone()
