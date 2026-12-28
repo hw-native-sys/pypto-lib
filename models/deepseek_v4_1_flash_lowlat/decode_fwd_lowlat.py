@@ -411,7 +411,7 @@ def decode_fwd_rank(
         wq_a_scale, wq_b_scale, wkv_scale, wo_b_scale,
         index_wq_b_scale, routed_w13_scale, routed_w2_scale,
         shared_w1_scale, shared_w2_scale, shared_w3_scale,
-        defer_final_mesh=FUSE_FINAL_TARGET_MESH_TP8, sort_attention_indices=not latency_replay,
+        defer_final_mesh=FUSE_FINAL_TARGET_MESH_TP8,
         target_ids=target_ids, embedding_weight=target_embedding_weight,
     )
     if GREEDY_DECODE:

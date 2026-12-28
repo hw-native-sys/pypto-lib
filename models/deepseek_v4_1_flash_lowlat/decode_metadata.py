@@ -52,6 +52,7 @@ STATE_PROPOSAL_START = 16
 REJECTION_STATE_META_WIDTH = STATE_PROPOSAL_START + DSPARK_QUERY_WIDTH * VOCAB
 PROPOSAL_COPY_TILE = 1280
 STATE_TOKEN_WIDTH = ROWS
+STATE_TOKEN_TILE = (STATE_TOKEN_WIDTH + 3) // 4 * 4
 ROPE_HALF = FLASH.qk_rope_head_dim // 2
 TARGET_ROWS = DECODE_BATCH * ROWS
 D = FLASH.hidden_size
@@ -259,7 +260,8 @@ def _commit_prefix(
             next_token = pl.cast(boundary, pl.INT64)
 
             # Shift newest-first history backwards before replacing the old anchor.
-            tokens = pl.load(state_tokens, [slot, 0], [1, STATE_TOKEN_WIDTH])
+            # Keep the K5 row's six live int64 values in a 32-byte-aligned tile.
+            tokens = pl.load(state_tokens, [slot, 0], [1, STATE_TOKEN_TILE], valid_shape=[1, STATE_TOKEN_WIDTH])
             for reverse in pl.unroll(STATE_ENGRAM_HISTORY_WIDTH):
                 h = STATE_ENGRAM_HISTORY_WIDTH - 1 - reverse
                 if matched >= h:

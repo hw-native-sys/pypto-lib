@@ -551,6 +551,47 @@ def test_decode_acceptance():
         functions = {}
         exec(torch_codegen(program), functions)
         _check_acceptance(functions["_accept_case"], replay)
+        _check_greedy_stream(functions["_accept_case"], replay)
+
+
+def _check_greedy_stream(run, replay):
+    """Replay recurrent rows against an independent serial target after a rejected draft EOS."""
+    def target(token):
+        return (token * 73 + 19) % 100000 + 50
+
+    reference = [284]
+    for _ in range(64):
+        reference.append(target(reference[-1]))
+    for start in (16384, 131072):
+        header = [1, 7, start, start, 0, start + 128, 0, 45, 44, 43]
+        meta = torch.tensor([header + [0] * (STATE_PROPOSAL_START - len(header))], dtype=torch.int32)
+        tokens = torch.tensor([[reference[0]] + [0] * (ROWS - 1)], dtype=torch.int64)
+        slots = torch.zeros(1, dtype=torch.int32)
+        ids = torch.empty(1, ROWS, dtype=torch.int32)
+        summary = torch.empty(1, 4, dtype=torch.int32)
+        emitted = []
+        for step in range(64):
+            width = ROWS if step else 1
+            meta[0, 4] = width - 1
+            decisions = torch.zeros(ROWS, SAMPLED_IDS_PAD, dtype=torch.int32)
+            for row in range(width):
+                winner = target(int(tokens[0, row]))
+                decisions[row, 0] = winner
+                if row < width - 1:
+                    draft = FLASH.eos_token_id if step == 1 and row == 0 else winner
+                    tokens[0, row + 1] = draft
+                    decisions[row, 1] = 1 if draft == winner else -1
+            run(decisions, slots, torch.tensor([width], dtype=torch.int32), tokens, meta, ids, summary)
+            count = int(summary[0, 0])
+            assert 1 <= count <= width
+            emitted.extend(ids[0, :count].tolist())
+            assert int(tokens[0, 0]) == emitted[-1] and int(meta[0, 2]) == start + len(emitted)
+            if len(emitted) >= 64:
+                break
+        if replay:
+            assert emitted[:2] == [reference[1], FLASH.eos_token_id]
+        else:
+            assert emitted[:64] == reference[1:]
 
 
 def test_target_token_source():

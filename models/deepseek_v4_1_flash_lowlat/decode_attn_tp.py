@@ -285,7 +285,6 @@ def decode_c2a_full(
     precomputed_metadata: pl.Tensor = None,
     has_precomputed_metadata: pl.constexpr = False,
     rope_cs: pl.Tensor = None,
-    sort_attention_indices: pl.constexpr = True,
 ):
     tokens = pl.tensor.dim(x_hc, 0)
     if fuse_source:
@@ -312,7 +311,7 @@ def decode_c2a_full(
             src_iq, src_iq_scale, src_iw,
             index_cache, index_cache_scale, index_block_table, token_to_req_indices, compressed_lens, src_metadata,
             topk_indices, topk_indices, compressed_lens,
-            num_tokens, candidates=False, sorted_index=sort_attention_indices, force_select=True,
+            num_tokens, False, False, force_select=True,
         )
         if not MESH_DIRECT:
             src_attn_out = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
@@ -362,7 +361,6 @@ def decode_c2a_full(
         index_weights_proj, rope_cos, rope_sin, compressed_rope_cos, compressed_rope_sin,
         compressed_slots, index_cache, index_cache_scale, index_block_table, token_to_req_indices,
         compressed_lens, metadata, topk_indices, num_tokens, proj_after=cmp_done,
-        sort_attention_indices=sort_attention_indices,
     )
     if FUSE_QB_TOPK:
         query_topk(
@@ -458,7 +456,6 @@ def decode_c1a_full(
     precomputed_metadata: pl.Tensor = None,
     has_precomputed_metadata: pl.constexpr = False,
     rope_cs: pl.Tensor = None,
-    sort_attention_indices: pl.constexpr = True,
 ):
     tokens = pl.tensor.dim(x_hc, 0)
     if fuse_source:
@@ -486,7 +483,7 @@ def decode_c1a_full(
             src_iq, src_iq_scale, src_iw,
             index_cache, index_cache_scale, index_block_table, request_ids, compressed_lens, src_metadata,
             topk_indices, pool_block_ids, pool_block_counts,
-            num_tokens, candidates=True, sorted_index=sort_attention_indices, force_select=True,
+            num_tokens, True, False, force_select=True,
         )
         if not MESH_DIRECT:
             src_attn_out = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
@@ -547,7 +544,7 @@ def decode_c1a_full(
         index_query, index_query_scale, index_weights,
         index_cache, index_cache_scale, index_block_table, request_ids, compressed_lens, metadata,
         topk_indices, pool_block_ids, pool_block_counts,
-        num_tokens, candidates=True, sorted_index=sort_attention_indices, force_select=False,
+        num_tokens, True, False, force_select=False,
     )
     if FUSE_QB_TOPK:
         query_topk(
@@ -818,7 +815,6 @@ def decode_c1a_reindex(
     moe_hc_mix: pl.Tensor = None,
     attn_hc_mix: pl.Tensor = None,
     rope_cs: pl.Tensor = None,
-    sort_attention_indices: pl.constexpr = True,
 ):
     tokens = pl.tensor.dim(x_hc, 0)
     if not fuse_moe_mesh:
@@ -861,7 +857,7 @@ def decode_c1a_reindex(
     score_reindex_pool(
         index_query, index_query_scale, index_weights, index_cache, index_cache_scale,
         index_block_table, request_ids, compressed_lens, pool_block_ids, pool_block_counts,
-        pool_runs, pool_dense_width, topk_indices, num_tokens, sort_attention_indices,
+        pool_runs, pool_dense_width, topk_indices, num_tokens,
     )
 
     if not fuse_moe_mesh:

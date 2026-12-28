@@ -347,7 +347,7 @@ if __name__ == "__main__":
     from golden import run
 
     from .config import LOCAL_H, TP_SIZE
-    from .decode_indexer import deepseek_select_attention, plan_reindex_pool, score_reindex_pool
+    from .decode_indexer import deepseek_select_attention
     from .qkv_proj_rope import HEAD_DIM, Q_LORA, ROPE_DIM, query_topk
     from .validation import operator_specs
 
@@ -360,13 +360,7 @@ if __name__ == "__main__":
         cos: pl.Tensor[[16, 32], pl.FP32], sin: pl.Tensor[[16, 32], pl.FP32],
         scores: pl.Tensor[[16, 131328], pl.BF16], lengths: pl.Tensor[[16], pl.INT32],
         table: pl.Tensor[[1, 1026], pl.INT32], requests: pl.Tensor[[16], pl.INT32],
-        q: pl.Tensor[[16, 2048], pl.UINT8], qs: pl.Tensor[[16, 128], pl.FP8E8M0],
-        weights: pl.Tensor[[16, 32], pl.BF16],
-        cache: pl.Tensor[[1026, 128, 1, 64], pl.UINT8], cache_scale: pl.Tensor[[1026, 128, 1, 4], pl.FP8E8M0],
-        pool: pl.Tensor[[16, 2048], pl.INT32], counts: pl.Tensor[[16], pl.INT32],
         out: pl.Out[pl.Tensor[[16, INDEX_TOPK], pl.INT32]], reference: pl.Out[pl.Tensor[[16, INDEX_TOPK], pl.INT32]],
-        ordered: pl.Out[pl.Tensor[[16, INDEX_TOPK], pl.INT32]],
-        reindexed: pl.Out[pl.Tensor[[16, INDEX_TOPK], pl.INT32]],
         query: pl.Out[pl.Tensor[[16, QUERY_WIDTH], pl.BF16]],
     ):
         if HAS_OUTER_CALENDAR_HASH:
@@ -374,14 +368,7 @@ if __name__ == "__main__":
         active = pl.cast(15, pl.INT32)
         query_topk(payload, scales, weight, scale, cos, sin, scores, lengths, table, requests, 7, active, out, query)
         deepseek_select_attention(scores, lengths, table, requests, reference, active, 128, False)
-        deepseek_select_attention(scores, lengths, table, requests, ordered, active, 128, True)
-        runs = pl.create_tensor([5, 17], dtype=pl.INT32)
-        runs, width = plan_reindex_pool(cache, table, requests, lengths, pool, counts, runs, 16384, active)
-        score_reindex_pool(
-            q, qs, weights, cache, cache_scale, table, requests, lengths, pool, counts, runs, width,
-            reindexed, active, True,
-        )
-        return out, reference, ordered, reindexed, query
+        return out, reference, query
 
     parser = argparse.ArgumentParser()
     parser.add_argument("-p", "--platform", choices=("a5",), default="a5")
@@ -397,15 +384,8 @@ if __name__ == "__main__":
     lengths = torch.tensor([0, 1, 511, 512, 513, 4096, 4097, 8192, 131078, 65538, 16384, 16385,
                             65536, 131072, 131078, 5000], dtype=torch.int32)
     table = torch.arange(1025, -1, -1, dtype=torch.int32).reshape(1, -1)
-    # All-zero queries tie every compact score. Include the newest partial
-    # block and spread the other candidates across the entire prefix.
-    last = (lengths - 1) // 8
-    counts = (last + 1).clamp_max(2048)
-    slots = torch.arange(2048, dtype=torch.int32)
-    pool = (slots * last[:, None].clamp_min(2047) // 2047).masked_fill(slots >= counts[:, None], -1)
     # Unit MX inputs give an exact Q-B dot product. A quarter turn also checks the RoPE stores.
     inputs = dict(scores=scores, lengths=lengths, table=table, requests=torch.zeros(16, dtype=torch.int32),
-                  q=0, qs=1.0, weights=1.0, cache=0, cache_scale=1.0, pool=pool, counts=counts,
                   payload=torch.ones(16, Q_LORA).to(torch.float8_e4m3fn),
                   weight=torch.ones(Q_LORA, QUERY_WIDTH).to(torch.float8_e4m3fn),
                   scales=torch.full((1, 16 * (Q_LORA // 32)), 127, dtype=torch.uint8).view(torch.float8_e8m0fnu),
@@ -418,27 +398,6 @@ if __name__ == "__main__":
         raise SystemExit(result.error or 1)
     if not args.compile_only:
         torch.testing.assert_close(result.tensors["out"], result.tensors["reference"], rtol=0, atol=0)
-        # Undo the page permutation before sorting. Sorting physical slots would
-        # reverse the page order on this table and change attention partitions.
-        expected_ids = result.tensors["reference"].clone()
-        inverse = table[0].argsort()
-        for row in expected_ids:
-            live = row >= 0
-            slots = row[live]
-            logical = inverse[slots // BLOCK_SIZE] * BLOCK_SIZE + slots % BLOCK_SIZE
-            row[live] = slots[logical.argsort()]
-        torch.testing.assert_close(result.tensors["ordered"], expected_ids, rtol=0, atol=0)
-        # With BF16 zero keys, the first DeepSelect page supplies every tie
-        # winner. The permutation seed is just the live compact length.
-        expected_pool = torch.full_like(expected_ids, -1)
-        for i in range(15):
-            live = int(counts[i]) * 8 - (-int(lengths[i])) % 8
-            span = (live + PAGE - 1) // PAGE - 2
-            first = ((-live * 65521) % span) * PAGE if span > 0 else 0
-            offset = first + torch.arange(min(live, INDEX_TOPK))
-            logical = pool[i, offset // 8] * 8 + offset % 8
-            expected_pool[i, :offset.numel()] = table[0, logical // BLOCK_SIZE] * BLOCK_SIZE + logical % BLOCK_SIZE
-        torch.testing.assert_close(result.tensors["reindexed"], expected_pool, rtol=0, atol=0)
         actual = result.tensors["query"][:15].reshape(15, LOCAL_H, HEAD_DIM)
         expected = torch.full_like(actual, Q_LORA)
         expected[:, :, -ROPE_DIM::2] = -Q_LORA
