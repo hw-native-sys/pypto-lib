@@ -111,6 +111,56 @@ Leave `--balanced-routing` off for model inference. This benchmark option
 replaces valid physical IDs with synthetic slots independently of the
 selected logical experts.
 
+### Dynamic EPLB for decode (host prototype)
+
+[DynamicEPLB](../../../models/deepseek_v4_1_flash/dynamic_eplb.py) accepts the
+physical placement of the resident weights as a CPU integer tensor of shape
+`[banks, ranks, slots_per_rank]`. Use a separate instance for each target or
+draft bank family. Each logical expert must occur at least once and at most
+once per rank. The initial gate tables enumerate replicas in physical slot
+order. Use the returned tables from the first dispatch onwards.
+
+```python
+from dynamic_eplb import DynamicEPLB
+
+state = DynamicEPLB(packed, experts=384, max_replicas=8,
+                    window_size=1000, step_interval=10000)
+eplb_l2p, eplb_rc = state.gate_tables()
+```
+
+At each completed step, supply the actual per-slot receive counts for that
+dispatch across all EP ranks. Use the same shape as `packed`, exclude shared
+experts and padding, and sum layers sharing a bank. Keep forced routing off.
+Record the generation at dispatch and serialize calls on one coordinator.
+
+```python
+updated = state.step(received, generation=dispatch_generation, install=install)
+```
+
+The controller merges replica counts by logical expert. Inspired by
+[DeepInfer's policy](https://github.com/deepseek-ai/DeepInfer/blob/cdd32f0ce5827ccdb817745d961d27c5353ec61e/deepinfer/model_executor/eplb/policy.py),
+it allocates spare copies by their reduction in per-step peak expert load
+and places copies using the sum of peak rank loads. It preserves rank-local
+slots and skips banks without predicted improvement. Predictions assume
+equal use of replicas. Actual dispatch keeps the existing gate hash and
+routing coefficients. The first evaluation occurs after the larger of a
+full window and one quarter of the interval, then once per interval.
+
+The coordinator calls `install(update)` only for a changed layout.
+`update.sources[bank, rank, slot]` gives the old rank and slot for each
+destination. `update.changed` identifies the destinations to move.
+For CPU staging, `update.repack_bank(bank, weights)` gathers one bank of
+`routed_w1`, `routed_w2`, `routed_w3` and their `_scale` tensors from
+contiguous `[ranks, slots_per_rank, ...]` views into new storage.
+
+The serving caller must drain in-flight work, stage all changed weights and
+scales from the old generation, then publish `update.logical_to_physical`
+and `update.replica_count` on every rank. Return `True` only after all ranks
+acknowledge the switch. Failure or rejection keeps the old host generation.
+The caller owns rollback of any device writes before resuming inference.
+This prototype does not collect device counters, implement distributed
+weight transport or enable EPLB in the stock runners.
+
 ### Sampling ABI
 
 The PyPTO TopK kernels require logits without NaNs. They do not trap on
