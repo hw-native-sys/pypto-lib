@@ -101,6 +101,10 @@
 #define INDEXER_SCORE
 #endif
 
+#if defined(INDEXER_C1A_KEY) || defined(INDEXER_C2A_KEY)
+#define INDEXER_PROJECTION
+#endif
+
 #if defined(INDEXER_PROJECTION) || defined(INDEXER_QUERY)
 #include <cstdint>
 #if defined(__CPU_SIM)
@@ -2054,14 +2058,15 @@ __aicore__ inline void publish_query(__gm__ int64_t* args) {
 
 // ---------------- K publish (vector) ----------------
 #if defined(__DAV_VEC__)
+template <typename Input = bfloat16_t>
 __tf__ __aicore__ inline void postprocess(
     Batch<uint8_t, 64>::TileDType __out__ packed,
     Batch<uint8_t, 32>::TileDType __out__ scales,
-    Batch<bfloat16_t, 128>::TileDType __in__ raw,
+    typename Batch<Input, 128>::TileDType __in__ raw,
     Vec<bfloat16_t, 128>::TileDType __in__ weight,
     Batch<float, 32>::TileDType __in__ cosine,
     Batch<float, 32>::TileDType __in__ sine, uint16_t rows) {
-    auto src = (__ubuf__ bfloat16_t*)__cce_get_tile_ptr(raw);
+    auto src = (__ubuf__ Input*)__cce_get_tile_ptr(raw);
     auto dst = (__ubuf__ uint8_t*)__cce_get_tile_ptr(packed);
     auto exp = (__ubuf__ uint8_t*)__cce_get_tile_ptr(scales);
     auto gamma = (__ubuf__ bfloat16_t*)__cce_get_tile_ptr(weight);
@@ -2073,7 +2078,8 @@ __tf__ __aicore__ inline void postprocess(
         float partial[2][64];
         for (int half = 0; half < 2; ++half) {
             for (int lane = 0; lane < 64; ++lane) {
-                float value = static_cast<float>(src[head * 128 + half * 64 + lane]);
+                float value = static_cast<float>(static_cast<bfloat16_t>(src[head * 128 + half * 64 + lane]));
+                values[half * 64 + lane] = value;
                 partial[half][lane] = value * value;
             }
             for (int width = 64; width > 1; width /= 2) {
@@ -2085,7 +2091,7 @@ __tf__ __aicore__ inline void postprocess(
         float inv = 1.0f / std::sqrt(square / 128.0f + 1.0e-6f);
         for (int lane = 0; lane < 128; ++lane)
             values[lane] = static_cast<float>(static_cast<bfloat16_t>(
-                static_cast<float>(src[head * 128 + lane]) * inv * static_cast<float>(gamma[lane])));
+                values[lane] * inv * static_cast<float>(gamma[lane])));
         for (int pair = 0; pair < 32; ++pair) {
             float even = values[64 + pair * 2];
             float odd = values[65 + pair * 2];
@@ -2128,10 +2134,21 @@ __tf__ __aicore__ inline void postprocess(
         for (uint16_t head = 0; head < rows; ++head) {
             RegTensor<bfloat16_t> source_bf;
             RegTensor<float> source0, source1, square0, square1, inverse, one;
-            vlds(source_bf, src, head * 128, UNPK_B16);
-            vcvt(source0, source_bf, full, PART_EVEN);
-            vlds(source_bf, src, head * 128 + 64, UNPK_B16);
-            vcvt(source1, source_bf, full, PART_EVEN);
+            // Dual-destination Fixpipe hands Decode FP32 rows. Keep the
+            // projection's BF16 rounding boundary before the RMS reduction.
+            if constexpr (std::is_same_v<Input, float>) {
+                vlds(source0, src, head * 128, NORM);
+                vlds(source1, src, head * 128 + 64, NORM);
+                vcvt(source_bf, source0, full, ROUND_R, RS_DISABLE, PART_EVEN);
+                vcvt(source0, source_bf, full, PART_EVEN);
+                vcvt(source_bf, source1, full, ROUND_R, RS_DISABLE, PART_EVEN);
+                vcvt(source1, source_bf, full, PART_EVEN);
+            } else {
+                vlds(source_bf, src, head * 128, UNPK_B16);
+                vcvt(source0, source_bf, full, PART_EVEN);
+                vlds(source_bf, src, head * 128 + 64, UNPK_B16);
+                vcvt(source1, source_bf, full, PART_EVEN);
+            }
             vmul(square0, source0, source0, full, MODE_ZEROING);
             vmul(square1, source1, source1, full, MODE_ZEROING);
             vcadd(square0, square0, full, MODE_ZEROING);
@@ -2355,6 +2372,9 @@ __aicore__ inline void flush_rows(__gm__ int64_t* args, int rows, Vec<int64_t, 8
 
 }  // namespace
 
+#if defined(INDEXER_C1A_KEY) || defined(INDEXER_C2A_KEY)
+#include "compressed_key.hpp"
+#else
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
 #if defined(__DAV_CUBE__)
     asc_init();
@@ -2436,6 +2456,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     pipe_barrier(PIPE_ALL);
 #endif
 }
+#endif
 #endif
 
 // DeepSelect BF16 Top-K for both token and candidate block scores.

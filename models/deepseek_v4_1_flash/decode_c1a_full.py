@@ -19,7 +19,7 @@ from qkv_proj_rope import (
     DECODE_ROPE_ROWS_DYN, INDEX_QUERY_WIDTH, NATIVE_INDEXED_WEIGHT_BYTES,
     decode_qkv_fixture_names, prepare_decode_qkv_specs, indexed_qkv_proj,
 )
-from decode_indexer import index_k_publish, prepare_dense_decode, score_dense_native
+from decode_indexer import prepare_dense_decode, score_dense_native
 from lightning_indexer import index_projection
 from flashmla import decode_mla
 from o_proj import o_proj
@@ -32,7 +32,7 @@ from config import (
     ORI_BLOCKS_DYN, TABLE_DYN, T_DYN, WINDOW_CACHE_BYTES, COMPRESSED_CACHE_BYTES,
 )
 from compressor import (
-    C1A_PROJ_K_TILE, C1A_PROJ_M_GROUP, C1A_PROJ_M_TILE, PROJ_NARROW_N, c1a_compressor_project, c1a_compressor_publish,
+    C1A_PROJ_K_TILE, C1A_PROJ_M_GROUP, C1A_PROJ_M_TILE, PROJ_NARROW_N, c1a_compressor_project, c1a_index_key,
 )
 
 # model config
@@ -114,24 +114,13 @@ def decode_c1a_full(
         m_tile=C1A_PROJ_M_TILE, n_tile=PROJ_NARROW_N, k_tile=C1A_PROJ_K_TILE,
         m_group=C1A_PROJ_M_GROUP, weight_cache=pl.CachePolicy.NOT_ALLOC_KEEP,
     )
-    latent = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    c1a_compressor_publish(
-        projected, compressor_norm_weight, latent, qkv_rope_table, qkv_rope_table,
-        compressed_slots, compressed_cache,
-        num_tokens,
-        positions=qkv_positions,
-    )
-    projected_key_storage = pl.create_tensor([tokens, INDEX_DIM], dtype=pl.BF16)
-    projected_key = projected_key_storage[:max_token, :]
-    index_projection(latent, index_wk, projected_key, num_tokens)
     # Share the flat cache view between publication and scoring.
     page_rows = pl.tensor.dim(index_cache, 1)
     cache_bytes = pl.tensor.dim(index_cache, 0) * page_rows * pl.tensor.dim(index_cache, 3)
     index_cache_view = pl.reshape(index_cache, [cache_bytes])
-    index_k_publish(
-        projected_key, index_norm_weight, qkv_rope_table, qkv_positions,
-        compressed_slots, index_cache_view, num_tokens, page_rows,
-        index_scales=index_scales, pair_start=0,
+    c1a_index_key(
+        projected, compressor_norm_weight, index_wk, index_norm_weight, qkv_rope_table, qkv_positions,
+        compressed_slots, compressed_cache, index_cache_view, index_scales, num_tokens,
     )
     score_table_view = pl.reshape(
         index_block_table, [pl.tensor.dim(index_block_table, 0) * pl.tensor.dim(index_block_table, 1)],
