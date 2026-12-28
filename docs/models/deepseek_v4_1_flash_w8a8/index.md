@@ -139,3 +139,21 @@ to replay a four-request TP1 Decode capture in the golden harness format.
 The LM head checks greedy sampling against Torch, including ties across
 vocabulary chunks. To validate the full distributed LM head, pass all 16
 allocated device IDs as a comma-separated list to `lm_head.py -d`.
+
+
+### A3 numerical CI
+
+The ordinary A3 device job runs the following entries with the allocated IDs
+passed via `-d`. The collective cases each use one TP2 group.
+
+| Entry | Devices | Reference check |
+| --- | ---: | --- |
+| `decode_moe.py` | 1 | TP1 RMSNorm, BF16 rounding, top-k expert IDs and routing weights before EP dispatch |
+| `prefill_cp_allgather.py` | 2 | Contiguous shards on both ranks, including a partially filled tile and zero padding |
+| `prefill_c2a_reuse.py` | 2 | Standalone compressed row selection, attention, residual, window bytes and scales |
+
+Decode MoE defaults to device 0 for manual runs. Use `--compile-only` for graph
+generation or `--prepare` for binaries. Neither mode validates device results.
+Distributed execution requires all 16 allocated IDs. The standalone C2A reuse
+entry takes one TP group, with inputs before writable buffers and returns in
+buffer order. The full Prefill graph uses a separate attention path.
