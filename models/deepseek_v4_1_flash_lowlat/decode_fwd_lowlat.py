@@ -122,6 +122,7 @@ from .markov import VOCAB_TILE as MARKOV_VOCAB_TILE
 from .quant import unpack_quantized_cache
 from .rope_tables import ROPE_ROWS_DYN, prepare_forward_rope_tables
 from .sample import (
+    ACCEPT_STREAM,
     PROPOSAL_STREAM,
     SAMPLED_IDS_PAD,
     dspark_rejection_sample,
@@ -410,7 +411,7 @@ def decode_fwd_rank(
         wq_a_scale, wq_b_scale, wkv_scale, wo_b_scale,
         index_wq_b_scale, routed_w13_scale, routed_w2_scale,
         shared_w1_scale, shared_w2_scale, shared_w3_scale,
-        defer_final_mesh=FUSE_FINAL_TARGET_MESH_TP8,
+        defer_final_mesh=FUSE_FINAL_TARGET_MESH_TP8, sort_attention_indices=not latency_replay,
         target_ids=target_ids, embedding_weight=target_embedding_weight,
     )
     if GREEDY_DECODE:
@@ -1030,14 +1031,17 @@ def verify_decode_state_outputs(outputs, active_requests=1, start_pos=2, *, gree
     drafts = outputs["draft_ids"][:, :active_requests]
     accepted = outputs["accepted_counts"][:, :active_requests]
     confidences = outputs["confidences"][:, :active_requests]
+    # The batch-one stochastic fixture starts with a one-hot EOS proposal.
+    # Predict retirement from the draw independently of the device validity bit.
+    terminal = not greedy and not latency_replay and golden_uniform(0, start_pos, ACCEPT_STREAM) < 1 / VOCAB
     checks = (
-        ("committed", outputs["committed"][:, :active_requests] == 1),
-        ("draft count", meta[..., state_ops.STATE_DRAFT_COUNT] == DSPARK_QUERY_WIDTH),
+        ("valid", meta[..., state_ops.STATE_VALID] == int(not terminal)),
+        ("committed", outputs["committed"][:, :active_requests] == int(not terminal)),
+        ("draft count", meta[..., state_ops.STATE_DRAFT_COUNT] == (0 if terminal else DSPARK_QUERY_WIDTH)),
         ("accepted count", (accepted >= 1) & (accepted <= ROWS)),
         ("anchor", meta[..., state_ops.STATE_ANCHOR] == start_pos + accepted),
         ("committed position", meta[..., state_ops.STATE_COMMITTED] == start_pos + accepted),
         ("saved anchor token", tokens[..., 0] == outputs["last_sampled"][:, :active_requests]),
-        ("saved draft tokens", tokens[..., 1:1 + DSPARK_QUERY_WIDTH] == drafts),
         ("draft token range", (drafts >= 0) & (drafts < VOCAB)),
         ("draft confidences", (confidences >= 0) & (confidences <= 1)),
     )
@@ -1045,6 +1049,18 @@ def verify_decode_state_outputs(outputs, active_requests=1, start_pos=2, *, gree
         if not valid.all():
             raise ValueError(f"decode smoke failed for {field} at {valid.logical_not().nonzero().tolist()}")
     probs = meta[..., state_ops.STATE_PROPOSAL_START:].view(torch.float32).unflatten(-1, (DSPARK_QUERY_WIDTH, VOCAB))
+    if terminal:
+        verify_accepted_tokens(outputs, active_requests)
+        torch.testing.assert_close(accepted, torch.ones_like(accepted), rtol=0, atol=0)
+        torch.testing.assert_close(tokens[..., 0], torch.full_like(tokens[..., 0], FLASH.eos_token_id), rtol=0, atol=0)
+        # A retired slot retains its initial proposals. Markov must not overwrite them.
+        initial = torch.zeros_like(tokens[..., 1:])
+        initial[..., 0] = FLASH.eos_token_id
+        torch.testing.assert_close(tokens[..., 1:], initial, rtol=0, atol=0)
+        expected = torch.zeros_like(probs).scatter_(-1, initial.unsqueeze(-1), 1.0)
+        torch.testing.assert_close(probs, expected, rtol=0, atol=0)
+    elif not (tokens[..., 1:1 + DSPARK_QUERY_WIDTH] == drafts).all():
+        raise ValueError("decode smoke failed for saved draft tokens")
     if latency_replay:
         torch.testing.assert_close(accepted, torch.full_like(accepted, REPLAY_TOKENS), rtol=0, atol=0)
         ids = outputs["accepted_ids"][:, :active_requests, :REPLAY_TOKENS]
@@ -1068,7 +1084,7 @@ def verify_decode_state_outputs(outputs, active_requests=1, start_pos=2, *, gree
                 raise ValueError("Greedy proposals are missing the point-mass state tag")
             probs = expected
         torch.testing.assert_close(probs, expected, rtol=0, atol=0)
-    else:
+    elif not terminal:
         # The zero-weight fixture emits uniform proposals, replacing the initial one-hot distributions.
         torch.testing.assert_close(probs, torch.full_like(probs, 1 / VOCAB), rtol=1e-4, atol=0,
                                    msg="Stored proposals differ from the expected uniform smoke distribution")
@@ -1090,7 +1106,7 @@ def verify_decode_state_outputs(outputs, active_requests=1, start_pos=2, *, gree
     check_replicated("confidences", confidences, rtol=1e-4, atol=1e-6)
     check_replicated("stored proposals", probs, rtol=1e-4, atol=1e-6)
 
-    if greedy:
+    if greedy or terminal:
         return
 
     # With uniform proposals the FP32 threshold directly indexes the vocabulary.

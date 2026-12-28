@@ -95,6 +95,8 @@ For TP8 greedy generation, compile with `--tp 8 --routed-layout nz --spec-tokens
 
 Verification stops at the first rejection, the bonus sample, or the first target EOS (ID 1 for the 1017 checkpoint). The accepted count includes that boundary token. Engram history includes the old anchor and verified drafts preceding the boundary. On EOS the slot becomes inactive, the draft count is zero and no new proposals are committed. Stop dispatching the request and initialize a new generation before reusing its slot.
 
+For verified TP8 NZ decode, the full C2A and C1A indexers sort selected rows by logical position before mapping them to physical cache pages. This matches the standard decode path. Changing the order can move the same keys between attention partitions and change the rounded projection. Fixed-five replay retains the original scan order.
+
 The CLI option `--lowlat-fixed-five` explicitly selects latency replay. Python benchmarks must pass `latency_replay=True` at compile time. Replay advances by up to four unchecked stored proposals plus the target sample at the boundary, even across a rejection or EOS. Do not use replay output for text generation or token accuracy. Compile separate artifacts and initialize fresh state for each mode. Loading a runtime directory reuses its compiled policy.
 
 ## Entry points

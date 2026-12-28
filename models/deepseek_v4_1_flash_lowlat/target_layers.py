@@ -542,6 +542,7 @@ def decode_encoder(
     pair_workspace: pl.Tensor = None,
     target_ids: pl.Tensor[[T_PAD], pl.INT64] = None,
     embedding_weight: pl.Tensor = None,
+    sort_attention_indices: pl.constexpr = True,
 ) -> tuple[
     pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
     pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
@@ -790,6 +791,7 @@ def decode_encoder(
                         2 + 2 * layer, attn_collapsed, attn_sq, False, moe_collapsed, moe_sq,
                         skip_mesh=FUSE_ATTN_MESH_MOE, out_partial=attn_partial,
                         out_post_mix=attn_post_mix, out_residual_mix=attn_residual_mix,
+                        sort_attention_indices=sort_attention_indices,
                         fuse_source=FUSE_SOURCE_FULL, fuse_moe_mesh=False,
                         moe_hc_mix=moe_hc_mix, attn_hc_mix=attn_hc_mix,
                         precomputed_metadata=c2a_metadata, has_precomputed_metadata=True, rope_cs=token_rope_cs,
@@ -811,6 +813,7 @@ def decode_encoder(
                         2 + 2 * layer, attn_collapsed, attn_sq, True, moe_collapsed, moe_sq,
                         skip_mesh=FUSE_ATTN_MESH_MOE, out_partial=attn_partial,
                         out_post_mix=attn_post_mix, out_residual_mix=attn_residual_mix,
+                        sort_attention_indices=sort_attention_indices,
                         fuse_source=FUSE_SOURCE_FULL, fuse_moe_mesh=FUSE_SOURCE_FULL,
                         moe_hc_mix=moe_hc_mix, attn_hc_mix=attn_hc_mix,
                         precomputed_metadata=c2a_metadata, has_precomputed_metadata=True, rope_cs=token_rope_cs,
@@ -970,6 +973,7 @@ def decode_decoder(
     defer_final_mesh: pl.constexpr = False,
     token_rope_cs: pl.Tensor[[2 * DECODE_INPUT_MAX_TOKENS, ROPE_DIM // 2], pl.FP32] = None,
     pair_workspace: pl.Tensor = None,
+    sort_attention_indices: pl.constexpr = True,
 ):
     x_hc.bind_dynamic(0, T_DYN)
     pre_mix.bind_dynamic(0, T_DYN)
@@ -1091,6 +1095,7 @@ def decode_decoder(
                     out_post_mix=attn_post_mix, out_residual_mix=attn_residual_mix,
                     fuse_source=FUSE_SOURCE_FULL, fuse_moe_mesh=FUSE_SOURCE_FULL,
                     moe_hc_mix=moe_hc_mix, attn_hc_mix=attn_hc_mix,
+                    sort_attention_indices=sort_attention_indices,
                     precomputed_metadata=precomputed_c1a_metadata,
                     has_precomputed_metadata=has_precomputed_c1a_metadata,
                     rope_cs=token_rope_cs,
@@ -1331,6 +1336,7 @@ def decode_fwd(
     defer_final_mesh: pl.constexpr = False,
     target_ids: pl.Tensor[[T_PAD], pl.INT64] = None,
     embedding_weight: pl.Tensor = None,
+    sort_attention_indices: pl.constexpr = True,
 ):
     """Run the decode backbone and retain final HC state in the input buffers."""
     engram_ids.bind_dynamic(0, ENGRAM_LOOKUPS_DYN)
@@ -1391,6 +1397,7 @@ def decode_fwd(
         c1a_compressed_lens=c1a_compressed_lens,
         c1a_capacity=c1a_capacity,
         fuse_c1a_lens=True, target_ids=target_ids, embedding_weight=embedding_weight,
+        sort_attention_indices=sort_attention_indices,
         token_rope_cs=compressed_token_rope_cs, pair_workspace=pair_workspace,
     )
     result, final_res, final_partial, final_hc_mix = decode_decoder(
@@ -1432,6 +1439,7 @@ def decode_fwd(
         precomputed_c1a_metadata=c1a_metadata,
         has_precomputed_c1a_metadata=True,
         defer_final_mesh=defer_final_mesh,
+        sort_attention_indices=sort_attention_indices,
         token_rope_cs=compressed_token_rope_cs, pair_workspace=pair_workspace,
     )
     return result, encoder_pre_mix, final_res, final_partial, final_hc_mix

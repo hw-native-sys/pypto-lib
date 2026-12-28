@@ -646,6 +646,38 @@ def test_decode_publication():
         verify_decode_state_outputs(outputs)
 
 
+def test_decode_terminal_publication():
+    """A verified EOS retires the fixture without publishing another draft."""
+    import pytest
+
+    from . import decode_metadata as state
+    from .decode_fwd_lowlat import build_tensor_specs, verify_decode_state_outputs
+
+    start = 18965
+    specs = {s.name: s for s in build_tensor_specs(start_pos=start, greedy=False)}
+    names = ("state_meta", "state_tokens", "accepted_counts", "accepted_ids", "active_widths",
+             "target_sampled_ids", "last_sampled", "committed", "draft_ids", "confidences")
+    outputs = {name: specs[name].create_tensor() for name in names}
+    meta = outputs["state_meta"]
+    meta[..., state.STATE_VALID] = 0
+    meta[..., state.STATE_DRAFT_COUNT] = 0
+    meta[..., state.STATE_ANCHOR] = meta[..., state.STATE_COMMITTED] = start + 1
+    outputs["active_widths"].fill_(ROWS)
+    outputs["target_sampled_ids"][:, 0, :2] = torch.tensor([FLASH.eos_token_id, 1])
+    outputs["accepted_counts"].fill_(1)
+    outputs["accepted_ids"][..., 0] = FLASH.eos_token_id
+    outputs["last_sampled"].fill_(FLASH.eos_token_id)
+    outputs["state_tokens"][..., 0] = FLASH.eos_token_id
+    verify_decode_state_outputs(outputs, start_pos=start)
+    outputs["committed"][0, 0] = 1
+    with pytest.raises(ValueError, match="committed"):
+        verify_decode_state_outputs(outputs, start_pos=start)
+    outputs["committed"].zero_()
+    meta[..., state.STATE_PROPOSAL_START:] = 0
+    with pytest.raises(AssertionError):
+        verify_decode_state_outputs(outputs, start_pos=start)
+
+
 def test_window_publish_bytes():
     from .config import BLOCK_SIZE, FLASH, T_PAD, WINDOW_CACHE_BYTES
     from .qkv_proj_rope import golden_window_publish

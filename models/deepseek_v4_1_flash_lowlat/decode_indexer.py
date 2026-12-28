@@ -636,9 +636,10 @@ def deepseek_select_attention(
     physical: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
     page_rows: pl.Scalar[pl.INT64],
-    sorted_index: pl.constexpr = False,
+    sorted_index: pl.constexpr = True,
 ):
     active = pl.cast(num_tokens, pl.INT64)
+    # Serving partitions attention in logical order. Map pages only after sorting.
     native_sorted = pl.cast(sorted_index, pl.INT64)
     with pl.spmd(pl.min(pl.tensor.dim(scores, 0), 64), name_hint="qli_deepseek_attention_select") as completed:
         _deepseek_select(
@@ -681,7 +682,7 @@ def select_qli(
     pool_counts: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
     candidates: pl.constexpr = False,
-    sorted_index: pl.constexpr = False,
+    sorted_index: pl.constexpr = True,
     force_select: pl.constexpr = False,
 ):
     tokens = pl.tensor.dim(query, 0)
@@ -741,6 +742,7 @@ def decode_c2a_indexer(
     topk_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
     num_tokens: pl.Scalar[pl.INT32],
     proj_after: pl.Scalar[pl.TASK_ID],
+    sort_attention_indices: pl.constexpr = True,
 ):
     """Publish C2A keys and return the scores and scoring task ID."""
     tokens = pl.tensor.dim(latent, 0)
@@ -761,6 +763,6 @@ def decode_c2a_indexer(
         query, query_scale, raw_weights, index_cache, index_cache_scale,
         index_block_table, token_to_req_indices, compressed_lens, metadata,
         topk_indices, compressed_lens, compressed_lens,
-        num_tokens, False, False, force_select=False,
+        num_tokens, candidates=False, sorted_index=sort_attention_indices, force_select=False,
     )
     return scores, score_done

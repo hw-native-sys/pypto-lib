@@ -361,6 +361,7 @@ if __name__ == "__main__":
         scores: pl.Tensor[[16, 131328], pl.BF16], lengths: pl.Tensor[[16], pl.INT32],
         table: pl.Tensor[[1, 1026], pl.INT32], requests: pl.Tensor[[16], pl.INT32],
         out: pl.Out[pl.Tensor[[16, INDEX_TOPK], pl.INT32]], reference: pl.Out[pl.Tensor[[16, INDEX_TOPK], pl.INT32]],
+        ordered: pl.Out[pl.Tensor[[16, INDEX_TOPK], pl.INT32]],
         query: pl.Out[pl.Tensor[[16, QUERY_WIDTH], pl.BF16]],
     ):
         if HAS_OUTER_CALENDAR_HASH:
@@ -368,7 +369,8 @@ if __name__ == "__main__":
         active = pl.cast(15, pl.INT32)
         query_topk(payload, scales, weight, scale, cos, sin, scores, lengths, table, requests, 7, active, out, query)
         deepseek_select_attention(scores, lengths, table, requests, reference, active, 128, False)
-        return out, reference, query
+        deepseek_select_attention(scores, lengths, table, requests, ordered, active, 128, True)
+        return out, reference, ordered, query
 
     parser = argparse.ArgumentParser()
     parser.add_argument("-p", "--platform", choices=("a5",), default="a5")
@@ -398,6 +400,16 @@ if __name__ == "__main__":
         raise SystemExit(result.error or 1)
     if not args.compile_only:
         torch.testing.assert_close(result.tensors["out"], result.tensors["reference"], rtol=0, atol=0)
+        # Undo the page permutation before sorting. Sorting physical slots would
+        # reverse the page order on this table and change attention partitions.
+        expected_ids = result.tensors["reference"].clone()
+        inverse = table[0].argsort()
+        for row in expected_ids:
+            live = row >= 0
+            slots = row[live]
+            logical = inverse[slots // BLOCK_SIZE] * BLOCK_SIZE + slots % BLOCK_SIZE
+            row[live] = slots[logical.argsort()]
+        torch.testing.assert_close(result.tensors["ordered"], expected_ids, rtol=0, atol=0)
         actual = result.tensors["query"][:15].reshape(15, LOCAL_H, HEAD_DIM)
         expected = torch.full_like(actual, Q_LORA)
         expected[:, :, -ROPE_DIM::2] = -Q_LORA
