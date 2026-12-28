@@ -461,6 +461,12 @@ def _mla_cube(
     left1 = pl.tile.create([LOCAL_H, 128], pl.BF16, target_memory=pl.Mem.Left)
     left2 = pl.tile.create([LOCAL_H, 128], pl.BF16, target_memory=pl.Mem.Left)
     left3 = pl.tile.create([LOCAL_H, 128], pl.BF16, target_memory=pl.Mem.Left)
+    # Hold two Q slots. The previous row's MTE1->MTE2 handoff retires
+    # the slot we refill here before its next use two rows later.
+    if first < last:
+        _qfirst = pl.tile.gather_row(query_ring, qrows, [0, 0], [first * LOCAL_H, 0], [LOCAL_H, HEAD_DIM - 64],
+                                     cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
+        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0)
     # Explicit synchronization covers the complete AIC loop. The MTE1/M
     # events are indexed by the physical 16 KiB K/V fragments. FIX uses
     # event 0 for QK and event 1 for partial and final PV writebacks.
@@ -473,15 +479,18 @@ def _mla_cube(
         # tails into disjoint rows of the same NZ slot before its last extract.
         slot = ((token - first) // step) & 1
         qbase = slot * HEAD_DIM
-        query = pl.tile.gather_row(query_ring, qrows, [0, qbase], [token * LOCAL_H, 0], [LOCAL_H, HEAD_DIM - 64],
-                                   cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
-        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0)
+        query = query_ring
         acc = pl.tile.create([LOCAL_H, HEAD_DIM], dtype=pl.FP32, target_memory=pl.Mem.Acc)
         epoch = (token - first) // step
         stamp = pl.cast(3 << ((epoch & 7) * 2), pl.INT32)
         control_row = pl.tile.get_block_idx() * 2 + ((epoch >> 3) & 1)
         if packed:
             pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0)
+            if token + step < last:
+                _qnext = pl.tile.gather_row(query_ring, qrows, [0, HEAD_DIM - qbase],
+                                            [(token + step) * LOCAL_H, 0], [LOCAL_H, HEAD_DIM - 64],
+                                            cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
+                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0)
             # Decode has either ten panels or the two sliding-window panels.
             # Keep a one-panel QK lead. Each TPOP and TFREE must use the same
             # SSA value, so the overlapping KV lifetimes are spelled out here.
@@ -585,6 +594,11 @@ def _mla_cube(
                         base + 3, current, panels, direct_window, direct_end, direct_base, has_next, packed,
                         left3, left0, left1, left2,
                     )
+            if token + step < last:
+                _qnext = pl.tile.gather_row(query_ring, qrows, [0, HEAD_DIM - qbase],
+                                            [(token + step) * LOCAL_H, 0], [LOCAL_H, HEAD_DIM - 64],
+                                            cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
+                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0)
             pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 4)
             pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 4)
             output = _cube_pv(pv_box, acc, kv_ring, current * KEY_TILE, KV_SLOTS * KEY_TILE, flags, stamp, control_row, panels - 1, 128, left0)
