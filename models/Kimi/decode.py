@@ -22,7 +22,7 @@ import torch
 import torch.nn.functional as F
 
 from golden import validate_golden
-from models.Kimi.config import DIM, HEADS, P, TP, WIDTH
+from models.Kimi.config import DIM, HEADS, MAX_REQUESTS_PER_RANK, P, TP, WIDTH
 from models.Kimi.utils import (
     Kernels,
     Weights,
@@ -33,7 +33,6 @@ from models.Kimi.utils import (
     validation_library,
 )
 
-MAX_REQUESTS_PER_RANK = 32
 STEPS = 1 + 7  # Current token and DSpark's next_n=7 proposals.
 NORM_EPS = 1e-6  # Default in the main model configuration.
 BF = torch.bfloat16
@@ -98,6 +97,7 @@ def verify(
     for t in (indices, conv_accepted):
         check(t, (batch,), torch.int32, device)
     check_weights(w, device)
+    norm_eps = ct.c_float(norm_eps).value
     if not -5 <= lower_bound <= 0 or not 0 < norm_eps < float("inf"):
         raise ValueError("Invalid decay lower bound or normalization epsilon")
     out = torch.empty_like(x)
@@ -210,9 +210,11 @@ def validate(kernels, case):
     )
     validate_golden({"checkpoint": state}, {"checkpoint": case["state"]}, atol=0, rtol=0)
     validate_golden({"out": out}, {"out": case["out"]}, atol=5e-5, rtol=0.005)
+    expected = Replay(*case["records"])
+    validate_golden({"u": replay.u.cpu().float()}, {"u": expected.u.float()}, atol=1e-5, rtol=0.005)
     validate_golden(
-        {"conv": pool, **replay._asdict()},
-        {"conv": case["cache"], **Replay(*case["records"])._asdict()},
+        {"conv": pool, "k": replay.k, "decay": replay.decay},
+        {"conv": case["cache"], "k": expected.k, "decay": expected.decay},
         atol=0.005,
         rtol=0.005,
     )
@@ -238,7 +240,7 @@ if __name__ == "__main__":
         parser.error("--save-data and --golden-data are mutually exclusive")
     if args.golden_data and (args.scenario or args.norm_eps is not None):
         parser.error("--scenario and --norm-eps select generated data only")
-    if args.norm_eps is not None and not 0 < args.norm_eps < float("inf"):
+    if args.norm_eps is not None and not 0 < ct.c_float(args.norm_eps).value < float("inf"):
         parser.error("Expected a positive finite --norm-eps")
 
     def generate():
