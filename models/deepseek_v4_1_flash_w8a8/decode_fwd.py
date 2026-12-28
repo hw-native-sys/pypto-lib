@@ -116,7 +116,7 @@ FWD_INDEX_BLOCKS_DYN = pl.dynamic("V41_FWD_INDEX_BLOCKS_DYN")
 FWD_STATE_BLOCKS_DYN = pl.dynamic("V41_FWD_STATE_BLOCKS_DYN")
 FWD_C2A_TABLE_DYN = pl.dynamic("V41_FWD_C2A_TABLE_DYN")
 FWD_C1A_TABLE_DYN = pl.dynamic("V41_FWD_C1A_TABLE_DYN")
-TWO_ROWS_INITIAL = int(TP_SIZE == 1 or TP_SIZE == 2 or PACKED_ROUTED_WEIGHTS)
+TWO_ROWS_INITIAL = int(TP_SIZE == 1 or TP_SIZE == 2 or TP_SIZE == 4 or PACKED_ROUTED_WEIGHTS)
 
 
 @pl.jit.inline
@@ -135,7 +135,7 @@ def _moe_source_mask(moe_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32]):
             source_count = source_count + active
             max_prefix = pl.max(max_prefix, prefix)
             all_two_rows = all_two_rows * pl.cast(prefix == 2, pl.INDEX)
-        elif TP_SIZE == 2:
+        elif TP_SIZE == 2 or TP_SIZE == 4:
             all_two_rows = all_two_rows * pl.cast(prefix == 2 * TP_SIZE, pl.INDEX)
         elif PACKED_ROUTED_WEIGHTS:
             all_two_rows = all_two_rows * pl.cast(prefix == 2 * TP_SIZE, pl.INDEX)
