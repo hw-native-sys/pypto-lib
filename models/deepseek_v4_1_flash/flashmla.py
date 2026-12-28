@@ -1252,19 +1252,8 @@ def _online_softmax(
             rescale = pl.reg.compares(increase, RESCALE_THRESHOLD, heads, predicate="gt")
             reference = pl.reg.select(rescale, running, prev_ref)
             alpha = pl.reg.exp(pl.reg.muls(pl.reg.sub(prev_ref, reference, heads), SOFTMAX_SCALE, heads), heads)
-            pl.reg.mem_bar("VLD_VST")
-        _maximum = pl.reg.store(state, 0, running, heads)
-        _scale = pl.reg.store(state, HEAD_TILE, reference, heads)
         # Scale once per head, preserving the original FP32 multiplication order.
         scaled = pl.reg.muls(reference, SOFTMAX_SCALE, heads)
-        if not first_panel:
-            _previous = pl.reg.store(state, PREV_ALPHA, old_alpha, heads)
-            _alpha = pl.reg.store(state, 2 * HEAD_TILE, alpha, heads)
-            one = pl.reg.broadcast(increment, lanes=64, dtype=pl.INT32)
-            zero = pl.reg.broadcast(0, lanes=64, dtype=pl.INT32)
-            flag = pl.reg.interpret_cast(pl.reg.select(rescale, one, zero), dtype=pl.FP32)
-            _flag = pl.reg.store(state, FLAG_OFFSET, flag, heads)
-
         # Carry eight FP32 sums per head across the four column groups.
         # Add the even/odd pair first to preserve the native rounding order.
         row_idx = pl.reg.shift_rights(lanes, 3, cols)
@@ -1296,6 +1285,17 @@ def _online_softmax(
         else:
             corr3 = pl.reg.gather_lanes(alpha, row3)
             sum3 = pl.reg.mul(pl.reg.load(state, SUM_BASE + 192, lanes=64), corr3, cols)
+        pl.reg.mem_bar("VLD_VST")
+        _maximum = pl.reg.store(state, 0, running, heads)
+        _scale = pl.reg.store(state, HEAD_TILE, reference, heads)
+        if not first_panel:
+            _previous = pl.reg.store(state, PREV_ALPHA, old_alpha, heads)
+            _alpha = pl.reg.store(state, 2 * HEAD_TILE, alpha, heads)
+            one = pl.reg.broadcast(increment, lanes=64, dtype=pl.INT32)
+            zero = pl.reg.broadcast(0, lanes=64, dtype=pl.INT32)
+            flag = pl.reg.interpret_cast(pl.reg.select(rescale, one, zero), dtype=pl.FP32)
+            _flag = pl.reg.store(state, FLAG_OFFSET, flag, heads)
+
         for cg in pl.hardware_loop(4):
             if visible:
                 live0 = cols
@@ -1348,7 +1348,6 @@ def _online_softmax(
             bf1_3 = pl.reg.convert(z1_3, dtype=pl.BF16, rounding="R", saturate=False)
             _lo3 = pl.reg.store(probabilities, cg * 512 + 384, bf0_3)
             _hi3 = pl.reg.store(probabilities, cg * 512 + 448, bf1_3)
-        pl.reg.mem_bar("VLD_VST")
         _sum0 = pl.reg.store(state, SUM_BASE + 0, sum0)
         _sum1 = pl.reg.store(state, SUM_BASE + 64, sum1)
         _sum2 = pl.reg.store(state, SUM_BASE + 128, sum2)
