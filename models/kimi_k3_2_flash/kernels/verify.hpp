@@ -15,6 +15,18 @@
 #include "recurrent.hpp"
 #endif
 
+#ifdef __DAV_CUBE__
+template <int Heads, int Rows>
+__aicore__ inline void project_value(__gm__ uint8_t *x, __gm__ uint8_t *xs, __gm__ uint8_t *wv,
+                                     __gm__ uint8_t *wvs, __gm__ float *raw, int rows, int job) {
+    constexpr int P = Heads * DV;
+    int row = job / Heads * Rows, n = job % Heads * DV;
+    int height = Heads == 64 && rows - row < Rows ? rows - row : Rows;
+    project<Hidden, DV, Rows>(x + row * Hidden, xs + row * (Hidden / 32), wv + n * 32, wvs + n * (Hidden / 32),
+                              raw + row * 2 * P + P + n, P, 2 * P, height);
+}
+#endif
+
 // The caller supplies physical NZ matrices, ND exponent planes and
 // independently strided PA pools. All offsets below are in elements.
 template <int Heads, int S>
@@ -44,8 +56,14 @@ __aicore__ inline void compute_verify(Grid grid, __gm__ BF *c,
     auto ys = y + rows * P;
     int lane = grid.id, workers = grid.workers;
 #ifdef __DAV_CUBE__
-    for (int job = lane; job < row_tiles * 8; job += workers) {
-        int row = job / 8 * Rows, n = job % 8 * 128;
+    // C uses eight strips per panel. On TP8 S4, a final pair of
+    // panels leaves half the full grid free to start V in parallel.
+    int early = 0;
+    if constexpr (Heads == 8 && S == 4)
+        early = workers == 32 && row_tiles % 4 == 2 ? 16 : 0;
+    int strip = lane;
+    for (; strip < row_tiles * 8; strip += workers) {
+        int row = strip / 8 * Rows, n = strip % 8 * 128;
         int height = Heads == 64 && rows - row < Rows ? rows - row : Rows;
         auto in = x + row * Hidden;
         auto sf = xs + row * (Hidden / 32);
@@ -56,17 +74,17 @@ __aicore__ inline void compute_verify(Grid grid, __gm__ BF *c,
             project<Hidden, 128, Rows>(in, sf, wc + n * 32, wcs + n * (Hidden / 32), raw + row * 2 * P + n, Latent,
                                        2 * P, height);
     }
+    strip -= row_tiles * 8;
+    if (strip < early)
+        project_value<Heads, Rows>(x, xs, wv, wvs, raw, rows, strip);
 #endif
     barrier();
-    // V depends only on the external activation. Project it while the
-    // Vector workers normalize and quantize the latent for Q/K and gate.
+    // TP1 starts only its first V panel during normalization. TP8
+    // finishes all the V strips that did not run alongside C.
 #ifdef __DAV_CUBE__
-    for (int job = lane; job < row_tiles * Heads; job += workers) {
-        int row = job / Heads * Rows, n = job % Heads * DV;
-        int height = Heads == 64 && rows - row < Rows ? rows - row : Rows;
-        project<Hidden, DV, Rows>(x + row * Hidden, xs + row * (Hidden / 32), wv + n * 32, wvs + n * (Hidden / 32),
-                                  raw + row * 2 * P + P + n, P, 2 * P, height);
-    }
+    int initial = Heads == 64 ? Heads : row_tiles * Heads;
+    for (int task = lane + early; task < initial; task += workers)
+        project_value<Heads, Rows>(x, xs, wv, wvs, raw, rows, task);
 #elif defined(__DAV_VEC__)
     normalize_latent(grid, raw, 2 * P, c, gain, z, zs, rows, eps);
 #endif
@@ -79,6 +97,14 @@ __aicore__ inline void compute_verify(Grid grid, __gm__ BF *c,
     for (int stage = 0; stage < waves + 2; ++stage) {
         barrier();
 #ifdef __DAV_CUBE__
+        // Each following TP1 V panel overlaps the scan of the previous
+        // panel. The next stage barrier publishes V and Q/K together.
+        if constexpr (Heads == 64) {
+            if (stage > 0 && stage < row_tiles) {
+                for (int t = lane; t < Heads; t += workers)
+                    project_value<Heads, Rows>(x, xs, wv, wvs, raw, rows, stage * Heads + t);
+            }
+        }
         // TP8 uses 8 Q/K, 7 gate and 1 auxiliary job per panel. TP1
         // splits the 4096-channel decay expansion across 4 workers.
         constexpr int Parts = Heads == 64 ? 4 : 1;
