@@ -261,7 +261,8 @@ _options = _parser.parse_known_args()[0]
 
 DECODE_BATCH = 1
 # The CLI replay flag selects a width. Only the benchmark entry opts into forced acceptance.
-REPLAY_TOKENS = 5
+REPLAY_DRAFTS = 5
+REPLAY_TOKENS = REPLAY_DRAFTS + 1
 if _options.lowlat_fixed_five and _options.spec_tokens == 5:
     _parser.error("--lowlat-fixed-five requires seven proposals")
 DSPARK_SPEC_TOKENS = 7 if _options.lowlat_fixed_five else (_options.spec_tokens or 5)

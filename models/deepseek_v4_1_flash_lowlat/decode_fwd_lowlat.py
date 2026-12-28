@@ -1066,7 +1066,9 @@ def verify_decode_state_outputs(outputs, active_requests=1, start_pos=2, *, gree
         ids = outputs["accepted_ids"][:, :active_requests, :REPLAY_TOKENS]
         expected_ids = torch.zeros_like(ids)
         expected_ids[..., 1 if greedy else 0] = 1
-        expected_ids[..., -1] = outputs["last_sampled"][:, :active_requests]
+        boundary = outputs["target_sampled_ids"][:, REPLAY_TOKENS - 1:active_requests * ROWS:ROWS, 0]
+        expected_ids[..., -1] = boundary
+        torch.testing.assert_close(outputs["last_sampled"][:, :active_requests], boundary, check_dtype=False, rtol=0, atol=0)
         torch.testing.assert_close(ids, expected_ids, rtol=0, atol=0)
     if greedy:
         if not latency_replay:
@@ -1127,7 +1129,7 @@ if __name__ == "__main__":
     parser.add_argument("--start-pos", type=int, default=2, help="committed prefix length in the fixture")
     parser.add_argument("--spec-tokens", type=int, choices=(5, 7), default=DSPARK_QUERY_WIDTH)
     parser.add_argument("--lowlat-fixed-five", action="store_true",
-                        help="TP8 latency replay only. Force four proposals plus one sample, ignoring rejection and EOS.")
+                        help="TP8 latency replay only. Force five of seven drafts plus one target token, ignoring rejection and EOS.")
     parser.add_argument("--routed-layout", choices=("native", "nz"), default="native")
     parser.add_argument("--fuse-qb-topk", action="store_true", help="Run Q-B and full attention TopK in one mixed kernel")
     parser.add_argument("--tp", type=int, choices=(2, 4, 8), default=TP_SIZE)
@@ -1167,7 +1169,7 @@ if __name__ == "__main__":
     decode_steps = sum(_resident_loop_sizes()) if _bench_enabled() else 1
     specs = build_tensor_specs(start_pos=args.start_pos, decode_steps=decode_steps, greedy=args.greedy)
     if args.lowlat_fixed_five:
-        print("[DSPARK] Latency replay forces unverified proposals. Its output is unsuitable for generation.")
+        print("[DSPARK] Latency replay accepts 5/7 drafts plus one target token. EOS does not stop replay.")
     verify_outputs = not args.compile_only and not _bench_enabled()
     if verify_outputs:
         inputs = {spec.name: spec for spec in specs}

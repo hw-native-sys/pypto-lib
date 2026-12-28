@@ -18,7 +18,7 @@ from .config import (
     DECODE_SEQ,
     DSPARK_DRAFT_LAYERS,
     DSPARK_QUERY_WIDTH,
-    REPLAY_TOKENS,
+    REPLAY_DRAFTS,
     MIN_DRAFT_TABLE_PAGES,
     MIN_WINDOW_TABLE_PAGES,
     FLASH,
@@ -221,7 +221,7 @@ def _accept_prefix(
 ):
     """Keep the first rejection, bonus or verified EOS as the next pending anchor."""
     if latency_replay:
-        matched = pl.cast(pl.min(count, REPLAY_TOKENS - 1), pl.INT32)
+        matched = pl.cast(pl.min(count, REPLAY_DRAFTS), pl.INT32)
     else:
         matched = pl.cast(0, pl.INT32)
         for offset in pl.range(DSPARK_QUERY_WIDTH):

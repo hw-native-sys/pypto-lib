@@ -470,7 +470,7 @@ def _check_acceptance(run, replay):
     proposals = [101 + i for i in range(width)]
     for pos in (16384, 131072):
         for case in ("initial", "reject", "first_eos", "matched_eos", "rejected_eos", "correction_eos", "bonus_eos",
-                     "full", "short", "stale", "limit"):
+                     "full", "short", "replay_boundary", "replay_boundary_eos", "stale", "limit"):
             drafts = proposals.copy()
             target = [*drafts, 900]
             count = width
@@ -494,6 +494,10 @@ def _check_acceptance(run, replay):
                 target[-1] = eos
             elif case == "short":
                 count = 2
+            elif case == "replay_boundary":
+                target[5] = 905
+            elif case == "replay_boundary_eos":
+                target[5] = eos
             elif case == "stale":
                 generation = 8
             elif case == "limit":
@@ -517,7 +521,7 @@ def _check_acceptance(run, replay):
                 continue
 
             if replay:
-                prefix = drafts[:min(count, 4)]
+                prefix = drafts[:min(count, 5)]
                 emitted = [*prefix, target[len(prefix)]]
             else:
                 emitted = []
@@ -584,6 +588,8 @@ def _check_greedy_stream(run, replay):
             run(decisions, slots, torch.tensor([width], dtype=torch.int32), tokens, meta, ids, summary)
             count = int(summary[0, 0])
             assert 1 <= count <= width
+            if replay:
+                assert count == (6 if step else 1)
             emitted.extend(ids[0, :count].tolist())
             assert int(tokens[0, 0]) == emitted[-1] and int(meta[0, 2]) == start + len(emitted)
             if len(emitted) >= 64:
