@@ -326,23 +326,27 @@ def project_decode_groups(
 ):
     """Assign each live row tile and group column to one worker in a single O-A launch."""
     panels = O_LORA // O_A_N_TILE
-    tiles = (num_tokens + 15) // 16 * LOCAL_O_GROUPS * panels
-    workers = pl.max(1, pl.min(tiles, pl.system.available_cluster_count()))
+    workers = pl.max(1, pl.min(LOCAL_O_GROUPS * panels, pl.system.available_cluster_count()))
     with pl.spmd(workers, name_hint="decode_o_a_groups"):
         worker = pl.tile.get_block_idx()
-        for tile in pl.range(worker, tiles, workers):
-            row = tile // (LOCAL_O_GROUPS * panels) * 16
-            group = tile // panels % LOCAL_O_GROUPS
-            column = tile % panels * O_A_N_TILE
-            rows = pl.min(16, num_tokens - row)
-            seed = pl.tile.create([16, O_A_N_TILE], dtype=pl.FP32, target_memory=pl.MemorySpace.Acc, compact=True)
-            acc = pl.set_validshape(seed, rows, O_A_N_TILE)
-            for k in pl.pipeline(0, O_GROUP_IN, K_TILE, stage=2):
-                left = pl.load(rotated, [row, group * O_GROUP_IN + k], [16, K_TILE], valid_shape=[rows, K_TILE])
-                block = pl.load(weights, [group, k, column], [1, K_TILE, O_A_N_TILE], target_memory=pl.MemorySpace.Mat)
-                right = pl.reshape(block, [K_TILE, O_A_N_TILE])
-                acc = pl.matmul_acc(acc, left, right, init_cond=(k == 0))
-            projected = pl.store(pl.set_validshape(acc, rows, O_A_N_TILE), [row, group * O_LORA + column], projected)
+        for group in pl.range(LOCAL_O_GROUPS):
+            for panel in pl.range(panels):
+                if (group * panels + panel) % workers == worker:
+                    column = panel * O_A_N_TILE
+                    seed = pl.tile.create([16, O_A_N_TILE], dtype=pl.FP32,
+                                          target_memory=pl.MemorySpace.Acc, compact=True)
+                    for row in pl.range(0, num_tokens, 16):
+                        rows = pl.min(16, num_tokens - row)
+                        acc = pl.set_validshape(seed, rows, O_A_N_TILE)
+                        for k in pl.pipeline(0, O_GROUP_IN, K_TILE, stage=2):
+                            left = pl.load(rotated, [row, group * O_GROUP_IN + k], [16, K_TILE],
+                                           valid_shape=[rows, K_TILE])
+                            block = pl.load(weights, [group, k, column], [1, K_TILE, O_A_N_TILE],
+                                            target_memory=pl.MemorySpace.Mat)
+                            right = pl.reshape(block, [K_TILE, O_A_N_TILE])
+                            acc = pl.matmul_acc(acc, left, right, init_cond=(k == 0))
+                        projected = pl.store(pl.set_validshape(acc, rows, O_A_N_TILE),
+                                             [row, group * O_LORA + column], projected)
     return projected
 
 

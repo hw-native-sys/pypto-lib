@@ -382,7 +382,7 @@ def _score_verify_rows(
                     group_scores = pl.cast(pl.cast(sums, pl.BF16, mode="rint"), pl.FP32)
                     for member in pl.unroll(group_size):
                         row = token + member
-                        reduced = pl.tile.slice(group_scores, [1, 64], [member, 0])
+                        reduced = pl.tile.extract(group_scores, member, 0, [1, 64], target_memory=pl.MemorySpace.Vec)
                         if first > skip and begin + 64 <= first:
                             pl.store(reduced, [row, begin], scores)
                         else:
