@@ -891,7 +891,7 @@ def _no_paired_experts(
 
 
 _paired_expert_return = (
-    _return_paired_experts if TP_SIZE == 1 or TP_SIZE == 2 or PACKED_ROUTED_WEIGHTS else _no_paired_experts
+    _return_paired_experts if TP_SIZE == 1 or TP_SIZE == 2 or TP_SIZE == 4 or PACKED_ROUTED_WEIGHTS else _no_paired_experts
 )
 
 
@@ -1016,7 +1016,7 @@ def moe_sublayer(
         recv_count_local = pl.create_tensor([local_experts, 2], dtype=pl.INT32)
         recv_meta_local = pl.create_tensor([EP_SIZE, local_experts], dtype=pl.INT32)
         dispatch_completion = pl.array.create(1, pl.TASK_ID)
-        if ((TP_SIZE == 1 or TP_SIZE == 2 or PACKED_ROUTED_WEIGHTS) and not prefill and EP_SIZE == 16
+        if ((TP_SIZE == 1 or TP_SIZE == 2 or TP_SIZE == 4 or PACKED_ROUTED_WEIGHTS) and not prefill and EP_SIZE == 16
                 and local_experts == N_LOCAL_EXPERTS and top_k == TOPK and all_two_rows != 0):
             dispatch_completion[0] = _paired_expert_return(
                 indices, x_norm_mx, x_norm_scale, weights, recv_scale_local_backing,
@@ -1175,7 +1175,10 @@ def prefill_ffn_restore(
                 ffn_owned, ffn_window, ffn_arrived, group_base, tp_rank, num_tokens, ffn_epoch,
                 x_hc, post_mix, residual_mix, post_mix, x_hc_out, ffn_output, True,
             )
-    elif PACKED_ROUTED_WEIGHTS and num_tokens == 2 * TP_SIZE:
+    elif TP_SIZE == 4 and num_tokens == 2 * TP_SIZE:
+        # TP4 Decode owns two rows per rank. Read each owner's BF16 row and
+        # fuse the TP reduction with mHC post instead of materializing a full
+        # all-reduced FFN buffer first.
         decode_tp_owned_rows_post(
             ffn_owned, ffn_window, ffn_arrived, group_base, tp_rank, num_tokens, ffn_epoch,
             x_hc, post_mix, residual_mix, x_hc_out, ffn_output,

@@ -1124,7 +1124,7 @@ def _group_activation(
 def _decode_group_range(plan: pl.Tensor, local_experts: pl.constexpr, wave: pl.constexpr):
     max_groups = local_experts * GROUPS_PER_EXPERT
     groups = pl.cast(pl.read(plan, [max_groups, 0]), pl.INDEX)
-    if TP_SIZE == 1 or TP_SIZE == 2:
+    if TP_SIZE == 1 or TP_SIZE == 2 or TP_SIZE == 4:
         half = (groups + 1) // 2
         first = half * wave
         if wave == 0:
@@ -1138,7 +1138,6 @@ def _decode_group_range(plan: pl.Tensor, local_experts: pl.constexpr, wave: pl.c
 
 
 @pl.jit.inline(auto_scope=False)
->>>>>>> bd98d4a9 (Perf: enable grouped return overlap for TP2)
 def _down_nz(
     payload: pl.Tensor,
     scale: pl.Tensor,
@@ -1256,7 +1255,7 @@ def grouped_decode_experts(
     )
     down = _down(payload, scale, w2, s2, plan, output, activated, 0, local_experts=local_experts)
     returned = _return_decode_groups(plan, output, recv_route, routed_output, down, routes_per_source, local_experts, 0)
-    if TP_SIZE == 1 or TP_SIZE == 2:
+    if TP_SIZE == 1 or TP_SIZE == 2 or TP_SIZE == 4:
         # Both waves own distinct group ranges and route slots. Combine waits for
         # both returns, while the first return can overlap the second W2.
         down_tail = _down(payload, scale, w2, s2, plan, output, activated, 1, local_experts=local_experts)
