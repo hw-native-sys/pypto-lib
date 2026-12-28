@@ -332,7 +332,7 @@ def prefill_swa_cp(
     gathered = prefill_cp_window_kv(
         projected, q_token_count, q_capacity, wkv_norm, q_rope_cos, q_rope_sin,
         kv_write_slots, kv_token_count, history_slots, window_cache, kv_work,
-        cp_hidden_window, cp_hidden_arrived, kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
+        cp_hidden_window, cp_hidden_arrived, cp_group_base, cp_rank, attention_epoch,
         rope_positions=q_positions,
     )
     window_ready[0] = gathered
@@ -413,7 +413,7 @@ def l2_prefill_swa_cp(
     kv_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     kv_write_slots: pl.Tensor[[T_DYN], pl.INT64],
     kv_token_count: pl.Tensor[[1], pl.INT32],
-    cp_hidden_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
+    cp_hidden_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, HEAD_DIM], pl.BF16],
     # CP communication and row restoration.
     cp_hidden_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
     kv_restore_indices: pl.Tensor[[T_DYN], pl.INT32],
@@ -516,10 +516,10 @@ def l3_prefill_swa_cp(
     next_pre_mix: pl.Out[pl.Array[PREFILL_ATTN_RANKS, pl.Tensor[[LOCAL_T_DYN, HC_MULT, 1], pl.FP32]]],
 ):
     """Allocate CP communication windows and dispatch ranks."""
-    cp_hidden_buffer = pld.alloc_window_buffer([PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
+    cp_hidden_buffer = pld.alloc_window_buffer([PREFILL_MAX_TOKENS, HEAD_DIM], dtype=pl.BF16)
     cp_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, 1], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
-        cp_hidden_window = pld.window(cp_hidden_buffer, [PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
+        cp_hidden_window = pld.window(cp_hidden_buffer, [PREFILL_MAX_TOKENS, HEAD_DIM], dtype=pl.BF16)
         cp_hidden_arrived = pld.window(cp_arrived_buffer, [CP_SIZE, 1], dtype=pl.INT32)
         # Rank-local projection scales use MX_B_NN layout.
         rank_wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN] = wq_a_scale[rank]

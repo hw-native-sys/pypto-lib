@@ -73,7 +73,7 @@ from config import (
 )
 from dspark_attn import prefill_dspark_kv
 from prefill_cp_allgather import (
-    REPLAY_ROW_BYTES, prefill_cp_ready, prefill_cp_redistribute_replay,
+    CP_STATE_ROWS, CP_STATE_WIDTH, REPLAY_ROW_BYTES, prefill_cp_ready, prefill_cp_redistribute_replay,
 )
 from hc import hc_capture_indexed, hc_head_norm, mega_mhc, mega_mhc_replay, hc_post, hc_pre, zero_bf16_padding
 from input_pack import (
@@ -256,7 +256,8 @@ def prefill_attention(
     index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ],
     pool_block_ids: pl.Tensor[[LOCAL_CAPACITY, INDEX_POOL_BLOCKS_DYN], pl.INT32],
     topk_indices: pl.Tensor[[LOCAL_CAPACITY, INDEX_TOPK], pl.INT32],
-    output_window: pld.DistributedTensor[[CAPACITY, D], pl.BF16],
+    output_window: pld.DistributedTensor[[CAPACITY, HEAD_DIM], pl.BF16],
+    output_state_window: pld.DistributedTensor[[CP_STATE_ROWS, CP_STATE_WIDTH], pl.BF16],
     output_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
     output: pl.Tensor[[LOCAL_CAPACITY, D], pl.BF16],
     local_tokens: pl.Scalar[pl.INT32],
@@ -405,7 +406,8 @@ def prefill_attention_cp(
     index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ],
     pool_block_ids: pl.Tensor[[LOCAL_CAPACITY, INDEX_POOL_BLOCKS_DYN], pl.INT32],
     topk_indices: pl.Tensor[[LOCAL_CAPACITY, INDEX_TOPK], pl.INT32],
-    output_window: pld.DistributedTensor[[CAPACITY, D], pl.BF16],
+    output_window: pld.DistributedTensor[[CAPACITY, HEAD_DIM], pl.BF16],
+    output_state_window: pld.DistributedTensor[[CP_STATE_ROWS, CP_STATE_WIDTH], pl.BF16],
     output_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
     output: pl.Tensor[[LOCAL_CAPACITY, D], pl.BF16],
     local_tokens: pl.Scalar[pl.INT32],
@@ -452,7 +454,7 @@ def prefill_attention_cp(
                 token_to_req_indices, position_ids, query_start_loc,
                 state_block_table, state_cache,
                 compressed_cache, index_cache, index_block_table,
-                output_window, output_arrived,
+                output_window, output_state_window, output_arrived,
                 kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
                 output,
                 topk_indices,
@@ -783,7 +785,8 @@ def prefill_fwd(
     logits: pl.Out[pl.Tensor[[PREFILL_LOGIT_ROWS, VOCAB], pl.FP32]],
     sampled_ids: pl.Out[pl.Tensor[[B_DYN, 8], pl.INT32]],
     moe_workspace: pld.DistributedTensor,
-    attention_window: pld.DistributedTensor[[CAPACITY, D], pl.BF16],
+    attention_window: pld.DistributedTensor[[CAPACITY, HEAD_DIM], pl.BF16],
+    attention_state_window: pld.DistributedTensor[[CP_STATE_ROWS, CP_STATE_WIDTH], pl.BF16],
     attention_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
     replay_window: pld.DistributedTensor[[REPLAY_WINDOW_ROWS, REPLAY_WINDOW_WIDTH], pl.INT8],
     replay_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
@@ -1124,14 +1127,15 @@ def prefill_fwd(
                         encoder_residual, encoder_pre, encoder_post, encoder_mix, encoder_hidden,
                         encoder_payload, encoder_scales,
                     )
-            _encoder_ready, _encoder_read = prefill_publish_decoder_cp(
-                encoder_hidden, c1a_compressor_wkv, layer_compressor_norm, layer_index_wk, layer_index_norm,
-                compressed_cos, compressed_sin, c1a_compressed_slots, c1a_cache, c1a_index,
-                local_encoder_active, encoder_count, attention_window, attention_arrived, restore_indices[0],
-                cp_group_base, cp_rank, attention_epoch,
-                index_scales=c1a_scale, positions=position_ids[0],
-            )
-            attention_epoch = pl.cast(attention_epoch + 1, pl.INT32)
+            if encoder_count > 0:
+                _encoder_ready, _encoder_read = prefill_publish_decoder_cp(
+                    encoder_hidden, c1a_compressor_wkv, layer_compressor_norm, layer_index_wk, layer_index_norm,
+                    compressed_cos, compressed_sin, c1a_compressed_slots, c1a_cache, c1a_index,
+                    local_encoder_active, encoder_count, attention_window, attention_arrived, restore_indices[0],
+                    cp_group_base, cp_rank, attention_epoch,
+                    index_scales=c1a_scale, positions=position_ids[0],
+                )
+                attention_epoch = pl.cast(attention_epoch + 1, pl.INT32)
             prefill_cp_redistribute_replay(
                 encoder_hidden, encoder_residual, encoder_pre, encoder_post, encoder_mix, encoder_payload,
                 encoder_scales, q_hidden, attn_residual, attn_pre, attn_post, attn_mix, attn_payload, attn_scales,
@@ -1197,7 +1201,7 @@ def prefill_fwd(
                     query_start_loc[stage], state_block_table, state_cache[c2a_source], layer_compressor_norm,
                     c1a_compressed_slots, layer_index_wk, layer_index_norm, layer_index_wq_b, layer_index_wq_b_scale,
                     layer_index_weights, pool_block_ids, topk_indices,
-                    attention_window, attention_arrived,
+                    attention_window, attention_state_window, attention_arrived,
                     attn_output,
                     local_active, cp_group_base, cp_rank, active, attention_epoch, mode,
                     c1a_phase=True, attn_payload=attn_payload, attn_scales=attn_scales,
@@ -1222,7 +1226,7 @@ def prefill_fwd(
                     query_start_loc[stage], state_block_table, state_cache[c2a_source], layer_compressor_norm,
                     c2a_compressed_slots, layer_index_wk, layer_index_norm, layer_index_wq_b, layer_index_wq_b_scale,
                     layer_index_weights, pool_block_ids, topk_indices,
-                    attention_window, attention_arrived,
+                    attention_window, attention_state_window, attention_arrived,
                     attn_output,
                     local_active, cp_group_base, cp_rank, active, attention_epoch, mode,
                     c1a_phase=False, attn_payload=attn_payload, attn_scales=attn_scales,
@@ -1349,7 +1353,8 @@ def l2_prefill_fwd(
     sampling_seeds: pl.Tensor[[B_DYN], pl.INT64],
     sampling_positions: pl.Tensor[[B_DYN], pl.INT32],
     moe_workspace: pld.DistributedTensor,
-    attention_window: pld.DistributedTensor[[CAPACITY, D], pl.BF16],
+    attention_window: pld.DistributedTensor[[CAPACITY, HEAD_DIM], pl.BF16],
+    attention_state_window: pld.DistributedTensor[[CP_STATE_ROWS, CP_STATE_WIDTH], pl.BF16],
     attention_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
     replay_window: pld.DistributedTensor[[REPLAY_WINDOW_ROWS, REPLAY_WINDOW_WIDTH], pl.INT8],
     replay_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
@@ -1406,7 +1411,7 @@ def l2_prefill_fwd(
         sampling_seeds, sampling_positions,
         hidden_states, logits, sampled_ids,
         moe_workspace,
-        attention_window, attention_arrived, replay_window, replay_arrived, head_cp_window, head_cp_arrived,
+        attention_window, attention_state_window, attention_arrived, replay_window, replay_arrived, head_cp_window, head_cp_arrived,
         head_hidden, head_hidden_done, head_logits, head_logits_done,
         rank, capture_draft=False, draft_count=pl.const(0, pl.INT32), draft_slots=draft_slots,
         draft_hidden=draft_hidden, draft_context_rows=draft_context_rows,
@@ -1520,7 +1525,8 @@ def l3_prefill_fwd(
     c1a_index_block_table.bind_dynamic(2, C1A_TABLE_DYN)
     query_start_loc.bind_dynamic(2, Q_START_DYN)
     moe_workspace_buffer = pld.alloc_window_buffer([MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
-    attention_window_buffer = pld.alloc_window_buffer([CAPACITY, D], dtype=pl.BF16)
+    attention_window_buffer = pld.alloc_window_buffer([CAPACITY, HEAD_DIM], dtype=pl.BF16)
+    attention_state_buffer = pld.alloc_window_buffer([CP_STATE_ROWS, CP_STATE_WIDTH], dtype=pl.BF16)
     attention_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, 1], dtype=pl.INT32)
     replay_buffer = pld.alloc_window_buffer([REPLAY_WINDOW_ROWS, REPLAY_WINDOW_WIDTH], dtype=pl.INT8)
     replay_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, 1], dtype=pl.INT32)
@@ -1532,7 +1538,8 @@ def l3_prefill_fwd(
     head_logits_done_buffer = pld.alloc_window_buffer([LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
         moe_workspace = pld.window(moe_workspace_buffer, [MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
-        attention_window = pld.window(attention_window_buffer, [CAPACITY, D], dtype=pl.BF16)
+        attention_window = pld.window(attention_window_buffer, [CAPACITY, HEAD_DIM], dtype=pl.BF16)
+        attention_state_window = pld.window(attention_state_buffer, [CP_STATE_ROWS, CP_STATE_WIDTH], dtype=pl.BF16)
         attention_arrived = pld.window(attention_arrived_buffer, [CP_SIZE, 1], dtype=pl.INT32)
         replay_window = pld.window(replay_buffer, [REPLAY_WINDOW_ROWS, REPLAY_WINDOW_WIDTH], dtype=pl.INT8)
         replay_arrived = pld.window(replay_arrived_buffer, [CP_SIZE, 1], dtype=pl.INT32)
@@ -1574,7 +1581,7 @@ def l3_prefill_fwd(
             sampling_temperatures[rank], sampling_top_ks[rank], sampling_top_ps[rank],
             sampling_seeds[rank], sampling_positions[rank],
             moe_workspace,
-            attention_window, attention_arrived, replay_window, replay_arrived, head_cp_window, head_cp_arrived,
+            attention_window, attention_state_window, attention_arrived, replay_window, replay_arrived, head_cp_window, head_cp_arrived,
             head_hidden, head_hidden_done, head_logits, head_logits_done,
             window_cache[rank], compressed_cache[rank],
             index_cache[rank], index_scales[rank], state_cache[rank],
@@ -1731,7 +1738,8 @@ def l2_prefill_fwd_dspark(
     sampling_seeds: pl.Tensor[[B_DYN], pl.INT64],
     sampling_positions: pl.Tensor[[B_DYN], pl.INT32],
     moe_workspace: pld.DistributedTensor,
-    attention_window: pld.DistributedTensor[[CAPACITY, D], pl.BF16],
+    attention_window: pld.DistributedTensor[[CAPACITY, HEAD_DIM], pl.BF16],
+    attention_state_window: pld.DistributedTensor[[CP_STATE_ROWS, CP_STATE_WIDTH], pl.BF16],
     attention_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
     replay_window: pld.DistributedTensor[[REPLAY_WINDOW_ROWS, REPLAY_WINDOW_WIDTH], pl.INT8],
     replay_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
@@ -1803,7 +1811,7 @@ def l2_prefill_fwd_dspark(
         sampling_seeds, sampling_positions,
         hidden_states, logits, sampled_ids,
         moe_workspace,
-        attention_window, attention_arrived, replay_window, replay_arrived, head_cp_window, head_cp_arrived,
+        attention_window, attention_state_window, attention_arrived, replay_window, replay_arrived, head_cp_window, head_cp_arrived,
         head_hidden, head_hidden_done, head_logits, head_logits_done,
         rank, capture_draft=True, draft_count=draft_count, draft_slots=draft_context_slots,
         draft_hidden=draft_hidden, draft_context_rows=draft_context_rows,
@@ -1938,7 +1946,8 @@ def l3_prefill_fwd_dspark(
     c1a_index_block_table.bind_dynamic(2, C1A_TABLE_DYN)
     query_start_loc.bind_dynamic(2, Q_START_DYN)
     moe_workspace_buffer = pld.alloc_window_buffer([MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
-    attention_window_buffer = pld.alloc_window_buffer([CAPACITY, D], dtype=pl.BF16)
+    attention_window_buffer = pld.alloc_window_buffer([CAPACITY, HEAD_DIM], dtype=pl.BF16)
+    attention_state_buffer = pld.alloc_window_buffer([CP_STATE_ROWS, CP_STATE_WIDTH], dtype=pl.BF16)
     attention_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, 1], dtype=pl.INT32)
     replay_buffer = pld.alloc_window_buffer([REPLAY_WINDOW_ROWS, REPLAY_WINDOW_WIDTH], dtype=pl.INT8)
     replay_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, 1], dtype=pl.INT32)
@@ -1952,7 +1961,8 @@ def l3_prefill_fwd_dspark(
     draft_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, 1], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
         moe_workspace = pld.window(moe_workspace_buffer, [MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
-        attention_window = pld.window(attention_window_buffer, [CAPACITY, D], dtype=pl.BF16)
+        attention_window = pld.window(attention_window_buffer, [CAPACITY, HEAD_DIM], dtype=pl.BF16)
+        attention_state_window = pld.window(attention_state_buffer, [CP_STATE_ROWS, CP_STATE_WIDTH], dtype=pl.BF16)
         attention_arrived = pld.window(attention_arrived_buffer, [CP_SIZE, 1], dtype=pl.INT32)
         replay_window = pld.window(replay_buffer, [REPLAY_WINDOW_ROWS, REPLAY_WINDOW_WIDTH], dtype=pl.INT8)
         replay_arrived = pld.window(replay_arrived_buffer, [CP_SIZE, 1], dtype=pl.INT32)
@@ -1996,7 +2006,7 @@ def l3_prefill_fwd_dspark(
             sampling_temperatures[rank], sampling_top_ks[rank], sampling_top_ps[rank],
             sampling_seeds[rank], sampling_positions[rank],
             moe_workspace,
-            attention_window, attention_arrived, replay_window, replay_arrived, head_cp_window, head_cp_arrived,
+            attention_window, attention_state_window, attention_arrived, replay_window, replay_arrived, head_cp_window, head_cp_arrived,
             head_hidden, head_hidden_done, head_logits, head_logits_done,
             draft_main_proj_weight[rank], draft_main_proj_scale[rank], draft_main_norm_weight[rank],
             draft_window, draft_arrived, draft_num_tokens[rank], draft_context_slots[rank], draft_context_rope_cos[rank],

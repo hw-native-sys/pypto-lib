@@ -19,7 +19,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import torch
 
-from prefill_cp_allgather import prefill_cp_gather_rows
+from prefill_cp_allgather import prefill_cp_gather_rows, prefill_cp_release_rows
 from rope_tables import rope_row_ids
 from config import CP_SIZE, COMPRESSED_CACHE_BYTES, FLASH as M, T_DYN, WINDOW_CACHE_BYTES
 from gemm import (
@@ -1200,44 +1200,36 @@ def prefill_cp_window_kv(
     projected: pl.Tensor, active: pl.Scalar[pl.INT32], capacity: pl.Scalar[pl.INDEX],
     wkv_norm: pl.Tensor, local_rope_cos: pl.Tensor, local_rope_sin: pl.Tensor, kv_write_slots: pl.Tensor,
     kv_active: pl.Scalar[pl.INT32], history_slots: pl.Tensor, window_cache: pl.Tensor, kv_work: pl.Tensor,
-    cp_window: pld.DistributedTensor, cp_arrived: pld.DistributedTensor, restore: pl.Tensor,
+    cp_window: pld.DistributedTensor, cp_arrived: pld.DistributedTensor,
     group_base: pl.Scalar[pl.INT32], cp_rank: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32],
     rope_positions: pl.Tensor,
 ):
-    """Normalize and rotate local KV, restore global token order, and publish the window cache."""
+    """Gather live KV in token order and publish the window cache."""
     history_rows = pl.tensor.dim(history_slots, 0)
-    # The restore map uses the local shard capacity, excluding projection tile padding.
     local_kv = pl.create_tensor([capacity, HEAD_DIM], dtype=pl.BF16)
     _current = kv_norm_rope(
         projected, wkv_norm, local_rope_cos, local_rope_sin,
         local_kv, local_kv, 0, active, Q_LORA, pl.cast(pl.system.available_aiv_count(), pl.INDEX), False,
         rope_positions=rope_positions,
     )
-    if active < capacity:
-        workers = pl.max(1, pl.min(capacity - active, pl.system.available_aiv_count()))
-        with pl.spmd(workers, name_hint="prefill_cp_window_padding"):
-            worker = pl.tile.get_block_idx()
-            for row in pl.range(active + worker, capacity, workers):
-                local_kv[row:row + 1, :] = pl.full([1, HEAD_DIM], dtype=pl.BF16, value=0.0)
-    gathered_rows = capacity * CP_SIZE
-    rank_storage = pl.create_tensor([gathered_rows, HEAD_DIM], dtype=pl.BF16)
-    rank_kv, gathered = prefill_cp_gather_rows(
-        local_kv, cp_window, cp_arrived, rank_storage, group_base, cp_rank, gathered_rows, epoch, CP_SIZE, HEAD_DIM,
+    gathered = prefill_cp_gather_rows(
+        local_kv, cp_window, cp_arrived, group_base, cp_rank, kv_active, epoch, CP_SIZE, pooled=False,
     )
-    # Restore both the attention workspace and a layer-local source for delayed cache writes.
+    # Retain an independent source for the delayed cache write after the window is released.
     rows = pl.cast(kv_active, pl.INDEX)
     restored_kv = pl.create_tensor([pl.max(1, rows), HEAD_DIM], dtype=pl.BF16)
-    restore_workers = pl.max(1, pl.min(rows, pl.min(32, pl.system.available_aiv_count())))
-    with pl.spmd(restore_workers, name_hint="cp_restore_window_kv", deps=[gathered]) as restored:
+    workers = pl.max(1, pl.min(rows, pl.system.available_aiv_count()))
+    with pl.spmd(workers, name_hint="cp_consume_window_kv", deps=[gathered]) as copied:
         worker = pl.tile.get_block_idx()
-        for row in pl.range(worker, rows, restore_workers):
-            source = pl.cast(pl.read(restore, [row]), pl.INDEX)
-            if source >= 0:
-                value = pl.load(rank_kv, [source, 0], [1, HEAD_DIM], target_memory=pl.Mem.Vec)
-            else:
-                value = pl.tile.full([1, HEAD_DIM], dtype=pl.BF16, value=0.0)
+        for row in pl.range(worker, rows, workers):
+            value = pl.load(cp_window, [row, 0], [1, HEAD_DIM], target_memory=pl.Mem.Vec)
             pl.store(value, [history_rows + row, 0], kv_work)
             pl.store(value, [row, 0], restored_kv)
+        if rows == 0:
+            pl.store(pl.tile.full([1, HEAD_DIM], dtype=pl.BF16, value=0.0), [0, 0], restored_kv)
+    restored_kv, restored = prefill_cp_release_rows(
+        restored_kv, cp_arrived, group_base, cp_rank, epoch, copied, CP_SIZE,
+    )
     if kv_active > 0:
         history_loaded = load_kv_cache_page(window_cache, history_slots, kv_work, 0, history_rows, False)
         cache_rows = pl.tensor.dim(window_cache, 0) * pl.tensor.dim(window_cache, 1)
