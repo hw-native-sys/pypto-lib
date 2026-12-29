@@ -210,13 +210,13 @@ def _ffn_input_and_routes(
 
 _decode_target_ffn = decode_ffn_kernel(
     "_decode_target_ffn", MOE_TOKENS, N_EXPERTS, N_LOCAL_EXPERTS, TOPK,
-    fixed_rows=0 if PADDED_TARGET_FFN else MOE_TOKENS,
+    fixed_rows=0 if PADDED_TARGET_FFN else MOE_TOKENS, native_w13=NATIVE_W13,
 )
 
 
 @pl.jit.inline(auto_scope=False)
 def _can_fuse_target_ffn(rows: pl.Scalar[pl.INDEX]):
-    return (not NATIVE_W13 and FUSE_TARGET_FFN and rows > 0
+    return (FUSE_TARGET_FFN and rows > 0
             and (PADDED_TARGET_FFN or rows == MOE_TOKENS) and rows <= MOE_TOKENS
             and pl.system.available_cluster_count() == 32)
 
@@ -252,6 +252,11 @@ def _target_ffn(
         else:
             offset = pl.cast(FFN_NO_REPLICA_TABLE, pl.INT32)
         route_seed = pl.cast(rank * 7 + layer * 11, pl.INT32)
+        # mHC needs a nonzero MoE window tag. Native W13 also uses it to verify the layer.
+        if NATIVE_W13:
+            window_tag = pl.cast(native_layer, pl.INT64)
+        else:
+            window_tag = 1
         attention_input = attention[:rows, :]
         with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="decode_target_ffn"):
             _decode_target_ffn(
@@ -260,7 +265,7 @@ def _target_ffn(
                 w1, w1_scale, w3, w3_scale, w2, w2_scale,
                 shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
                 window, next_residual, next_pre, next_post, next_mix, output, scratch,
-                MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET, 1, active, offset, route_seed,
+                MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET, window_tag, active, offset, route_seed,
                 rank, EP_SIZE, BALANCED_SLOTS,
             )
     else:

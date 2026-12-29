@@ -3165,7 +3165,8 @@ __aicore__ __attribute__((always_inline)) inline void aiv1_epilogue_comm(
                                           const layout::SymBuffer<>& sym_buffer,
                                           CoreTopology<kFullTopology> topology,
                                           const hc_epilogue::HcPostArgs& hc_args,
-                                          const layout::FP8Buffer& input_acts, const layout::Weights& weights) {
+                                          const layout::FP8Buffer& input_acts, const layout::Weights& weights,
+                                          bool native_w13) {
     using ConfigT = layout::Config<kNumTopk>;
     const auto& kConfig = kWorkspace.config;
     constexpr bool kHasSharedExperts = ConfigT::num_shared_experts > 0;
@@ -3393,7 +3394,7 @@ __aicore__ __attribute__((always_inline)) inline void aiv1_epilogue_comm(
 #ifdef __DAV_VEC__
         const uint32_t raw = aux_raw + stage * (L0BSizeBytes / 2);
         cann_weights::load_routed_panel<BLOCK_K>(
-            raw, up ? weights.l1.data : weights.l2.data, weights.l1_up.data, up, /*native_w13=*/false, expert,
+            raw, up ? weights.l1.data : weights.l2.data, weights.l1_up.data, up, native_w13, expert,
             up ? ConfigT::hidden : ConfigT::intermediate_hidden, up ? ConfigT::intermediate_hidden : ConfigT::hidden,
             n_block, block * BLOCK_K, asc_load_l2_cache_mode::NOTALLOC_KEEP);
 #endif
@@ -3849,7 +3850,7 @@ __aicore__ __attribute__((always_inline)) inline void mega_moe_device(
 #endif
         aiv1_epilogue_comm<kNumTopk, kLowLatency>(
             kWorkspace, buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, topology,
-            hc_args, input_acts, weights);
+            hc_args, input_acts, weights, native_w13);
     }
 
     // Release AIC workspace cleanup once local workspace reads have retired.
@@ -4129,6 +4130,8 @@ constexpr uint32_t kFirstWeightArg = 13;
 constexpr uint32_t kWorkspaceArg = kFirstWeightArg + 12;
 constexpr uint32_t kOutputArg = kFfnOutput;
 constexpr uint32_t kActiveTokensArg = kHcOffsets + 3;
+// The fused entry checks the mHC window tag with is_moe_window before routing.
+constexpr uint32_t kNativeLayerArg = kHcOffsets + 2;
 constexpr uint32_t kPeerTableArg = kActiveTokensArg + 6;
 static_assert(kWorkspaceArg == 25 && kOutputArg == 30 && kPeerTableArg == 41);
 #elif defined(MOE_HC_POST)
@@ -4163,7 +4166,6 @@ constexpr uint32_t kPeerTableArg = kSourceRowArg + 1;
 static_assert(kPeerTableArg == 20);
 #endif
 #else
-// Zero selects ordinary banks. A one-based layer selects the immutable W13 descriptor pair.
 constexpr uint32_t kNativeLayerArg = kSourceRowArg + 1;
 constexpr uint32_t kPeerTableArg = kNativeLayerArg + 1;
 #endif
@@ -4318,9 +4320,16 @@ __aicore__ __attribute__((always_inline)) inline void run_variant(
     auto* gate = data<uint8_t>(args, kFirstWeightArg);
     auto* up = data<uint8_t>(args, kFirstWeightArg + 2);
     bool native_w13 = false;
-#if defined(__DAV_VEC__) && !defined(MOE_HC_POST) && !defined(MEGA_MHC_FFN) && !defined(MOE_PREFILL_ROWS)
+#if defined(__DAV_VEC__) && !defined(MOE_HC_POST) && !defined(MOE_PREFILL_ROWS) && \
+    (!defined(MEGA_MHC_FFN) || defined(FFN_NATIVE_W13))
     const uint64_t layer = args[kNativeLayerArg];
+#ifdef FFN_NATIVE_W13
+    // The native window tag is the one-based layer in the descriptor table.
+    native_w13 = true;
+#else
+    // The standalone MegaMoE entry uses zero for ordinary weight banks.
     native_w13 = layer != 0;
+#endif
     if (native_w13 != (dimension(args, kFirstWeightArg, 1) == 1) ||
         native_w13 != (dimension(args, kFirstWeightArg + 2, 1) == 1))
         trap();

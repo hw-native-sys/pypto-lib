@@ -163,7 +163,7 @@ def _decode_ffn_abi(
     next_residual: pl.Out[pl.Tensor], next_pre: pl.Out[pl.Tensor],
     next_post: pl.Out[pl.Tensor], next_mix: pl.Out[pl.Tensor],
     output: pl.Out[pl.Tensor], scratch: pl.Out[pl.Tensor],
-    payload_offset: pl.Scalar[pl.INT64], scale_offset: pl.Scalar[pl.INT64], moe_input: pl.Scalar[pl.INT64],
+    payload_offset: pl.Scalar[pl.INT64], scale_offset: pl.Scalar[pl.INT64], moe_window_tag: pl.Scalar[pl.INT64],
     active: pl.Scalar[pl.INT32], table_offset: pl.Scalar[pl.INT32], seed: pl.Scalar[pl.INT32],
     rank: pl.Scalar[pl.INT32], peers: pl.Scalar[pl.INT32], balanced_slots: pl.Scalar[pl.INT32],
 ):
@@ -171,11 +171,12 @@ def _decode_ffn_abi(
 
 
 def decode_ffn_kernel(
-    name: str, rows: int, experts: int, local: int, topk: int, *, fixed_rows: int,
+    name: str, rows: int, experts: int, local: int, topk: int, *, fixed_rows: int, native_w13: bool = False,
 ):
     """Specialize the shared HC, routing and expert kernel for one decode slab."""
     source = materialize_kernel_source(
         '#define MEGA_MHC_GATE\n#define MEGA_MHC_FFN\n'
+        + ("#define FFN_NATIVE_W13\n" if native_w13 else "")
         + (f"#define MHC_FIXED_ROWS {fixed_rows}\n" if fixed_rows else "")
         + '#define deep_gemm v41_mhc_gemm\n'
         f'constexpr unsigned kFfnRows = {rows}, kFfnExperts = {experts}, kFfnTopK = {topk};\n'
