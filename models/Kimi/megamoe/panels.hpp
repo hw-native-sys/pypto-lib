@@ -49,8 +49,9 @@ template <pipe_t A, pipe_t B> __aicore__ inline void sync(int flag) {
 constexpr int GateRows = ((Panel<128>::TileM + 31) / 32) * 16;
 
 #ifdef __DAV_CUBE__
-__aicore__ inline void store_gate(__cc__ float *c, int col, int m, int aligned) {
+__aicore__ inline void store_gate(__cc__ float *c, int col, int m, int aligned, int width = 128) {
     // FIX writes Gate then Up into the same AIV1 stage. Publish only complete pairs.
+    // Keep a fixed UB slot pitch even for a partial panel.
     constexpr int TileN = 128;
     constexpr uint64_t mode = uint64_t(QuantMode_t::F322BF16);
     for (int off = 0; off < m; off += GateRows) {
@@ -59,7 +60,7 @@ __aicore__ inline void store_gate(__cc__ float *c, int col, int m, int aligned) 
         auto dst = reinterpret_cast<__ubuf__ BF *>((2 * bank + col) * GateRows * TileN * 2);
         if (!col)
             wait_intra_block(PIPE_FIX, 16 + bank);
-        copy_matrix_cc_to_ub(dst, c + off * 16, 0, TileN, size, TileN, aligned, 0, true, 0, 0,
+        copy_matrix_cc_to_ub(dst, c + off * 16, 0, width, size, width, aligned, 0, true, 0, 0,
                              mode, 0, false, true, 0, 0, false, false, 0, false, false, false, false, false, false);
         if (col)
             set_intra_block(PIPE_FIX, 16 + bank);

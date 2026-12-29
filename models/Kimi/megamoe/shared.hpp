@@ -68,7 +68,7 @@ __aicore__ inline void return_experts(__gm__ uint64_t *ctx, Feature data, __gm__
 
 // Two subblocks of rows, each with one 128-column Gate and Up panel.
 template <int Channels, bool Split, bool MX = true>
-__aicore__ inline void activate_pair(Data dst, Data scale, int rows) {
+__aicore__ inline void activate_pair(Data dst, Data scale, int rows, int width = 128) {
     constexpr int TileCols = 128;
     constexpr int Region = GateRows * TileCols;
     constexpr int Bytes = Region * 4;
@@ -80,15 +80,17 @@ __aicore__ inline void activate_pair(Data dst, Data scale, int rows) {
         auto output = reinterpret_cast<Buffer>(2 * Bytes + bank * (Region + Region / 32));
         auto factors = reinterpret_cast<__ubuf__ uint16_t *>(output + Region);
         wait_intra_block(PIPE_V, bank);
-        kimi_activation::activate<Split, Region, 0>(gate, size);
+        // The valid data is contiguous within each fixed UB slot.
+        int pairs = size * width / TileCols;
+        kimi_activation::activate<Split, Region, 0>(gate, pairs);
         if constexpr (MX)
-            pack<TileCols, true>(gate, output, factors, size);
+            pack<TileCols, true>(gate, output, factors, pairs);
         sync<PIPE_V, PIPE_MTE3>(bank);
         if constexpr (MX) {
-            write_rows(dst + off * Channels, output, size, TileCols, Channels);
-            write_rows(scale + off * (Channels / 32), (Buffer)factors, size, TileCols / 32, Channels / 32);
+            write_rows(dst + off * Channels, output, size, width, Channels);
+            write_rows(scale + off * (Channels / 32), (Buffer)factors, size, width / 32, Channels / 32);
         } else {
-            write_rows(dst + off * Channels * 2, (Buffer)gate, size, TileCols * 2, Channels * 2);
+            write_rows(dst + off * Channels * 2, (Buffer)gate, size, width * 2, Channels * 2);
         }
         set_intra_block(PIPE_MTE3, bank);
     }

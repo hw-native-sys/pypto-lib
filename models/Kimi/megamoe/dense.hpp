@@ -10,14 +10,43 @@
 #include "panels.hpp"
 
 namespace kimi_moe {
+// Cube and AIV1 must visit identical output tiles. Jobs before regular
+// own a full panel. Other jobs split the remaining panels along M and N,
+// preserving the original K accumulation order for each output.
+struct ProjectionGrid {
+    int rows, columns, height, regular, tasks;
+    int row_parts, col_parts, tail_height;
+
+    struct Tile {
+        int first, count, panel, offset, width;
+    };
+
+    __aicore__ inline Tile tile(int job) const {
+        int row_offset = 0, col_offset = 0, width = 128, size = height;
+        if (job >= regular) {
+            int sub = job - regular;
+            size = tail_height;
+            width = 128 / col_parts;
+            col_offset = sub % col_parts * width;
+            sub /= col_parts;
+            row_offset = sub % row_parts * tail_height;
+            job = regular + sub / row_parts;
+        }
+        int first = job / columns * height + row_offset;
+        int count = rows - first < size ? rows - first : size;
+        return {first, count, job % columns, col_offset, width};
+    }
+};
+
 #ifdef __DAV_CUBE__
 // Each DMA page spans Step input channels. One L0 multiply consumes
 // TileK of them. Paired projections place Gate and Up side by side
-// in a single 256-column tile and send both halves to AIV1.
+// in a tile of up to 256 columns and send both halves to AIV1.
 template <int K, int N, bool Tall, bool MX, bool Paired = false, bool Wide = Paired>
 struct Project {
     static constexpr int Unit = MX ? 1 : 2, Width = Wide ? 256 : 128;
     static constexpr int Branches = Width / 128;
+    // A 256-by-256 FP32 result occupies all of L0C.
     static constexpr int Slots = Wide && Tall ? 1 : 2;
     static constexpr int MaxM = Tall ? 256 : 128, Step = 256 / Unit;
     static constexpr int TileK = (Tall || Wide ? 128 : 256) / Unit;
@@ -37,7 +66,8 @@ struct Project {
 
     template <int Span>
     __aicore__ static inline void accumulate(Data x, Data weight, L1 in_sf, L1 w_sf, __cc__ float *c, int first,
-                                            int col, int m, int aligned, int sequence, int k, uint8_t hint) {
+                                            int col, int m, int aligned, int sequence, int k, uint8_t hint,
+                                            int offset_n, int n) {
         constexpr int K0 = Span < TileK ? Span : TileK;
         constexpr int Passes = Span / K0;
         static_assert(Span % K0 == 0 && K0 % 64 == 0);
@@ -55,14 +85,15 @@ struct Project {
                                         (__gm__ uint16_t *)x + first * K + k * Step, 0, K * 2, 0, m, Span, 0, false);
         }
         if constexpr (Wide) {
-            // Interleave two 128-column NZ panels in L1. The same A tile
-            // feeds Gate and Up, or two adjacent Down panels.
+            // Interleave matching stripes from two NZ panels in L1.
+            // The source pitch stays fixed when only part of N is live.
             constexpr int Row = 128 * 32;
             constexpr int Rows = Span * Unit / 32;
-            auto p = weight + (col * K + k * Step) * 128 * Unit;
-            copy_gm_to_cbuf_align_v2(b1, p, 0, Rows, Row, 0, 0, false, hint, Row, 2 * Row);
-            copy_gm_to_cbuf_align_v2(b1 + Row, p + Gap * K * 128 * Unit, 0, Rows, Row, 0, 0, false,
-                                     hint, Row, 2 * Row);
+            int stripe = n / 2 * 32;
+            auto p = weight + (col * K + k * Step) * 128 * Unit + offset_n * 32;
+            copy_gm_to_cbuf_align_v2(b1, p, 0, Rows, stripe, 0, 0, false, hint, Row, 2 * stripe);
+            copy_gm_to_cbuf_align_v2(b1 + stripe, p + Gap * K * 128 * Unit, 0, Rows, stripe, 0, 0, false,
+                                     hint, Row, 2 * stripe);
         } else {
             constexpr int BytesB = Span * Width * Unit;
             // A short final page does not change the pitch between panels.
@@ -89,33 +120,34 @@ struct Project {
                                 aligned / 16, aligned / 16, false);
                 load_cbuf_to_ca_mx(offset / 16, (__cbuf__ void *)in_sf, 0, pair,
                                    aligned / 16, K0 / 64, Pairs, K0 / 64);
-                load_cbuf_to_cb_mx(offset / 16, (__cbuf__ void *)w_sf, 0, pair, Width / 16, K0 / 64, Pairs, K0 / 64);
-                load_cbuf_to_cb(b, (__cbuf__ int8_t *)b1 + part * Width, 0, 0, Width / 16, K0 / 32,
-                                Width / 16, Width / 16, false);
+                load_cbuf_to_cb_mx(offset / 16, (__cbuf__ void *)w_sf, 0, pair, n / 16, K0 / 64, Pairs, K0 / 64);
+                load_cbuf_to_cb(b, (__cbuf__ int8_t *)b1 + part * n, 0, 0, n / 16, K0 / 32,
+                                n / 16, n / 16, false);
             } else {
                 load_cbuf_to_ca((__ca__ BF *)a, (__cbuf__ BF *)a1 + part * aligned, 0, 0, aligned / 16,
                                 K0 / 16, aligned / 16, aligned / 16, false);
-                load_cbuf_to_cb((__cb__ BF *)b, (__cbuf__ BF *)b1 + part * Width, 0, 0, Width / 16, K0 / 16,
-                                Width / 16, Width / 16, false);
+                load_cbuf_to_cb((__cb__ BF *)b, (__cbuf__ BF *)b1 + part * n, 0, 0, n / 16, K0 / 16,
+                                n / 16, n / 16, false);
             }
             if (pass + 1 == Passes)
                 set_flag(PIPE_MTE1, PIPE_MTE2, slot);
             sync<PIPE_MTE1, PIPE_M>(call & 1);
             if constexpr (MX) {
-                mad_mx(c, (__ca__ float8_e4m3_t *)a, (__cb__ float8_e4m3_t *)b, m, K0, Width,
+                mad_mx(c, (__ca__ float8_e4m3_t *)a, (__cb__ float8_e4m3_t *)b, m, K0, n,
                        0, true, false, k == 0 && pass == 0);
             } else {
-                mad(c, (__ca__ BF *)a, (__cb__ BF *)b, m, K0, Width, 0, true, false, k == 0 && pass == 0);
+                mad(c, (__ca__ BF *)a, (__cb__ BF *)b, m, K0, n, 0, true, false, k == 0 && pass == 0);
             }
             set_flag(PIPE_M, PIPE_MTE1, ab);
         }
     }
 
-    __aicore__ static inline void run(Data x, Data xs, Data weight, Data ws, __gm__ BF *y, int rows) {
+    __aicore__ static inline void run(Data x, Data xs, Data weight, Data ws, __gm__ BF *y, int rows,
+                                      ProjectionGrid grid) {
         int sequence = 0;
         int core = get_block_idx(), cores = get_block_num();
         int M = MaxM;
-        if constexpr (Tall && !Paired) {
+        if constexpr (Tall && !Wide) {
             int blocks = (rows + MaxM - 1) / MaxM;
             int waves = (blocks * Cols + cores - 1) / cores;
             int slots = waves * cores / Cols;
@@ -125,11 +157,22 @@ struct Project {
             M = target < MaxM ? target : MaxM;
         }
         set_loop3_para(1);
-        int tasks = ((rows + M - 1) / M) * Cols;
+        int tasks = Wide ? grid.tasks : ((rows + M - 1) / M) * Cols;
         for (int job = core; job < tasks; job += cores, ++sequence) {
             int first = (job / Cols) * M;
-            int col = (job % Cols) * (Paired ? 1 : Branches);
+            int col = job % Cols;
             int m = rows - first > M ? M : rows - first;
+            int n = Width, offset_n = 0;
+            if constexpr (Wide) {
+                auto tile = grid.tile(job);
+                first = tile.first;
+                m = tile.count;
+                col = tile.panel * (Paired ? 1 : 2);
+                if constexpr (Paired) {
+                    n = tile.width * 2;
+                    offset_n = tile.offset;
+                }
+            }
             int aligned = (m + 15) & ~15;
             int side = sequence & 1;
             auto page = static_cast<event_t>(4 + side);
@@ -144,26 +187,29 @@ struct Project {
                 set_mte2_nz_para((uint64_t(Pairs) << 32) | (1ULL << 16) | 1);
                 copy_gm_to_cbuf_multi_dn2nz((__cbuf__ uint16_t *)in_sf, (__gm__ uint16_t *)(xs + first * (K / 32)),
                                             0, K / 32, 0, Pairs, m, 0, false);
-                copy_gm_to_cbuf_align_v2(w_sf, ws + col * Block, 0, 1, Block, 0, 0, false, hint, Block, Block);
+                int size = Paired ? n / 2 * (K / 32) : Block;
+                auto sf = ws + col * Block + offset_n * (K / 32);
+                copy_gm_to_cbuf_align_v2(w_sf, sf, 0, 1, size, 0, 0, false, hint, size, size);
                 if constexpr (Wide)
-                    copy_gm_to_cbuf_align_v2(w_sf + Block, ws + (col + Gap) * Block, 0, 1, Block, 0, 0, false,
-                                             hint, Block, Block);
+                    copy_gm_to_cbuf_align_v2(w_sf + size, sf + Gap * Block, 0, 1, size, 0, 0, false,
+                                             hint, size, size);
             }
             if (sequence >= Slots)
                 wait_flag(PIPE_FIX, PIPE_M, static_cast<event_t>(output));
             set_mte2_nz_para((uint64_t(aligned) << 32) | (1ULL << 16) | 1);
             for (int k = 0; k < K / Step; ++k)
-                accumulate<Step>(x, weight, in_sf, w_sf, c, first, col, m, aligned, sequence, k, hint);
+                accumulate<Step>(x, weight, in_sf, w_sf, c, first, col, m, aligned, sequence, k, hint, offset_n, n);
             // Down has K=4224. Keep 16 full MX pages and read exactly 128
             // channels on the last one, with no padding between output panels.
             if constexpr (K % Step)
-                accumulate<K % Step>(x, weight, in_sf, w_sf, c, first, col, m, aligned, sequence, K / Step, hint);
+                accumulate<K % Step>(x, weight, in_sf, w_sf, c, first, col, m, aligned, sequence, K / Step,
+                                     hint, offset_n, n);
             if constexpr (MX)
                 set_flag(PIPE_MTE1, PIPE_MTE2, page);
             sync<PIPE_M, PIPE_FIX>(side);
             if constexpr (Paired) {
-                store_gate(c, 0, m, aligned);
-                store_gate(c + 128 * aligned, 1, m, aligned);
+                store_gate(c, 0, m, aligned, n / 2);
+                store_gate(c + n / 2 * aligned, 1, m, aligned, n / 2);
             } else {
                 constexpr uint64_t mode = uint64_t(QuantMode_t::F322BF16);
                 uint64_t shape = (uint64_t(N) << 32) | (uint64_t(m) << 16) | (uint64_t(Width) << 4);
@@ -192,14 +238,14 @@ struct Project {
     }
 };
 
-template <int K, int N, bool MX = true, bool Wide = false>
+template <int K, int N, bool MX = true>
 __aicore__ inline void dense(Data x, Data xs, Data weight, Data ws, __gm__ BF *y, int rows) {
     // Taller projections amortize each weight load over more rows.
-    // A 256-by-256 result occupies all of L0C, so it uses a single slot.
+    // Narrow latent and shared projections schedule their own rows.
     if (rows >= (N == 1536 ? 384 : 192))
-        Project<K, N, true, MX, false, Wide>::run(x, xs, weight, ws, y, rows);
+        Project<K, N, true, MX>::run(x, xs, weight, ws, y, rows, {});
     else
-        Project<K, N, false, MX, false, Wide>::run(x, xs, weight, ws, y, rows);
+        Project<K, N, false, MX>::run(x, xs, weight, ws, y, rows, {});
 }
 #endif
 } // namespace kimi_moe
