@@ -55,49 +55,62 @@ __simd_callee__ inline void encode(vector_f32 value, __ubuf__ uint8_t *dst, __ub
 
 __aicore__ inline void normalize_latent(Grid grid, __gm__ float *projected, int stride, __gm__ BF *c, __gm__ BF *gain,
                                         __gm__ uint8_t *payload, __gm__ uint8_t *scales, int rows, float eps) {
+    // Stage contiguous rows in UB and issue one DMA per tensor and chunk.
+    // The 30-byte exponent rows have a padded stride in UB only.
+    constexpr int Rows = 32;
+    constexpr int ScaleStride = 32;
+    constexpr int Norm = 2048, Payload = Norm + Rows * Latent * sizeof(BF);
+    constexpr int Codes = Payload + Rows * Latent, Raw = Codes + Rows * ScaleStride;
+    static_assert(Raw + Rows * Latent * sizeof(float) <= 248 * 1024);
     auto w = ub<BF>(0);
-    auto x = ub<BF>(2048);
-    auto raw = ub<float>(6144);
-    auto y = ub<uint8_t>(4096);
-    auto codes = ub<uint16_t>(5120);
-    load(w, gain, 1, Latent, Latent);
-    int lane = grid.id * 2 + grid.lane;
-    for (int row = lane; row < rows; row += grid.workers * 2) {
-        load(raw, projected + row * stride, 1, Latent, Latent);
+    int lane = grid.id * 2 + grid.lane, workers = grid.workers * 2;
+    int begin = lane * rows / workers, end = (lane + 1) * rows / workers;
+    if (begin < end)
+        load(w, gain, 1, Latent, Latent);
+    for (int first = begin; first < end; first += Rows) {
+        int count = end - first < Rows ? end - first : Rows;
+        load(ub<float>(Raw), projected + first * stride, count, Latent, stride);
         sync<PIPE_MTE2, PIPE_V>();
-        __VEC_SCOPE__ {
-            auto all = pset_b32(PAT_ALL);
-            vector_f32 ss, total, inv, one;
-            vbr(ss, 0.f);
-            vbr(one, 1.f);
-            for (uint16_t i = 0; i < static_cast<uint16_t>(Latent / 64); ++i) {
-                vector_f32 a;
-                vlds(a, raw, i * 64, NORM);
-                vmula(ss, a, a, all);
-            }
-            vcadd(total, ss, all, MODE_ZEROING);
-            vdup(inv, total, all, POS_LOWEST, MODE_ZEROING);
-            vmuls(inv, inv, 1.f / Latent, all, MODE_ZEROING);
-            vadds(inv, inv, eps, all, MODE_ZEROING);
-            vsqrt(inv, inv, all, MODE_ZEROING);
-            vdiv(inv, one, inv, all, MODE_ZEROING);
-            for (uint16_t i = 0; i < static_cast<uint16_t>(Latent / 64); ++i) {
-                vector_bf16 gamma, rounded;
-                vector_f32 a, b;
-                vlds(a, raw, i * 64, NORM);
-                vlds(gamma, w, i * 64, UNPK_B16);
-                vcvt(b, gamma, all, PART_EVEN);
-                vmul(a, a, inv, all, MODE_ZEROING);
-                vmul(a, a, b, all, MODE_ZEROING);
-                vcvt(rounded, a, all, ROUND_R, RS_DISABLE, PART_EVEN);
-                vsts(rounded, x, i * 64, PK_B32, all);
-                encode(a, y, codes, i, i);
+        for (int row = 0; row < count; ++row) {
+            auto raw = ub<float>(Raw) + row * Latent;
+            auto x = ub<BF>(Norm) + row * Latent;
+            auto y = ub<uint8_t>(Payload) + row * Latent;
+            auto codes = ub<uint16_t>(Codes + row * ScaleStride);
+            __VEC_SCOPE__ {
+                auto all = pset_b32(PAT_ALL);
+                vector_f32 ss, total, inv, one;
+                vbr(ss, 0.f);
+                vbr(one, 1.f);
+                for (uint16_t i = 0; i < static_cast<uint16_t>(Latent / 64); ++i) {
+                    vector_f32 a;
+                    vlds(a, raw, i * 64, NORM);
+                    vmula(ss, a, a, all);
+                }
+                vcadd(total, ss, all, MODE_ZEROING);
+                vdup(inv, total, all, POS_LOWEST, MODE_ZEROING);
+                vmuls(inv, inv, 1.f / Latent, all, MODE_ZEROING);
+                vadds(inv, inv, eps, all, MODE_ZEROING);
+                vsqrt(inv, inv, all, MODE_ZEROING);
+                vdiv(inv, one, inv, all, MODE_ZEROING);
+                for (uint16_t i = 0; i < static_cast<uint16_t>(Latent / 64); ++i) {
+                    vector_bf16 gamma, rounded;
+                    vector_f32 a, b;
+                    vlds(a, raw, i * 64, NORM);
+                    vlds(gamma, w, i * 64, UNPK_B16);
+                    vcvt(b, gamma, all, PART_EVEN);
+                    vmul(a, a, inv, all, MODE_ZEROING);
+                    vmul(a, a, b, all, MODE_ZEROING);
+                    vcvt(rounded, a, all, ROUND_R, RS_DISABLE, PART_EVEN);
+                    vsts(rounded, x, i * 64, PK_B32, all);
+                    encode(a, y, codes, i, i);
+                }
             }
         }
         sync<PIPE_V, PIPE_MTE3>();
-        store(c + row * Latent, x, 1, Latent, Latent);
-        store(payload + row * Latent, y, 1, Latent, Latent);
-        store(scales + row * (Latent / 32), (__ubuf__ uint8_t *)codes, 1, Latent / 32, Latent / 32);
+        store(c + first * Latent, ub<BF>(Norm), count, Latent, Latent);
+        store(payload + first * Latent, ub<uint8_t>(Payload), count, Latent, Latent);
+        copy_ubuf_to_gm_align_v2(scales + first * (Latent / 32), ub<uint8_t>(Codes), 0, count, Latent / 32, 0,
+                                 Latent / 32, ScaleStride);
         pipe_barrier(PIPE_ALL);
     }
 }

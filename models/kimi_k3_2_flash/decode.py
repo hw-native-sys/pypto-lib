@@ -161,9 +161,19 @@ def dimensions(batch, heads, steps):
 
 
 def scratch_bytes(rows, heads):
-    # BF16 latent and MXFP8 copy, FP32 QKV, BF16 gate/decay/beta and MXFP8 gated output.
+    # Keep the direct launcher's buffer contract for existing shared libraries.
     width = heads * DV
     return rows * (3 * LATENT + LATENT // 32 + 12 * width + width // 32 + 2 * max(16, heads))
+
+
+def _workspace_bytes(rows, heads):
+    # The graph returns the BF16 latent separately. The FP32 projection
+    # and the MXFP8 input to Wo share storage across the last norm barrier.
+    width = heads * DV
+    shared = max(LATENT * FP.itemsize, width + width // 32)
+    value = width * FP.itemsize if heads == 64 else 0
+    decay_and_beta = (heads * DK + max(16, heads)) * BF.itemsize
+    return rows * (LATENT + LATENT // 32 + shared + value + decay_and_beta)
 
 
 def pack_nz(matrix):
@@ -513,7 +523,7 @@ def run_golden(case, options):
         compare_fn=tolerances(case),
         atol=0.005,
         rtol=0.01,
-        constexpr={"scratch_size": size - rows * LATENT * BF.itemsize},
+        constexpr={"scratch_size": _workspace_bytes(rows, heads)},
         config=dict(backend_type="a5", execution_mode=False, device_id=options.device or 0),
         a5_default_runtime="host_build_graph",
         return_tensors=True,

@@ -38,19 +38,43 @@ template <class T> __aicore__ inline void store(__gm__ T *dst, __ubuf__ T *src, 
 
 constexpr int Hidden = 4352, Latent = 960, DK = 64, DV = 128;
 
-// Arrive from both Vector subblocks, synchronize all Cube workers and
-// release both subblocks. Idle workers participate in every barrier.
-__aicore__ inline void barrier() {
+// A Vector subblock consumes 64 rows of a TP8 head or 128 of a TP1
+// head. The TP8 value plane fits above the smaller Q/K and gate tile.
+template <int Heads> struct HeadInput {
+    static constexpr int Rows = Heads == 8 ? 64 : 128;
+    float query[Rows * DK];
+    float key[Rows * DK];
+    BF gate[Rows * DV];
+};
+
+constexpr int InputBase = 248 * 1024 - sizeof(HeadInput<64>);
+static_assert(sizeof(HeadInput<8>) + 64 * DV * sizeof(float) <= sizeof(HeadInput<64>));
+
+template <int Heads> __aicore__ inline __ubuf__ HeadInput<Heads> *head_input() {
+    return ub<HeadInput<Heads>>(InputBase);
+}
+
+__aicore__ inline __ubuf__ float *head_value() {
+    return ub<float>(InputBase + sizeof(HeadInput<8>));
+}
+
+// The two Vector subblocks release their head input and finish writing
+// the previous output. On a full grid the next head can go directly to
+// those same subblocks. Only Wo has to wait for outputs from all heads.
+__aicore__ inline void end_stage(bool defer_wait = false) {
     pipe_barrier(PIPE_ALL);
 #ifdef __DAV_CUBE__
     wait_intra_block(PIPE_S, 0);
     wait_intra_block(PIPE_S, 16);
     ffts_cross_core_sync(PIPE_FIX, (1u << 8) | 1u);
+    if (defer_wait)
+        return;
     wait_flag_dev(PIPE_S, 1);
     set_intra_block(PIPE_S, 2);
     set_intra_block(PIPE_S, 18);
 #elif defined(__DAV_VEC__)
     set_intra_block(PIPE_MTE3, 0);
-    wait_intra_block(PIPE_S, 2);
+    if (!defer_wait)
+        wait_intra_block(PIPE_S, 2);
 #endif
 }

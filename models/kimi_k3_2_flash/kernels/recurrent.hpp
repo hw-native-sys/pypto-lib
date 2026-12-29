@@ -251,10 +251,13 @@ __simd_callee__ inline void gate_output(__ubuf__ float *value, __ubuf__ BF *g, _
 // stores for padded scale rows clear a full 256-byte register.
 template <int S, int BetaWidth> struct HeadScratch {
     float state[DV * DK];
-    float projections[S * (2 * DK + DV)];
+    float value[S * DV];
     BF history[(S + 3) * (2 * DK + DV)];
-    float filter[4 * (2 * DK + DV)];
-    BF gate[S * DV];
+    // The convolution finishes reading the filter before project_state.
+    union {
+        float filter[4 * (2 * DK + DV)];
+        float dots[2 * S * DV];
+    };
     BF raw_decay[S * DK];
     BF beta[S * BetaWidth];
     float log_a[8];
@@ -263,7 +266,6 @@ template <int S, int BetaWidth> struct HeadScratch {
     BF qkv[S * (2 * DK + DV)];
     float unit[2 * S * DK];
     float decay[S * DK];
-    float dots[2 * S * DV];
     float updates[S * DV];
     half key[S * DK];
     float weighted[2 * S * DK];
@@ -276,39 +278,39 @@ template <int S, int BetaWidth> struct HeadScratch {
 // A worker owns all positions of a single request and head. The five
 // state tensors share a block number and have independent block pitches.
 template <int Heads, int S>
-__aicore__ inline void scan(Grid grid, __gm__ float *raw, __gm__ BF *g, __gm__ BF *beta, __gm__ BF *gate, __gm__ float *filter,
-                            __gm__ BF *pool, __gm__ float *checkpoint, __gm__ float *u, __gm__ half *key,
-                            __gm__ float *decay, __gm__ int *ids, __gm__ int *accepted, __gm__ float *log_a,
-                            __gm__ float *bias, __gm__ float *norm, __gm__ uint8_t *out, __gm__ uint8_t *scales,
-                            int batch, int blocks, int64_t conv_pitch, int64_t state_pitch, int64_t u_pitch,
-                            int64_t k_pitch, int64_t d_pitch, float scale, float lower, float eps) {
+__aicore__ inline void scan(int h, __ubuf__ HeadInput<Heads> *input, __gm__ float *value, __gm__ BF *g, __gm__ BF *beta,
+                            __gm__ float *filter, __gm__ BF *pool, __gm__ float *checkpoint, __gm__ float *u,
+                            __gm__ half *key, __gm__ float *decay, __gm__ int *ids, __gm__ int *accepted,
+                            __gm__ float *log_a, __gm__ float *bias, __gm__ float *norm, __gm__ uint8_t *out,
+                            __gm__ uint8_t *scales, int batch, int blocks, int64_t conv_pitch, int64_t state_pitch,
+                            int64_t u_pitch, int64_t k_pitch, int64_t d_pitch, float scale, float lower, float eps) {
     constexpr int P = Heads * DV, Q = Heads * DK, BN = Heads < 16 ? 16 : Heads;
     using Buffers = HeadScratch<S, BN>;
     constexpr int Bank = sizeof(Buffers);
     static_assert(DV == 2 * DK && (S == 4 || S == 8));
-    static_assert(Bank % 32 == 0 && 2 * Bank + DV * sizeof(float) <= 248 * 1024);
+    static_assert(Bank % 32 == 0 && 2 * Bank + DV * sizeof(float) <= InputBase);
     auto gain = ub<float>(2 * Bank);
     load(gain, norm, 1, DV, DV);
-    int worker = grid.id * 2 + grid.lane;
-    int workers = grid.workers * 2;
-    for (int job = worker, bank = 0; job < batch * Heads; job += workers, bank ^= 1) {
-        int req = job / Heads, h = job % Heads, row = req * S;
+    for (int req = 0; req < batch; ++req) {
+        int row = req * S, bank = req & 1;
         int slot = ids[req], n = accepted[req];
         bool live = slot > 0 && slot < blocks && n >= 0 && n <= S;
         int base = bank * Bank;
         auto ev = static_cast<event_t>(bank);
         auto work = ub<Buffers>(base);
-        auto x = work->projections;
+        auto q = input->query + row * DK;
+        auto k = input->key + row * DK;
+        auto gate = input->gate + row * DV;
+        auto v = Heads == 8 ? head_value() + row * DV : work->value;
         auto hist = work->history;
         auto f = work->filter;
         auto qkv = work->qkv;
-        if (job >= 2 * workers)
+        if (req >= 2)
             wait_flag(PIPE_MTE3, PIPE_MTE2, ev);
         if (live) {
             load(work->state, checkpoint + slot * state_pitch + h * DV * DK, 1, DV * DK, DV * DK);
             load(work->log_a, log_a + h, 1, 1, 1);
             load(work->bias, bias + h * DK, 1, DK, DK);
-            load(work->gate, gate + row * P + h * DV, S, DV, P);
             load(work->raw_decay, g + row * Q + h * DK, S, DK, Q);
             load(work->beta, beta + row * BN, 1, S * BN, S * BN);
             int start = n > 0 ? n - 1 : 0;
@@ -318,15 +320,25 @@ __aicore__ inline void scan(Grid grid, __gm__ float *raw, __gm__ BF *g, __gm__ B
                 int col = z * Q + h * width;
                 load(hist + z * (S + 3) * DK, pool + slot * conv_pitch + start * 2 * P + col, 3, width, 2 * P);
                 load(f + z * 4 * DK, filter + col, 4, width, 2 * P);
-                load(x + z * S * DK, raw + row * 2 * P + col, S, width, 2 * P);
             }
-            set_flag(PIPE_MTE2, PIPE_V, ev);
-            wait_flag(PIPE_MTE2, PIPE_V, ev);
+        }
+        // Prefetch independent PA data while FIX is publishing this
+        // head. Even an inactive first request consumes the signal.
+        if (req == 0)
+            wait_intra_block(PIPE_S, 4);
+        if constexpr (Heads == 64) {
+            // The same Cube wrote both TP1 value heads before signaling.
+            if (live)
+                load(work->value, value + row * P + h * DV, S, DV, P);
+        }
+        set_flag(PIPE_MTE2, PIPE_V, ev);
+        wait_flag(PIPE_MTE2, PIPE_V, ev);
+        if (live) {
             // Run Q, K and V together, then release history to MTE3.
             __VEC_SCOPE__ {
-                mix<S, DK>(x, hist, f, qkv);
-                mix<S, DK>(x + S * DK, hist + (S + 3) * DK, f + 4 * DK, qkv + S * DK);
-                mix<S, DV>(x + S * DV, hist + (S + 3) * DV, f + 4 * DV, qkv + S * DV);
+                mix<S, DK>(q, hist, f, qkv);
+                mix<S, DK>(k, hist + (S + 3) * DK, f + 4 * DK, qkv + S * DK);
+                mix<S, DV>(v, hist + (S + 3) * DV, f + 4 * DV, qkv + S * DV);
             }
             set_flag(PIPE_V, PIPE_MTE3, ev);
             wait_flag(PIPE_V, PIPE_MTE3, ev);
@@ -344,7 +356,7 @@ __aicore__ inline void scan(Grid grid, __gm__ float *raw, __gm__ BF *g, __gm__ B
                 coefficients<S>(work->unit, work->decay, work->weighted, work->kk, work->kq);
                 project_state<S>(work->state, work->weighted, work->dots);
                 triangular_solve<S>(work->dots, work->kk, work->kq, work->weight, qkv + S * DV, work->updates);
-                gate_output<S>(work->dots + S * DV, work->gate, gain, work->output, work->codes, eps);
+                gate_output<S>(work->dots + S * DV, gate, gain, work->output, work->codes, eps);
             }
             set_flag(PIPE_V, PIPE_MTE3, ev);
             wait_flag(PIPE_V, PIPE_MTE3, ev);
@@ -352,7 +364,6 @@ __aicore__ inline void scan(Grid grid, __gm__ float *raw, __gm__ BF *g, __gm__ B
             store(key + slot * k_pitch + h * S * DK, work->key, 1, S * DK, S * DK);
             store(decay + slot * d_pitch + h * S * DK, work->decay, 1, S * DK, S * DK);
         } else {
-            sync<PIPE_MTE2, PIPE_V>();
             __VEC_SCOPE__ {
                 vector_u8 zeros;
                 vbr(zeros, (uint8_t)0);
@@ -366,7 +377,7 @@ __aicore__ inline void scan(Grid grid, __gm__ float *raw, __gm__ BF *g, __gm__ B
         store(out + row * P + h * DV, work->output, S, DV, P);
         copy_ubuf_to_gm_align_v2(scales + row * (P / 32) + h * 4, (__ubuf__ uint8_t *)work->codes, 0, S, 4, 0,
                                  P / 32, 32);
-        if (job + 2 * workers < batch * Heads)
+        if (req + 2 < batch)
             set_flag(PIPE_MTE3, PIPE_MTE2, ev);
     }
 }

@@ -17,75 +17,169 @@ __aicore__ inline void write_tile(__gm__ T *out, int width, __cc__ float *tile, 
     copy_matrix_cc_to_gm(out, tile, shape, ctrl);
 }
 
-// Each scale pair covers a 64-column slice of K. Transpose the two
-// ND exponent planes once per tile and keep them above the data ring.
-template <int Depth, int N, int M, class T>
-__aicore__ inline void project(__gm__ uint8_t *x, __gm__ uint8_t *xs, __gm__ uint8_t *w, __gm__ uint8_t *ws,
-                               __gm__ T *out, int width, int stride, int rows) {
-    constexpr int K = Depth == Latent ? 192 : (N > 128 ? 128 : 256);
-    constexpr int Banks = 4, Pairs = Depth / 64, ScaleBase = Banks * (M + N) * K;
-    static_assert(Depth % K == 0 && K % 64 == 0);
-    static_assert((M + N) * (Banks * K + Depth / 32) <= 512 * 1024);
+template <int Depth, int N> struct Stripe {
+    __gm__ uint8_t *w;
+    __gm__ uint8_t *ws;
+    int width;
+
+    __aicore__ inline void load_scales(__cbuf__ uint16_t *dst) {
+        constexpr int Pairs = Depth / 64;
+        copy_gm_to_cbuf_multi_dn2nz(dst, (__gm__ uint16_t *)ws, 0, Pairs * 2, 0, Pairs, N, 0, false);
+    }
+
+    __aicore__ inline void load_data(__cbuf__ uint8_t *dst, int k, int size) {
+        copy_gm_to_cbuf_align_v2(dst, w + k * width, 0, size / 32, N * 32, 0, 0, false, 0, width * 32, N * 32);
+    }
+};
+
+// Gather one head from [all Q, all K] and gate into a single NZ B tile.
+// The three projections share the same latent A and exponent loads.
+struct HeadProjection {
+    __gm__ uint8_t *qk;
+    __gm__ uint8_t *qks;
+    __gm__ uint8_t *gate;
+    __gm__ uint8_t *gs;
+    int width;
+    static constexpr int N = 2 * DK + DV;
+
+    __aicore__ inline void load_scales(__cbuf__ uint16_t *dst) {
+        constexpr int Pairs = Latent / 64;
+        auto qs = (__gm__ uint16_t *)qks;
+        auto ks = qs + width / 2 * Pairs;
+        copy_gm_to_cbuf_multi_dn2nz(dst, qs, 0, Pairs * 2, 0, Pairs, DK, 0, false);
+        copy_gm_to_cbuf_multi_dn2nz(dst + DK * Pairs, ks, 0, Pairs * 2, 0, Pairs, DK, 0, false);
+        copy_gm_to_cbuf_multi_dn2nz(dst + 2 * DK * Pairs, (__gm__ uint16_t *)gs, 0, Pairs * 2, 0, Pairs, DV, 0,
+                                    false);
+    }
+
+    __aicore__ inline void load_data(__cbuf__ uint8_t *dst, int k, int size) {
+        auto q = qk + k * width;
+        auto key = q + (width / 2) * 32;
+        copy_gm_to_cbuf_align_v2(dst, q, 0, size / 32, DK * 32, 0, 0, false, 0, width * 32, N * 32);
+        copy_gm_to_cbuf_align_v2(dst + DK * 32, key, 0, size / 32, DK * 32, 0, 0, false, 0, width * 32, N * 32);
+        copy_gm_to_cbuf_align_v2(dst + 2 * DK * 32, gate + k * width, 0, size / 32, DV * 32, 0, 0, false, 0,
+                                 width * 32, N * 32);
+    }
+};
+
+// Each half of L0C can hold one 128 x 256 FP32 tile. TP1 pairs heads
+// across halves. TP8 puts the V projection in the second half.
+constexpr int HeadBytes = 128 * HeadProjection::N * sizeof(float);
+static_assert(2 * HeadBytes <= 256 * 1024 && DV <= HeadProjection::N);
+__aicore__ inline __cc__ float *accumulator(int index) {
+    return (__cc__ float *)(uintptr_t)(index * HeadBytes);
+}
+
+template <int Width>
+__aicore__ inline void split_rows(__ubuf__ float *dst, __cc__ float *src, int rows) {
+    copy_matrix_cc_to_ub(dst, src, 0, Width, rows, Width, rows, 1, false, 0, 0, QuantMode_t::NoQuant, 0, false,
+                         true, 0, 0, false, false, 0, false, false, false, false, false, false);
+}
+
+template <int Width, class T>
+__aicore__ inline void write_lane(__ubuf__ T *dst, __cc__ float *src, int rows, int stride, int lane) {
+    constexpr auto Mode = sizeof(T) == 4 ? QuantMode_t::NoQuant : QuantMode_t::F322BF16;
+    copy_matrix_cc_to_ub(dst, src, 0, Width, rows, Width, stride, 0, lane != 0, 0, 0, Mode, 0, false, true,
+                         0, 0, false, false, 0, false, false, false, false, false, false);
+}
+
+// Publish after the preceding scan has released UB and before Wo
+// reuses L0C. BF16 conversion requires one FIX move per destination.
+template <int Heads>
+__aicore__ inline void publish_head(int rows) {
+    auto dst = head_input<Heads>();
+    set_loop3_para(1);
+    if constexpr (Heads == 8) {
+        split_rows<DV>(head_value(), accumulator(1), rows);
+        split_rows<DK>(dst->query, accumulator(0), rows);
+        split_rows<DK>(dst->key, accumulator(0) + DK * rows, rows);
+    }
+#pragma unroll
+    for (int lane = 0; lane < 2; ++lane) {
+        if constexpr (Heads == 8) {
+            // Offset inside a 16-column NZ block, with full source stride.
+            auto gate = accumulator(0) + 2 * DK * rows + lane * (rows / 2) * 16;
+            write_lane<DV>(dst->gate, gate, rows / 2, rows, lane);
+        } else {
+            auto src = accumulator(lane);
+            write_lane<DK>(dst->query, src, rows, rows, lane);
+            write_lane<DK>(dst->key, src + DK * rows, rows, rows, lane);
+            write_lane<DV>(dst->gate, src + 2 * DK * rows, rows, rows, lane);
+        }
+        set_intra_block(PIPE_FIX, 4 + lane * 16);
+    }
+    sync<PIPE_FIX, PIPE_M>();
+}
+
+// Each L0 slot holds 32 KiB. Group two 128-wide K slices into
+// one L1 transfer for the head projections and the wide TP1 V tile.
+// Fetch the exponent pairs once and trim the last slice in units of 64.
+template <int Depth, int N, int M, class Tile>
+__aicore__ inline void project(__gm__ uint8_t *x, __gm__ uint8_t *xs, Tile tile, int rows,
+                               __cc__ float *acc) {
+    constexpr int K = M > 128 || N > 160 ? 128 : (N > 128 ? 192 : 256);
+    constexpr int Group = Depth == Latent || (Depth == Hidden && N == 256) ? 2 : 1;
+    constexpr int Banks = Group == 2 ? 3 : 4, Pairs = Depth / 64, ScaleBase = Banks * (M + N) * K * Group;
+    static_assert(Depth % 64 == 0 && M % 16 == 0 && N % 16 == 0);
+    static_assert((M + N) * (Banks * K * Group + Depth / 32) <= 512 * 1024);
     static_assert(K * M <= 32768 && K * N <= 32768);
+    static_assert(M * N * sizeof(float) <= 256 * 1024);
     auto sa = (__cbuf__ uint16_t *)ScaleBase;
     auto sb = sa + M * Pairs;
     set_loop3_para(1);
     set_mte2_nz_para((uint64_t(Pairs) << 32) | (1ULL << 16) | 1);
     copy_gm_to_cbuf_multi_dn2nz(sa, (__gm__ uint16_t *)xs, 0, Pairs * 2, 0, Pairs, rows, 0, false);
-    copy_gm_to_cbuf_multi_dn2nz(sb, (__gm__ uint16_t *)ws, 0, Pairs * 2, 0, Pairs, N, 0, false);
+    tile.load_scales(sb);
     set_mte2_nz_para((uint64_t(rows) << 32) | (1ULL << 16) | 1);
     for (int i = 0; i < Banks; ++i)
         set_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(i));
     for (int i = 0; i < 2; ++i)
         set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(i));
     for (int k = 0; k < Depth; k += K) {
-        int bank = (k / K) % Banks, slot = (k / K) % 2;
+        int size = Depth - k < K ? Depth - k : K;
+        int slice = (k / K) % Group, bank = (k / K / Group) % Banks, slot = (k / K) % 2;
         auto ev = static_cast<event_t>(bank);
         auto id = static_cast<event_t>(slot);
-        auto a = (__cbuf__ uint8_t *)(uintptr_t)(bank * (M + N) * K);
-        auto b = a + M * K;
+        auto a = (__cbuf__ uint8_t *)(uintptr_t)(bank * (M + N) * K * Group);
+        auto b = a + M * K * Group;
         auto a0 = (__ca__ uint8_t *)(uintptr_t)(slot * 32768);
         auto b0 = (__cb__ uint8_t *)(uintptr_t)(slot * 32768);
-        wait_flag(PIPE_MTE1, PIPE_MTE2, ev);
-        copy_gm_to_cbuf_multi_nd2nz(a, x + k, 0, Depth, 0, rows, K, 0, false);
-        copy_gm_to_cbuf_align_v2(b, w + k * width, 0, K / 32, N * 32, 0, 0, false, 0, width * 32, N * 32);
-        set_flag(PIPE_MTE2, PIPE_MTE1, ev);
-        wait_flag(PIPE_MTE2, PIPE_MTE1, ev);
+        if (slice == 0) {
+            int span = Depth - k < Group * K ? Depth - k : Group * K;
+            wait_flag(PIPE_MTE1, PIPE_MTE2, ev);
+            copy_gm_to_cbuf_multi_nd2nz(a, x + k, 0, Depth, 0, rows, span, 0, false);
+            tile.load_data(b, k, span);
+            set_flag(PIPE_MTE2, PIPE_MTE1, ev);
+            wait_flag(PIPE_MTE2, PIPE_MTE1, ev);
+        }
+        a += slice * K * rows;
+        b += slice * K * N;
         wait_flag(PIPE_M, PIPE_MTE1, id);
-        load_cbuf_to_ca(a0, a, 0, 0, rows / 16, K / 32, rows / 16, rows / 16, false);
-        load_cbuf_to_cb(b0, b, 0, 0, N / 16, K / 32, N / 16, N / 16, false);
-        load_cbuf_to_ca_mx(slot * 2048, sa, 0, k / 64, rows / 16, K / 64, Pairs, K / 64);
-        load_cbuf_to_cb_mx(slot * 2048, sb, 0, k / 64, N / 16, K / 64, Pairs, K / 64);
-        set_flag(PIPE_MTE1, PIPE_MTE2, ev);
+        load_cbuf_to_ca(a0, a, 0, 0, rows / 16, size / 32, rows / 16, rows / 16, false);
+        load_cbuf_to_cb(b0, b, 0, 0, N / 16, size / 32, N / 16, N / 16, false);
+        load_cbuf_to_ca_mx(slot * 2048, sa, 0, k / 64, rows / 16, size / 64, Pairs, size / 64);
+        load_cbuf_to_cb_mx(slot * 2048, sb, 0, k / 64, N / 16, size / 64, Pairs, size / 64);
+        if (slice + 1 == Group || k + K >= Depth)
+            set_flag(PIPE_MTE1, PIPE_MTE2, ev);
         set_flag(PIPE_MTE1, PIPE_M, id);
         wait_flag(PIPE_MTE1, PIPE_M, id);
-        mad_mx((__cc__ float *)0, (__ca__ float8_e4m3_t *)a0, (__cb__ float8_e4m3_t *)b0, rows, K, N, 0, false,
-               false, k == 0);
+        mad_mx(acc, (__ca__ float8_e4m3_t *)a0, (__cb__ float8_e4m3_t *)b0, rows, size, N, 0, false, false, k == 0);
         set_flag(PIPE_M, PIPE_MTE1, id);
     }
     sync<PIPE_M, PIPE_FIX>();
-    write_tile<M, N>(out, stride, (__cc__ float *)0, rows);
     for (int i = 0; i < Banks; ++i)
         wait_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(i));
     for (int i = 0; i < 2; ++i)
         wait_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(i));
-    pipe_barrier(PIPE_ALL);
 }
 
-// Four 160-column strips cover the same width as five 128-column strips.
-// Keep each strip contiguous across Q/K, gate and output projection jobs.
-template <int Depth, int Width, int Tiles, int M, class T>
+template <int Depth, int N, int M, class T>
 __aicore__ inline void project_strip(__gm__ uint8_t *x, __gm__ uint8_t *xs, __gm__ uint8_t *w, __gm__ uint8_t *ws,
-                                     __gm__ T *out, int panel, int stride, int height) {
-    constexpr int Wide = (Width - Tiles * 128) / 32;
-    static_assert(0 <= Wide && Wide <= Tiles && Wide * 160 + (Tiles - Wide) * 128 == Width);
-    int n = panel < Wide ? panel * 160 : Wide * 160 + (panel - Wide) * 128;
-    w += n * 32;
-    ws += n * (Depth / 32);
-    if (panel < Wide)
-        project<Depth, 160, M>(x, xs, w, ws, out + n, Width, stride, height);
-    else
-        project<Depth, 128, M>(x, xs, w, ws, out + n, Width, stride, height);
+                                     __gm__ T *out, int width, int n, int height) {
+    Stripe<Depth, N> tile{w + n * 32, ws + n * (Depth / 32), width};
+    project<Depth, N, M>(x, xs, tile, height, accumulator(0));
+    write_tile<M, N>(out + n, width, (__cc__ float *)0, height);
+    pipe_barrier(PIPE_ALL);
 }
 
 // A and beta share a BF16 latent panel. FIX rounds the 64-channel
@@ -127,6 +221,7 @@ __aicore__ inline void auxiliary(__gm__ BF *x, __gm__ BF *wa, __gm__ BF *wb, __g
     static_assert(Width % (Parts * Strip) == 0);
     static_assert((M * Latent + Banks * DK * Strip) * sizeof(BF) <= 512 * 1024);
     static_assert(2 * M * Strip * sizeof(float) <= 256 * 1024);
+    static_assert(M != 64 || 2 * M * Strip * sizeof(float) <= HeadBytes);
     static_assert(2 * DK * Strip * sizeof(BF) <= 64 * 1024);
     for (int i = 0; i < Banks; ++i)
         set_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(i));
