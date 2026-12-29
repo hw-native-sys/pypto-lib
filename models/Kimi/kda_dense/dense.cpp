@@ -20,31 +20,56 @@ constexpr int Pairs = Inner / PanelWidth;
 static_assert(Ranks == 2 && Width == 7168 && Inner == 4224);
 static_assert(Inner % PanelWidth == 0 && 2 * GateRows >= 256);
 
-// A Cube and its AIV1 walk the same Gate/Up pairs. FIX delivers both
-// 128-column panels directly to UB. AIV0 is free for peer writes.
+// Gate/Up has 33 paired panels and Down has 28. Balance the row
+// blocks first. Split the last wave only if at least two Cubes can
+// share each remaining tile. It then fits within one row block.
+template <bool Gate>
+__aicore__ inline ProjectionGrid schedule(int rows, int cores) {
+    constexpr int Groups = Gate ? Pairs : Width / 256;
+    constexpr int MaxRows = 256;
+    int blocks = (rows + MaxRows - 1) / MaxRows;
+    int height = ((rows + blocks - 1) / blocks + 15) & ~15;
+    int tasks = ((rows + height - 1) / height) * Groups;
+    int tail = tasks % cores;
+    int workers_per_tile = tail ? cores / tail : 1;
+    if (workers_per_tile == 1)
+        return {rows, Groups, height, tasks, tasks, 1, 1, height};
+    int last = (rows - 1) % height + 1;
+    // Both halves of a Gate/Up pair follow the same split. Keep
+    // complete groups of 32 channels and at most four row stripes.
+    int col_parts = Gate ? (workers_per_tile >= 8 ? 4 : workers_per_tile >= 4 ? 2 : 1) : 1;
+    int splits = workers_per_tile / col_parts;
+    if (splits > 4)
+        splits = 4;
+    int chunk = ((last + splits - 1) / splits + 15) & ~15;
+    int row_parts = (last + chunk - 1) / chunk;
+    int regular = tasks - tail;
+    int count = regular + tail * row_parts * col_parts;
+    return {rows, Groups, height, regular, count, row_parts, col_parts, chunk};
+}
+
+// FIX delivers matching Gate and Up stripes directly to AIV1 in UB.
+// AIV0 is free for peer writes.
 template <bool Tall, bool MX>
 __aicore__ inline void gate(Data x, Data xs, Data weight, Data ws, Data hidden, Data scales,
                             bool quantized, int rows) {
+    auto grid = schedule<true>(rows, get_block_num());
 #ifdef __DAV_CUBE__
     using Projection = Project<Width, 2 * Inner, Tall, MX, true>;
-    Projection::run(x, xs, weight, ws, nullptr, rows);
+    Projection::run(x, xs, weight, ws, nullptr, rows, grid);
 #else
-    constexpr int M = Tall ? 256 : 128;
     int core = get_block_idx(), cores = get_block_num();
     if (get_subblockid() == 0)
         return;
     set_intra_block(PIPE_S, 0);
     set_intra_block(PIPE_S, 1);
-    int tasks = ((rows + M - 1) / M) * Pairs;
-    for (int job = core; job < tasks; job += cores) {
-        int first = job / Pairs * M;
-        int col = job % Pairs;
-        int m = rows - first < M ? rows - first : M;
-        int index = first * Inner + col * PanelWidth;
+    for (int job = core; job < grid.tasks; job += cores) {
+        auto tile = grid.tile(job);
+        int index = tile.first * Inner + tile.panel * PanelWidth + tile.offset;
         if (quantized)
-            activate_pair<Inner, true>(hidden + index, scales + index / 32, m);
+            activate_pair<Inner, true>(hidden + index, scales + index / 32, tile.count, tile.width);
         else
-            activate_pair<Inner, true, false>(hidden + index * 2, nullptr, m);
+            activate_pair<Inner, true, false>(hidden + index * 2, nullptr, tile.count, tile.width);
     }
 #endif
 }
@@ -52,18 +77,20 @@ __aicore__ inline void gate(Data x, Data xs, Data weight, Data ws, Data hidden, 
 template <bool MX>
 __aicore__ inline void project_gate(Data x, Data xs, Data weight, Data ws, Data hidden, Data scales,
                                     bool quantized, int rows) {
-    if (rows >= 192)
+    if (rows > 128)
         gate<true, MX>(x, xs, weight, ws, hidden, scales, quantized, rows);
     else
         gate<false, MX>(x, xs, weight, ws, hidden, scales, quantized, rows);
 }
 
 #ifdef __DAV_CUBE__
+template <bool MX>
 __aicore__ inline void project_down(Data hidden, Data scales, Data weight, Data ws, Feature out, int rows) {
-    if (ws)
-        dense<Inner, Width, true, true>(hidden, scales, weight, ws, out, rows);
+    auto grid = schedule<false>(rows, get_block_num());
+    if (rows > 128)
+        Project<Inner, Width, true, MX, false, true>::run(hidden, scales, weight, ws, out, rows, grid);
     else
-        dense<Inner, Width, false, true>(hidden, nullptr, weight, nullptr, out, rows);
+        Project<Inner, Width, false, MX, false, true>::run(hidden, scales, weight, ws, out, rows, grid);
 }
 #endif
 
@@ -187,7 +214,10 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_first_dense(
             project_gate<false>(input, xs, wg, gs, hidden, scales, ds != nullptr, all);
         barrier();
 #ifdef __DAV_CUBE__
-        project_down(hidden, scales, wd, ds, current, all);
+        if (ds)
+            project_down<true>(hidden, scales, wd, ds, current, all);
+        else
+            project_down<false>(hidden, nullptr, wd, nullptr, current, all);
 #else
         // Retire the prior reduction before reusing the registered window
         // for the next gather. Both transfers overlap the current GEMMs.

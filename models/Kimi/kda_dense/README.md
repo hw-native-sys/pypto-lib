@@ -80,6 +80,18 @@ BF16 Down uses 33 reads of 128 channels. No weight or scale padding
 is required. The reduction adds the local and seven peer contributions
 in FP32 and rounds the final delta to BF16.
 
+The kernel chooses tiles separately for the two GEMMs using the live
+row count and the available Cubes. Gate/Up has 33 pairs of 128-column
+panels. Down has 28 tiles of 256 columns. If at least two Cubes can
+share each remaining tile in the last wave, they split its rows.
+Gate/Up can also split both branches into matching 32- or 64-column
+stripes. Each output retains the full K reduction in its original order.
+
+For example, 32 local rows produce 256 gathered rows. With 32 Cubes,
+the first wave handles 32 Gate/Up pairs. Sixteen Cubes share the last
+pair, each handling 64 rows and 32 columns from each branch. Down
+covers the same rows in a single wave of 28 tiles.
+
 AIV0 sends disjoint ranges across the available UB_CTP channels.
 With MXFP8 Gate/Up, each rank quantizes its input once before transfer
 and sends the scale bytes alongside the data. On long inputs, the
@@ -150,7 +162,7 @@ before requesting devices. The default case uses eight local rows.
 
 ```bash
 export TORCH_DEVICE_BACKEND_AUTOLOAD=0
-python -m models.Kimi.kda_dense.validate --prepare-dense "$DATA" --rows 8 16 32 64 128 256 3200
+python -m models.Kimi.kda_dense.validate --prepare-dense "$DATA" --rows 8 16 24 32 40 64 96 128 192 256 3200
 ```
 
 Inside one two-device allocation, run only the BF16 and MXFP8 Dense
