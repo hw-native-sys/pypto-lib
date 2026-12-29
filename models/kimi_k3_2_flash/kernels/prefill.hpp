@@ -111,7 +111,7 @@ __aicore__ inline void compute(Grid grid, __gm__ uint8_t *x, __gm__ uint8_t *xs,
     auto raw = (__gm__ float *)(temp + 3 * 2 * P);
     auto logits = (__gm__ BF *)(raw + capacity * 2 * P);
     // The preceding scan still needs its gate while Cube projects
-    // the next one. The last partial window uses the same pitch.
+    // the next one. A split single window shares one allocation.
     int buffers = tokens > Window ? 2 : 1;
     auto g = logits + capacity * buffers * P;
     auto beta = g + capacity * Q;
@@ -130,10 +130,19 @@ __aicore__ inline void compute(Grid grid, __gm__ uint8_t *x, __gm__ uint8_t *xs,
     auto ys = y + mx_rows * P;
     auto projected = (__gm__ float *)(ys + mx_rows * (P / 32));
 
-    // Prime the pipeline with half a window on long prompts. The
-    // offset moves the origin of subsequent windows, without copying
-    // or padding any leading tokens.
+    // Start the scan while Cube projects the remaining panels.
+    // TP1 divides a short prompt at a panel boundary. On TP8 keep
+    // the first half window intact so C and V can share a wave.
     int gap = tokens > Window ? Window / 2 : 0;
+    if constexpr (Heads == 64) {
+        if (tokens > Panel && tokens <= Window)
+            gap = Window - capacity / (2 * Panel) * Panel;
+    } else if (tokens >= Window / 2 + Panel) {
+        gap = Window / 2;
+    }
+    // With two parts in one window, place the second part right
+    // after the first. Longer prompts alternate two full buffers.
+    int pitch = tokens > Window ? Window : Window - gap;
     int last = (int64_t(tokens) + gap - 1) / Window;
     int tail = tokens - (int64_t(last) * Window - gap);
     if (tail % Panel) {
@@ -186,7 +195,7 @@ __aicore__ inline void compute(Grid grid, __gm__ uint8_t *x, __gm__ uint8_t *xs,
         int old_live = project_more ? (prev == 0 ? Window - gap : Window) : tail;
         int old_m = (old_live + Panel - 1) / Panel * Panel;
         if (!DirectGate && part >= 2) {
-            gate<Heads, 64>(grid, attention, logits + (part % 2) * capacity * P, norm, y, ys,
+            gate<Heads, 64>(grid, attention, logits + (part % 2) * pitch * P, norm, y, ys,
                             written, written, eps);
             pipe_barrier(PIPE_ALL);
         }
@@ -217,19 +226,19 @@ __aicore__ inline void compute(Grid grid, __gm__ uint8_t *x, __gm__ uint8_t *xs,
         if (project_more) {
             if (scan_more)
                 inputs<Heads == 8 ? 128 : 256>(grid, px, ps, pad, pads, wv, wvs, raw + P, P, 2 * P, m, live);
-            heads<Heads>(grid, z, zs, wqk, wqks, wg, wgs, raw, logits + (part % 2) * capacity * P, m);
+            heads<Heads>(grid, z, zs, wqk, wqks, wg, wgs, raw, logits + (part % 2) * pitch * P, m);
             auto idle = after(grid, panels * Heads);
             project_decay<Heads, Panel>(idle, c, wa, wb, wbet, g, beta, 0, m);
         }
         if (part >= 2) {
             int64_t offset = part == 2 ? 0 : int64_t(part - 2) * Window - gap;
-            int bank = DirectGate ? (part % 2) * capacity : 0;
+            int bank = DirectGate ? (part % 2) * pitch : 0;
             output<P, Heads == 8 ? 256 : 128>(grid, y + bank * P, ys + bank * (P / 32), wo, wos,
                                                out + offset * Hidden, written);
         }
 #elif defined(__DAV_VEC__)
         if (scan_more) {
-            int bank = (prev % 2) * capacity;
+            int bank = (prev % 2) * pitch;
             int emit = DirectGate ? bank : 0;
             recurrent<Heads, S>(grid, qkd, val, prob, prev == 0 ? initial : final, final, attention,
                                 old_m, old_live, logits + bank * P, norm, y + emit * P, ys + emit * (P / 32), eps);
@@ -240,13 +249,13 @@ __aicore__ inline void compute(Grid grid, __gm__ uint8_t *x, __gm__ uint8_t *xs,
     if constexpr (!DirectGate) {
 #ifdef __DAV_VEC__
         int height = (tail + Panel - 1) / Panel * Panel;
-        gate<Heads, 64>(grid, attention, logits + (last % 2) * capacity * P, norm, y, ys, height, tail, eps);
+        gate<Heads, 64>(grid, attention, logits + (last % 2) * pitch * P, norm, y, ys, height, tail, eps);
 #endif
         end_stage();
     }
 #ifdef __DAV_CUBE__
     int64_t offset = int64_t(last) * Window - gap;
-    int bank = DirectGate ? (last % 2) * capacity : 0;
+    int bank = DirectGate ? (last % 2) * pitch : 0;
     output<P, Heads == 8 ? 256 : 128>(grid, y + bank * P, ys + bank * (P / 32), wo, wos,
                                        out + offset * Hidden, tail);
 #endif
