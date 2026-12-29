@@ -1849,6 +1849,7 @@ def sample_test(
     positions: pl.Tensor[[SAMPLE_ROWS], pl.INT32],
     sampled_ids: pl.Out[pl.Tensor[[SAMPLE_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
 ):
+    pl.system.set_outer_calendar_hash(0)
     return sample(logits, temperatures, top_ks, top_ps, seeds, positions, sampled_ids)
 
 
@@ -1859,6 +1860,7 @@ def lm_head_topk_test(
     ids: pl.Out[pl.Tensor[[3, COMPACT_TOPK], pl.INT32]],
 ):
     # One worker prefetches the next row's seed between scans.
+    pl.system.set_outer_calendar_hash(0)
     return _target_topk(logits, values, ids, pl.cast(1, pl.INDEX), lm_head_logits=True)
 
 
@@ -1914,6 +1916,7 @@ def rejection_sample_test(
     prob_pool: pl.Tensor[[COMPACT_POOL_ROWS, COMPACT_TOPK], pl.FP32],
     sampled_ids: pl.Out[pl.Tensor[[COMPACT_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
 ):
+    pl.system.set_outer_calendar_hash(0)
     return dspark_rejection_sample(logits, proposals, active_widths, temperatures, top_ps, seeds,
                                    positions, token_pool, index_pool, prob_pool, sampled_ids, lm_head_logits=False)
 

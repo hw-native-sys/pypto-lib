@@ -969,6 +969,7 @@ def l2_lm_head(
 ):
     """Validate selected-row vocabulary projection."""
     hidden_states.bind_dynamic(0, T_DYN)
+    pl.system.set_outer_calendar_hash(pl.tensor.dim(hidden_states, 0))
     lm_head(
         hidden_states, lm_head_weight, logit_row_indices, logits,
         hidden_window, hidden_done, logits_window, logits_done,
