@@ -47,7 +47,7 @@ if N_LOCAL_EXPERTS <= 0 or not config.FLASH.num_experts_per_tok <= config.EP_SIZ
 
 
 from config import FLASH as M
-from config import CP_SIZE, EP_SIZE, SUPPORTED_EP_SIZES
+from config import CP_SIZE, EP_SIZE, SUPPORTED_EP_SIZES, T_DYN
 from config import MOE_TOKENS
 from mega_moe import (
     MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS,
@@ -173,12 +173,12 @@ def prefill_megamoe(
     return ready
 
 
-# The full chunk has two equal halves, each covering whole Large Gate waves.
+# The full chunk has two equal halves, each covering whole Gate waves.
 _GATE_TILE = GATE_SPLITK_WIDE_M_TILE if MOE_TOKENS >= GATE_LARGE_BIG_CAPACITY else GATE_SPLITK_LARGE_M_TILE
 _GATE_WAVE = _GATE_TILE * (GATE_SPLITK_CLUSTERS // 4)
 _FFN_GATE_SOURCE = materialize_kernel_source(
     f'#define MHC_FIXED_ROWS {MOE_TOKENS}\n#define MHC_PREFILL_GATE\n'
-    f'#define MOE_GATE_MODE Large\n#define FUSED_GATE_LARGE_TOKEN_TILE {_GATE_TILE}\n#include "mhc.cpp"\n',
+    f'#define FUSED_GATE_TOKEN_TILE {_GATE_TILE}\n#include "mhc.cpp"\n',
     MHC_SOURCE, MHC_SOURCE.parent / "mega_gate.cpp",
 )
 
@@ -339,7 +339,7 @@ def prefill_moe(
 
 @pl.jit(auto_scope=False)
 def l2_prefill_megamoe(
-    previous: pl.Tensor[[VALIDATION_TOKENS, D], pl.BF16],
+    previous: pl.Tensor[[T_DYN, D], pl.BF16],
     residual: pl.Tensor[[VALIDATION_TOKENS, HC_MULT, D], pl.BF16],
     prev_post_mix: pl.Tensor[[VALIDATION_TOKENS, HC_MULT, 1], pl.FP32],
     prev_residual_mix: pl.Tensor[[VALIDATION_TOKENS, HC_MULT, HC_MULT], pl.FP32],
@@ -371,6 +371,8 @@ def l2_prefill_megamoe(
     next_pre_mix: pl.Out[pl.Tensor[[VALIDATION_TOKENS, HC_MULT, 1], pl.FP32]],
     ep_rank: pl.Scalar[pl.INT32],
 ):
+    # Keep the HC schedule dynamic for partial tiles and empty ranks.
+    previous.bind_dynamic(0, T_DYN)
     correction_bias.bind_dynamic(0, BIAS_DYN)
     num_active = pl.read(num_tokens, [ep_rank])
     pl.system.set_outer_calendar_hash(pl.cast(pl.tensor.dim(correction_bias, 0), pl.INT64) * 1315423911 + num_active)
