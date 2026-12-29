@@ -1,0 +1,207 @@
+// Copyright (c) PyPTO Contributors.
+// This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+// CANN Open Software License Agreement Version 2.0 (the "License").
+// Please refer to the License for details. You may not use this file except in compliance with the License.
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE in the root of the software repository for the full text of the License.
+// -----------------------------------------------------------------------------------------------------------
+
+#define DSV41_PROFILE_MODE 0
+#define DSPARK_TIMING_OFF 1
+#define DSV41_K7_RESIDENT
+
+// This translation unit also supplies the stage sequence for the Source
+// and SWA images. Only the selected attention entry is linked.
+#define DSV41_MOE_TARGET_LEAF
+#define run_markov_k7 __attribute__((internal_linkage)) run_markov_k7
+#define target_prepare __attribute__((internal_linkage)) target_prepare
+#define native_prime_after_w2 __attribute__((internal_linkage)) native_prime_after_w2
+#define prime_after_w2 native_prime_after_w2
+#define prepare_layer_lookup __attribute__((internal_linkage)) prepare_layer_lookup
+#define prepare_layer_projection __attribute__((internal_linkage)) prepare_layer_projection
+#define finish_layer __attribute__((internal_linkage)) finish_layer
+#if defined(ASC_K7_TARGET_SWA) || defined(ASC_K7_TARGET_SOURCE)
+#define target_reuse_attention __attribute__((internal_linkage)) target_reuse_attention
+#else
+#define target_attention __attribute__((internal_linkage)) target_attention
+#define target_attention_v1 __attribute__((internal_linkage)) target_attention_v1
+#define target_onehop_attention __attribute__((internal_linkage)) target_onehop_attention
+#endif
+
+// Simpler uploads the linked .text payload. Native scalar tables and PTO
+// tensor defaults addressed by the device must be in that same payload.
+#pragma clang section rodata=".text.asc_k7.rodata" data=".text.asc_k7.data"
+#include "runtime/native_k7_layers.cpp"
+#pragma clang section rodata="" data=""
+
+#undef prime_after_w2
+#undef native_prime_after_w2
+#undef prepare_layer_lookup
+#undef prepare_layer_projection
+#undef finish_layer
+
+// These native extension points are guarded by zero arguments in this
+// wrapper. Reject any accidental activation without linking their hot paths.
+namespace dsv41_k7::runtime {
+#if defined(__DAV_CUBE__)
+__aicore__ inline void prime_after_w2(TargetTrace&, int, int) { trap(); }
+#endif
+__aicore__ inline bool draft_hc80_overlap(uint64_t) { trap(); return false; }
+__aicore__ inline void draft_target_norm_ahead(uint64_t, int, int, TargetTrace&) { trap(); }
+}
+namespace dsv41_k7::engram {
+__aicore__ inline void reject_lookahead(const __gm__ LayerPacket&, int, int) { trap(); }
+}
+
+#define prepare_layer_lookup reject_lookahead
+#include "runtime/engine_leaves.cpp"
+#undef prepare_layer_lookup
+
+#include "intrinsic.h"
+#include "asc_k7_hbg_common.hpp"
+
+namespace {
+using namespace dsv41_k7;
+using namespace dsv41_k7::runtime;
+
+__aicore__ bool accepts_layer(int lid) {
+    if (lid < 0 || lid >= kTargetLayers) return false;
+#if defined(ASC_K7_TARGET_SWA)
+    return lid < 2;
+#elif defined(ASC_K7_TARGET_SOURCE)
+    return lid >= 2 && !reuse_mla(lid);
+#else
+    return reuse_mla(lid);
+#endif
+}
+
+template <int Role>
+__aicore__ void run_layer(const __gm__ TargetInputs& inputs, const __gm__ LayerDesc& layer,
+                          __gm__ AscK7StepCarry* carry, int lid, int cluster) {
+    TargetTrace trace{};
+    trace.hc_base = carry->hc_base;
+
+#if defined(ASC_K7_TARGET_SWA) || defined(ASC_K7_TARGET_SOURCE)
+    if (layer.engram_pkt) {
+        // Keep the GM lookup, projection and exchange inside the Engram task.
+        const auto& packet = *reinterpret_cast<const __gm__ engram::LayerPacket*>(layer.engram_pkt);
+        if constexpr (Role != 0) engram::prepare_layer_lookup(packet, cluster, Role);
+        join_dispatch();
+        if constexpr (Role == 0) engram::prepare_layer_projection(packet);
+        join_dispatch();
+        engram::finish_layer(packet);
+    }
+    if (!h1_primes_target_layer(lid)) {
+        target_onehop_attention(layer.attn_hc_pkt, layer.h0_comm_pkt, lid, cluster, Role, trace);
+    }
+#endif
+
+#if defined(__DAV_CUBE__)
+    // Both Source fronts and Reuse consume exactly one Cube RMS receipt
+    // when H1 produced the input in the previous task.
+    if (h1_primes_target_layer(lid)) {
+        ffts_cross_core_sync(PIPE_FIX, pto::getFFTSMsg(0, pto::SYNC_AIC_FLAG));
+    }
+#endif
+
+#if defined(ASC_K7_TARGET_SWA) || defined(ASC_K7_TARGET_SOURCE)
+    const auto& h0 = *reinterpret_cast<const __gm__ TargetOneHop*>(layer.h0_comm_pkt);
+    const auto& hc = *reinterpret_cast<const __gm__ TargetOneHopAttention*>(layer.attn_hc_pkt);
+    if constexpr (Role == GlobalTopology::vector_role_v1) {
+#ifdef __DAV_VEC__
+        target_attention_v1(layer.attn_pkt, inputs, lid, cluster, trace, h0.producer_ready,
+                            false, layer.h0_comm_pkt, hc.fresh);
+#endif
+    } else {
+        target_attention(layer.attn_pkt, inputs, lid, cluster, Role, trace, h0.producer_ready,
+                         false, 0, layer.h0_comm_pkt, hc.fresh);
+    }
+#else
+    target_reuse_attention(layer.attn_pkt, layer.h0_comm_pkt, lid, cluster, Role, trace, false);
+#endif
+
+#if defined(__DAV_CUBE__)
+    trace.prime_ffn = layer.h1_comm_pkt;
+#endif
+    const auto h0_fault = target_onehop(layer.h0_comm_pkt, lid, false, cluster, Role, trace, 0,
+                                        layer.moe_pkt, layer.h1_comm_pkt);
+    const bool owner = cluster == 0 && Role == GlobalTopology::vector_role_v0;
+    if (h0_fault & kHcFailedEpoch) {
+        if (owner) {
+            carry->faults |= h0_fault;
+            carry->hc_failed = 1;
+            asc_k7_flush_carry(carry);
+        }
+        return;
+    }
+
+    trace.prime_mla = 0;
+    const auto epoch = target_hc_generation(trace.hc_base, lid, true);
+    uint32_t active_u;
+#if defined(__DAV_VEC__)
+    if constexpr (Role == GlobalTopology::vector_role_v1) {
+        active_u = run_target_moe_bound_v1(layer.moe_pkt, cluster, trace, 0, epoch, lid, layer.h1_comm_pkt, 0);
+    } else
+#endif
+    {
+        active_u = run_target_moe_bound(layer.moe_pkt, cluster, Role, trace, 0, epoch, 0, lid,
+                                        layer.h1_comm_pkt, 0);
+    }
+
+    const auto h1_fault = target_onehop(layer.h1_comm_pkt, lid, true, cluster, Role, trace, 0, 0, 0, 0);
+#if defined(__DAV_CUBE__)
+    const auto& h1 = *reinterpret_cast<const __gm__ TargetOneHop*>(layer.h1_comm_pkt);
+    if (h1.carry_z && h1_fault == 0) {
+        wait_flag_dev(PIPE_S, pto::SYNC_AIC_FLAG);
+    }
+#endif
+    if (owner) {
+        carry->active_u_sum += active_u;
+        carry->faults |= h0_fault | h1_fault;
+        if (active_u == 0 || active_u > kStepRows * kTargetTopK) carry->faults |= kBadRouteCount;
+        carry->hc_fused_hits += (h0_fault == 0) + (h1_fault == 0);
+        carry->hc_failed = (h1_fault & kHcFailedEpoch) != 0;
+        asc_k7_flush_carry(carry);
+    }
+}
+}  // namespace
+
+extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
+    const int cluster = get_block_idx(args);
+#if defined(__DAV_VEC__)
+    const int role = 1 + get_sub_block_id(args);
+    const bool role_matches = role == 1 + get_subblockid();
+#else
+    const bool role_matches = true;
+#endif
+    if (get_block_num(args) != kNumClusters || cluster != get_block_idx() || !role_matches) {
+        asc_k7_exit_fence();
+        trap();
+        return;
+    }
+
+    const auto* handles = asc_k7_handles(args);
+    auto* carry = asc_k7_carry(args);
+    if (!carry->hc_failed) {
+        const int lid = static_cast<int>(args[2]);
+        if (!accepts_layer(lid)) {
+            asc_k7_exit_fence();
+            trap();
+            return;
+        }
+        const auto* engine = reinterpret_cast<const __gm__ EnginePacket*>(handles[0]);
+        const auto* inputs = reinterpret_cast<const __gm__ TargetInputs*>(handles[2]);
+        const auto* layers = reinterpret_cast<const __gm__ LayerDesc*>(engine->layers_addr);
+#if defined(__DAV_VEC__)
+        if (role == GlobalTopology::vector_role_v1) {
+            run_layer<GlobalTopology::vector_role_v1>(*inputs, layers[lid], carry, lid, cluster);
+        } else {
+            run_layer<GlobalTopology::vector_role_v0>(*inputs, layers[lid], carry, lid, cluster);
+        }
+#else
+        run_layer<0>(*inputs, layers[lid], carry, lid, cluster);
+#endif
+    }
+    asc_k7_exit_fence();
+}
