@@ -20,11 +20,15 @@ RANKS = 8
 ROWS = 4
 
 
+def check_limit(limit, prompt_length=3):
+    if type(limit) is not int or not 1 <= limit <= CONTEXT - prompt_length:
+        raise ValueError(f"Expected a generation limit of 1 to {CONTEXT - prompt_length} tokens")
+
+
 def check_request(prompt, limit):
     if not 3 <= len(prompt) <= MAX_PROMPT or any(type(t) is not int or not 0 <= t < VOCAB for t in prompt):
         raise ValueError("Expected 3 to 192 V4.1 token IDs including the Engram history")
-    if type(limit) is not int or not 1 <= limit <= 64:
-        raise ValueError("Expected a generation limit of 1 to 64 tokens")
+    check_limit(limit, len(prompt))
 
 
 def accepted_tokens(count, tokens):

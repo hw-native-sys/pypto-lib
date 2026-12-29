@@ -36,9 +36,7 @@ def test_scale_conversion_is_exact_by_default_and_requantization_is_local():
     rows = _native_rows(2, compressed=True, marker=0xC4)
     rows[0, 256:258].view(torch.bfloat16).fill_(1 / 1024)
     before = rows.clone()
-    with pytest.raises(ValueError, match="1 compressed KV"):
-        pack_rows(rows, compressed=True)
-    out, count = pack_rows(rows, compressed=True, allow_requantize=True)
+    out, count = pack_rows(rows, compressed=True)
     assert count == 1 and torch.equal(rows, before)
     # E2M1 +/-2 at 1/1024 is +/-1 at the smallest nonzero E4M3 scale.
     assert out[0, 256].item() == 1 and out[0, :8].tolist() == [0xA2] * 8
@@ -169,6 +167,10 @@ def test_request_boundaries(rows, limit):
 
     check_request([0, 1, 129279], 1)
     check_request([1] * 192, 64)
+    check_request([1] * 128, 128)
+    check_request([1] * 3, 253)
+    with pytest.raises(ValueError):
+        check_request([1] * 128, 129)
     with pytest.raises(ValueError):
         check_request([1] * rows, limit)
 
@@ -771,3 +773,30 @@ def test_missing_decode_directory_invalidates_previous_report(tmp_path, monkeypa
     with pytest.raises(FileNotFoundError, match="missing"):
         main()
     assert json.loads(output.read_text()) == {"results": [], "native_match": False}
+
+
+def test_inexact_compressed_group_requires_opt_in():
+    rows = _native_rows(2, compressed=True, marker=0x91)
+    rows[0, 256:258].view(torch.bfloat16).fill_(1 / 1024)
+    before = rows.clone()
+    with pytest.raises(ValueError, match="allow-requantize"):
+        pack_rows(rows, compressed=True)
+    out, count = pack_rows(rows, compressed=True, allow_requantize=True)
+    assert count == 1 and torch.equal(rows, before)
+    assert torch.equal(out[1], pack_rows(rows[1:], compressed=True)[0][0])
+
+
+def test_bounded_conversion_checks_each_value_and_preserves_native_rows():
+    rows = _native_rows(1, compressed=True)
+    rows[0, :8] = torch.tensor([161, 129, 29, 171, 54, 150, 139, 25])
+    scale = rows[0, 256:258].view(torch.bfloat16)
+    scale.fill_(2**-10)
+    before = rows.clone()
+    out, count = pack_rows(rows, compressed=True, allow_requantize="bounded")
+    assert count == 1 and torch.equal(rows, before)
+    assert torch.equal(out, pack_rows(rows, compressed=True, allow_requantize=True)[0])
+    with pytest.raises(ValueError, match="error bound"):
+        pack_rows(rows, compressed=True)
+    scale.fill_(3 * 2**-11)
+    with pytest.raises(ValueError, match="error bound"):
+        pack_rows(rows, compressed=True, allow_requantize="bounded")

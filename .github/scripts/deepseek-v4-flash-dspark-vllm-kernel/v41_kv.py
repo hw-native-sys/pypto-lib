@@ -19,7 +19,7 @@ CONTEXT = 256
 MAX_PROMPT = 192
 
 
-def _requantize(payload, scales, codes, missing):
+def _requantize(payload, scales, codes, missing, *, allow_requantize):
     """Minimize squared error per 16-value group, preserving the sign of zero."""
     levels = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=torch.float64)
     # Prefer even E2M1 mantissas at midpoints. Then prefer the closest E4M3 scale.
@@ -34,9 +34,19 @@ def _requantize(payload, scales, codes, missing):
         target = levels[(raw & 7).long()] * scale[:, None]
         errors, best = (candidates - target[:, None, :, None]).abs().min(-1)
         loss = errors.square().sum(-1)
-        reject = loss != loss.amin(-1, keepdim=True)
+        minimum = loss.amin(-1, keepdim=True)
+        reject = loss != minimum
         index = (choices - scale[:, None]).abs().masked_fill(reject, float("inf")).argmin(-1)
-        nibbles = order[best[torch.arange(len(index)), index]].byte() | (raw & 8)
+        selected = torch.arange(len(index)), index
+        if allow_requantize is not True:
+            # Half of the smallest positive E4M3 scale. Permit rounding only
+            # on underflow, and check every reconstructed E2M1 value.
+            bound = torch.zeros_like(scale)
+            if allow_requantize == "bounded":
+                bound[scale <= 2**-10] = 2**-11
+            if (errors[selected].amax(-1) > bound).any():
+                raise ValueError("Compressed KV conversion exceeds error bound; see --allow-requantize")
+        nibbles = order[best[selected]].byte() | (raw & 8)
         payload[row, group] = nibbles[:, ::2] | (nibbles[:, 1::2] << 4)
         codes[row, group] = index.byte()
 
@@ -56,11 +66,12 @@ def pack_rows(rows, *, compressed=False, allow_requantize=False):
         codes = scales.to(torch.float8_e4m3fn)
         missing = (codes.float() != scales).reshape(-1, 32).nonzero()
         if len(missing):
-            if not allow_requantize:
-                raise ValueError(f"{len(missing)} compressed KV scales require requantization")
             # Do not mutate borrowed pages. Only unrepresentable groups change.
             payload = payload.clone()
-            _requantize(payload.view(-1, 32, 8), scales.view(-1, 32), codes.view(torch.uint8).view(-1, 32), missing)
+            _requantize(
+                payload.view(-1, 32, 8), scales.view(-1, 32), codes.view(torch.uint8).view(-1, 32),
+                missing, allow_requantize=allow_requantize,
+            )
         return pack_quantized_cache(payload, codes), len(missing)
 
     zeros = scales == 0

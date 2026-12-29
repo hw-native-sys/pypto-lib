@@ -39,7 +39,9 @@ def _arguments():
     mode.add_argument("--decode", type=Path, help="Directory containing kernel.json")
     parser.add_argument("--sha256", help="Trusted digest printed by prepare_v41.py")
     parser.add_argument("--eager", action="store_true", help="Submit the PyPTO graph without capture")
-    parser.add_argument("--allow-requantize", action="store_true", help="Allow lossy conversion of tiny KV scales")
+    conversion = parser.add_mutually_exclusive_group()
+    conversion.add_argument("--allow-requantize", action="store_true", help="Allow unbounded KV conversion error")
+    conversion.add_argument("--exact-kv", action="store_true", help="Require exact decoded KV values")
     args = parser.parse_args()
     if args.repeat < 1 or args.kv_bytes <= 0:
         parser.error("Expected positive --repeat and --kv-bytes")
@@ -52,7 +54,7 @@ def _arguments():
         ):
             parser.error(f"--output must not overwrite input {path}")
     if args.native:
-        if args.eager or args.allow_requantize or args.sha256:
+        if args.eager or args.allow_requantize or args.exact_kv or args.sha256:
             parser.error("PyPTO graph options require --decode")
     else:
         if not args.sha256 or not re.fullmatch("[0-9a-f]{64}", args.sha256):
@@ -265,7 +267,7 @@ def main():
             DSPARK_V41_DECODE=str(args.decode.resolve(strict=True)),
             DSPARK_V41_SHA256=args.sha256,
             DSPARK_V41_MODE="eager" if args.eager else "capture",
-            DSPARK_V41_REQUANTIZE=str(int(args.allow_requantize)),
+            DSPARK_V41_REQUANTIZE="1" if args.allow_requantize else "0" if args.exact_kv else "bounded",
         )
     prompts = [json.loads(path.read_text()) for path in args.prompt]
     for ids in prompts:
@@ -290,6 +292,7 @@ def main():
         report = {
             "checkpoint": args.checkpoint,
             "worker": args.worker, "sha256": args.sha256, "allow_requantize": args.allow_requantize,
+            "kv_conversion": None if args.native else os.environ["DSPARK_V41_REQUANTIZE"],
             "mode": "native" if args.native else os.environ["DSPARK_V41_MODE"],
             "results": results, "versions": _versions(), "init_seconds": ready, "kv_bytes": args.kv_bytes,
         }

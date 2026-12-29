@@ -22,7 +22,7 @@ from prepare_v41 import check_layout, specialize
 from pypto import torch as pypto_torch
 from pypto.runtime.kernel.context import get_process_kernel_state
 from v41_kv import capture_pages
-from v41_state import RANKS, ROWS, RequestState, accepted_tokens
+from v41_state import RANKS, ROWS, RequestState, accepted_tokens, check_limit
 from v41_weights import stage_weights
 
 
@@ -59,7 +59,8 @@ class DecodeRank:
                 if mode not in ("eager", "capture"):
                     raise ValueError("Expected eager or capture mode")
                 self.capture = mode == "capture"
-                self.allow_requantize = os.environ["DSPARK_V41_REQUANTIZE"] == "1"
+                policies = {"0": False, "1": True, "bounded": "bounded"}
+                self.allow_requantize = policies[os.environ["DSPARK_V41_REQUANTIZE"]]
                 model = self.runner.get_model()
                 self.language_model = model.language_model
                 checkpoint = Path(worker.vllm_config.model_config.model)
@@ -86,8 +87,7 @@ class DecodeRank:
             raise
 
     def start(self, limit):
-        if type(limit) is not int or not 1 <= limit <= 64:
-            raise ValueError("Expected a generation limit of 1 to 64 tokens")
+        check_limit(limit)
         if self.limit is not None or self.request.active:
             raise RuntimeError("A V4.1 request is already active")
         self.limit = limit
