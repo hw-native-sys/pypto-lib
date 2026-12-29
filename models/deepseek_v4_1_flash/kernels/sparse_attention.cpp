@@ -116,8 +116,12 @@ static constexpr uint32_t NUM_OUTPUT_FRAG_BUFS = (IS_DECODE || SWA) ? 1 : 2;
 static constexpr uint32_t NUM_OUTPUT_FRAGS = D_VO / OUTPUT_FRAG_D_VO;
 static_assert(D_VO % OUTPUT_FRAG_D_VO == 0);
 
-static constexpr uint32_t L12L0_TILE_SIZE = SWA ? 64 : 128;
+// Use the same 128-dim Cube tile for sparse and SWA prefill.
+// The number of attended keys per block (B_TOPK) is unchanged.
+static constexpr uint32_t L12L0_TILE_SIZE = 128;
 static constexpr uint32_t NUM_L0A_BUFS = 4;
+static_assert(MMA_M * L12L0_TILE_SIZE * NUM_L0A_BUFS * sizeof(bf16) <= 64 * 1024);
+static_assert(D_QK % L12L0_TILE_SIZE == 0 && D_QK * B_TOPK * sizeof(bf16) <= 64 * 1024);
 
 static constexpr uint32_t NUM_L1_Q_BUFS = 2;
 static constexpr uint32_t NUM_L1_KV_BUFS = 4;
@@ -1393,17 +1397,20 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
         }
     };
 
-    // For modest worker queues, scan the actual 512 compressed indices per row.
+    // Inspect the actual 512 compressed indices per candidate row.
     // All three cores must agree on the loop bound. Keep the two SWA tiles,
     // every interior hole, and the last tile containing a valid workspace row.
-    // Longer queues or callers supplying lengths use the ordinary pipeline.
+    // Uninspected rows and callers supplying extra lengths use the ordinary pipeline.
     constexpr uint32_t MaxTrimJobs=64;
     const uint32_t my_jobs = (params.b-1u-worker)/workers+1u;
-    bool trim_rows = !IS_DECODE && !SWA && params.topk==640 && !params.extra_topk && my_jobs<=MaxTrimJobs;
+    // Inspect at most a bounded prefix per worker. Later jobs keep the full
+    // index width; no assumption about causality, sorted keys or request layout.
+    const uint32_t inspected_jobs = min(my_jobs, MaxTrimJobs);
+    bool trim_rows = !IS_DECODE && !SWA && params.topk==640 && !params.extra_topk;
     uint32_t live[MaxTrimJobs];
     auto _get_outer_loop_args = [&](uint32_t job_idx, uint32_t s_q_idx) __aicore__ -> OuterLoopArgs {
         if constexpr (SWA) return {job_idx,s_q_idx,2u,128u,2u,0u};
-        const uint32_t topk_length = trim_rows ? live[job_idx] : params.topk;
+        const uint32_t topk_length = trim_rows && job_idx < inspected_jobs ? live[job_idx] : params.topk;
 
         const uint32_t num_topk_blocks = max((topk_length + B_TOPK - 1) / B_TOPK, 2u);    // Each q token must have at least 2 blocks, since we may enable partial copy out
         const uint32_t extra_blocks = (params.extra_topk + B_TOPK - 1) / B_TOPK;
@@ -1465,9 +1472,9 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
             };
             constexpr uint32_t batch = 8;
             static_assert(MaxTrimJobs * B_TOPK * sizeof(uint32_t) <= sizeof(ub_buf.output_accum[0]));
-            if (my_jobs >= 17) {
-                load_indices(INDEX_BLOCK_SIZE - B_TOPK, my_jobs, B_TOPK);
-                last_tile_witness(scratch, ub_buf.live_ends, my_jobs);
+            if (inspected_jobs >= 17) {
+                load_indices(INDEX_BLOCK_SIZE - B_TOPK, inspected_jobs, B_TOPK);
+                last_tile_witness(scratch, ub_buf.live_ends, inspected_jobs);
                 wait_results();
                 // Exact scan lengths include two SWA tiles, so zero is unambiguous.
                 if (ub_buf.live_ends[0] < params.rows) {
@@ -1477,8 +1484,8 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
                 }
             }
             if (trim_rows) {
-                for (uint32_t base = 0; base < my_jobs; base += batch) {
-                    const uint32_t count = min(batch, my_jobs - base);
+                for (uint32_t base = 0; base < inspected_jobs; base += batch) {
+                    const uint32_t count = min(batch, inspected_jobs - base);
                     load_indices(base * stride + 128, count, 512);
                     scan_tail_tiles(scratch, ub_buf.live_ends, count, params.rows);
                     wait_results();
@@ -1496,7 +1503,7 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
             trim_rows = ss_buf.live_ends[0] != 0;
             if (trim_rows) {
                 #pragma unroll 1
-                for (unsigned j = 0; j < my_jobs; ++j)
+                for (unsigned j = 0; j < inspected_jobs; ++j)
                     live[j] = ss_buf.live_ends[j];
             }
         }
