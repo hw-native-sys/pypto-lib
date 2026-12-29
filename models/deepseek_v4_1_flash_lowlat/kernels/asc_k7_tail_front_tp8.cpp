@@ -14,7 +14,7 @@
 #define TRACK3_HEAD_LAUNCH launch_dspark_k7_head
 
 // Include native constants in the payload loaded by Simpler.
-#pragma clang section rodata=".text.asc_k7.rodata" data=".text.asc_k7.data"
+#pragma clang section rodata=".text.asc_k7.rodata"
 #include "asc_k7_hbg_common.hpp"
 #include "intrinsic.h"
 
@@ -47,6 +47,10 @@ struct CommitArgs;
 __aicore__ inline __attribute__((always_inline)) void commit_cycle(const __gm__ CommitArgs&, int, int);
 }
 #endif
+#if defined(__DAV_VEC__) || defined(ASC_K7_MARKOV_NATIVE)
+#include "asc_k7_tensor.hpp"
+#define GlobalTensor AscK7GlobalTensor
+#endif
 #include "resident_native_target.hpp"
 #include "ascend_kernels/draft/markov_table_tp8.hpp"
 #if defined(ASC_K7_DRAFT_NATIVE)
@@ -56,7 +60,8 @@ __aicore__ inline __attribute__((always_inline)) void commit_cycle(const __gm__ 
 #include "ascend_kernels/draft/native_draft_bindings_context.hpp"
 } // namespace dsv41_k7::draft, opened by native_draft_bindings_front.hpp
 #endif
-#pragma clang section rodata="" data=""
+#undef GlobalTensor
+#pragma clang section rodata=""
 
 // Device-only bindings from native_k7_layers.cpp. The launch adapters in
 // head_replay.cpp and control_replay.cpp are replaced by the HBG entry point.

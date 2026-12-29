@@ -13,9 +13,13 @@
 #undef ASC_K7_DRAFT_NATIVE
 #undef ASC_K7_TAIL_COMMON_ONLY
 
-#pragma clang section rodata=".text.asc_k7.rodata" data=".text.asc_k7.data"
+#pragma clang section rodata=".text.asc_k7.rodata"
+#if defined(__DAV_VEC__)
+#define GlobalTensor AscK7GlobalTensor
+#endif
 #include "draft_moe_leaf.cpp"
-#pragma clang section rodata="" data=""
+#undef GlobalTensor
+#pragma clang section rodata=""
 #undef mk2_fused
 #undef grouped_w13
 #undef track3

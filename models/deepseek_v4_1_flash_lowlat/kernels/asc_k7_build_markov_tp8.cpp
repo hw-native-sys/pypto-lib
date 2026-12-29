@@ -29,13 +29,13 @@ __aicore__ inline int logical_blocks(__gm__ int64_t* args) {
 } // namespace
 
 #if defined(__DAV_CUBE__)
-#pragma clang section rodata=".text.asc_k7.rodata" data=".text.asc_k7.data"
+#pragma clang section rodata=".text.asc_k7.rodata"
 #include "kernels/mk_aux_markov_resident.hpp"
 namespace dsv41_k7::runtime {
 class TargetTrace;
 }
 #include "ascend_kernels/draft/markov_table_tp8.hpp"
-#pragma clang section rodata="" data=""
+#pragma clang section rodata=""
 #endif
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {

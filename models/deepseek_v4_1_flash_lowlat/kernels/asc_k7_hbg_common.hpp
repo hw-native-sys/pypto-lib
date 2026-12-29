@@ -31,7 +31,10 @@ static_assert(alignof(AscK7StepCarry) == 64 && offsetof(AscK7StepCarry, reserved
 
 __aicore__ inline const __gm__ uint64_t* asc_k7_handles(const __gm__ int64_t* args) {
     const auto* tensor = reinterpret_cast<const __gm__ Tensor*>(args[0]);
-    const auto* handles = reinterpret_cast<const __gm__ uint64_t*>(tensor->buffer.addr) + tensor->start_offset;
+    // Simpler's start_offset counts elements. The handles tensor contains INT64 words.
+    const auto byte_offset = tensor->start_offset * sizeof(uint64_t);
+    const auto* bytes = reinterpret_cast<const __gm__ uint8_t*>(tensor->buffer.addr) + byte_offset;
+    const auto* handles = reinterpret_cast<const __gm__ uint64_t*>(bytes);
     dcci(handles, cache_line_t::SINGLE_CACHE_LINE);
     dsb(DSB_DDR);
     return handles;
@@ -39,7 +42,9 @@ __aicore__ inline const __gm__ uint64_t* asc_k7_handles(const __gm__ int64_t* ar
 
 __aicore__ inline __gm__ AscK7StepCarry* asc_k7_carry(const __gm__ int64_t* args) {
     const auto* tensor = reinterpret_cast<const __gm__ Tensor*>(args[1]);
-    auto* words = reinterpret_cast<__gm__ uint64_t*>(tensor->buffer.addr) + tensor->start_offset;
+    const auto byte_offset = tensor->start_offset * sizeof(uint64_t);
+    auto* bytes = reinterpret_cast<__gm__ uint8_t*>(tensor->buffer.addr) + byte_offset;
+    auto* words = reinterpret_cast<__gm__ uint64_t*>(bytes);
     dcci(words, cache_line_t::SINGLE_CACHE_LINE);
     dcci(words + 8, cache_line_t::SINGLE_CACHE_LINE);
     dsb(DSB_DDR);

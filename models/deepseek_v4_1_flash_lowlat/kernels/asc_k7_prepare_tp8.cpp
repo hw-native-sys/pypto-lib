@@ -27,11 +27,15 @@
 #define prepare_layer_projection __attribute__((internal_linkage)) prepare_layer_projection
 #define finish_layer __attribute__((internal_linkage)) finish_layer
 
-// Simpler uploads the linked .text payload. Native scalar tables and PTO
-// tensor defaults addressed by the device must be in that same payload.
-#pragma clang section rodata=".text.asc_k7.rodata" data=".text.asc_k7.data"
+// Keep native read-only tables in the .text payload that Simpler uploads.
+#pragma clang section rodata=".text.asc_k7.rodata"
+#if defined(__DAV_VEC__)
+#include "asc_k7_tensor.hpp"
+#define GlobalTensor AscK7GlobalTensor
+#endif
 #include "runtime/native_k7_layers.cpp"
-#pragma clang section rodata="" data=""
+#undef GlobalTensor
+#pragma clang section rodata=""
 #include "intrinsic.h"
 #include "asc_k7_hbg_common.hpp"
 

@@ -8,8 +8,8 @@
 # -----------------------------------------------------------------------------------------------------------
 """Host-built A5 graphs for one strict per-layer Ascend K=7 decode step.
 
-Set ASC_K7_BUILD_ROOT if the native Makefile generated its Mode A headers
-outside the source checkout's build/track0 directory.
+ASC_K7_BUILD_ROOT overrides the generated Mode A header location. By default,
+prefer the HBG scratch build when available and fall back to build/track0.
 """
 
 import json
@@ -30,7 +30,16 @@ SOURCE_LAYERS = (2, 8, 14, 20, 24, 28, 32, 36)
 _SOURCE_LAYER_MASK = sum(1 << layer for layer in SOURCE_LAYERS)
 _KERNELS = Path(__file__).resolve().parent / "kernels"
 _ASC_K7_ROOT = Path(os.environ.get("ASC_K7_SOURCE_ROOT", Path.home() / "work/dsv41-scratch/pure-asc-k7"))
-_ASC_K7_BUILD_ROOT = Path(os.environ.get("ASC_K7_BUILD_ROOT", _ASC_K7_ROOT / "build/track0"))
+_ASC_K7_HBG_BUILD = _ASC_K7_ROOT.parent.parent / "tmp/pypto-hbg-perlayer/tmp/c2-attn-h0/asc-k7-c2"
+if "ASC_K7_BUILD_ROOT" in os.environ:
+    _ASC_K7_BUILD_ROOT = Path(os.environ["ASC_K7_BUILD_ROOT"])
+elif (
+    (_ASC_K7_HBG_BUILD / "resident-mode-a/resident_native_target.hpp").is_file()
+    and (_ASC_K7_HBG_BUILD / "generated/resident_native_generated_prepare.hpp").is_file()
+):
+    _ASC_K7_BUILD_ROOT = _ASC_K7_HBG_BUILD
+else:
+    _ASC_K7_BUILD_ROOT = _ASC_K7_ROOT / "build/track0"
 _MODEL_DIR = _ASC_K7_ROOT / "track1-engine/src/models/deepseek_v4_1_flash_lowlat"
 _RESIDENT = _ASC_K7_BUILD_ROOT / "resident-mode-a"
 _ASC_K7_INCLUDES = (

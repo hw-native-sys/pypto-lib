@@ -29,11 +29,15 @@
 #define target_onehop_attention __attribute__((internal_linkage)) target_onehop_attention
 #endif
 
-// Simpler uploads the linked .text payload. Native scalar tables and PTO
-// tensor defaults addressed by the device must be in that same payload.
-#pragma clang section rodata=".text.asc_k7.rodata" data=".text.asc_k7.data"
+// Keep native read-only tables in the .text payload that Simpler uploads.
+#pragma clang section rodata=".text.asc_k7.rodata"
+#if defined(__DAV_VEC__) && (defined(ASC_K7_TARGET_SOURCE) || defined(ASC_K7_TARGET_SWA))
+#include "asc_k7_tensor.hpp"
+#define GlobalTensor AscK7GlobalTensor
+#endif
 #include "runtime/native_k7_layers.cpp"
-#pragma clang section rodata="" data=""
+#undef GlobalTensor
+#pragma clang section rodata=""
 
 #undef prime_after_w2
 #undef native_prime_after_w2
