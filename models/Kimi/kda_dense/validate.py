@@ -17,34 +17,34 @@ from pathlib import Path
 import torch
 
 from golden import validate_golden
-from models.Kimi.config import P, TP, WIDTH
-from models.Kimi.cp import STATE
-from models.Kimi.decode import STEPS, golden_verify
-from models.Kimi.kda_dense.kda import EPS, KdaAttention, make_cache, seed_request
-from models.Kimi.prefill import golden_prefill
 from models.Kimi.tp.benchmark import measure
 from models.Kimi.tp.transport import run_pair
-from models.Kimi.utils import BF, Weights, pack_weights, random_weights
 
 
 def sample(seed):
     rng = torch.Generator().manual_seed(seed)
 
-    def draw(*shape, dtype=BF, scale=0.02):
+    def draw(*shape, dtype=torch.bfloat16, scale=0.02):
         return (torch.randn(shape, generator=rng) * scale).to(dtype)
 
     return draw
 
 
 def to_device(w, device):
+    from models.Kimi.utils import Weights, pack_weights
+
     return Weights(*(t.to(device) for t in pack_weights(w)))
 
 
 def _gather(shards, rank):
+    from models.Kimi.config import TP
+
     return torch.cat([*shards, *([shards[1 - rank]] * (TP - 2))])
 
 
 def _scatter(tensors, rank):
+    from models.Kimi.config import TP, WIDTH
+
     a, b = [t.view(TP, -1, WIDTH).float() for t in tensors]
     result = a[rank] + b[rank]
     for k in range(2, TP):
@@ -53,6 +53,13 @@ def _scatter(tensors, rank):
 
 
 def _attention(first, raw, w):
+    from models.Kimi.config import P, TP, WIDTH
+    from models.Kimi.cp import STATE
+    from models.Kimi.decode import STEPS, golden_verify
+    from models.Kimi.kda_dense.kda import EPS, make_cache, seed_request
+    from models.Kimi.prefill import golden_prefill
+    from models.Kimi.utils import BF
+
     p = first.pair
     draw = sample(600)
     shards = draw(2, 5, WIDTH, scale=0.2)
@@ -136,20 +143,39 @@ def _attention(first, raw, w):
 
 
 def dense_weights(rank):
-    from models.Kimi.kda_dense.layer import DENSE
-    from models.Kimi.megamoe.layer import FeedForward
+    from models.Kimi.megamoe.layer import DENSE, WIDTH, FeedForward
 
     draw = sample(400 + rank)
-    return FeedForward(draw(2 * DENSE, WIDTH, scale=0.009), draw(WIDTH, DENSE, scale=0.012))
+    gate_up = draw(2 * DENSE, WIDTH, scale=0.009).t()
+    down = draw(WIDTH, DENSE, scale=0.012).t()
+    return FeedForward(gate_up, down)
+
+
+def _pack_dense(weights, mx):
+    from models.Kimi.megamoe.layer import pack_projection
+    from models.Kimi.megamoe.reference import quantize_projection
+
+    def prepare(weight):
+        if mx:
+            return pack_projection(*quantize_projection(weight.t().contiguous()))
+        return pack_projection(weight.contiguous())
+
+    return tuple(tuple(prepare(weight)) for weight in weights)
+
+
+def _load_dense(panels, device):
+    from models.Kimi.megamoe.layer import FeedForward, Projection
+
+    return FeedForward(*(Projection(w.to(device), None if s is None else s.to(device)) for w, s in panels))
 
 
 def _dense(first):
-    from models.Kimi.megamoe.layer import FeedForward, pack_linear
+    from models.Kimi.megamoe.layer import WIDTH
     from models.Kimi.megamoe.reference import dense_golden
 
     p = first.pair
     local = dense_weights(p.rank)
-    ff = FeedForward(*(pack_linear(t, p.device) for t in local))
+    ff = _load_dense(_pack_dense(local, False), p.device)
     x = sample(81 + p.rank)(8, WIDTH, scale=0.6)
     expected = dense_golden(x, local, dense_weights(1 - p.rank))
     p.barrier()
@@ -159,7 +185,77 @@ def _dense(first):
     return ff
 
 
+def prepare_dense(directory, rows):
+    """Freeze both shards, their packed weights and independent CPU outputs before allocating devices."""
+    from models.Kimi.megamoe.layer import WIDTH
+    from models.Kimi.megamoe.reference import dense_golden
+
+    directory.mkdir(exist_ok=True, parents=True)
+    weights = [dense_weights(rank) for rank in range(2)]
+    for rank, local in enumerate(weights):
+        x = sample(81 + rank)(max(rows), WIDTH, scale=0.6)
+        torch.save((x, rows), directory / f"input-{rank}.pt")
+        for name, mx in (("bf16", False), ("mx", True)):
+            torch.save(_pack_dense(local, mx), directory / f"{name}-weights-{rank}.pt")
+            expected = dense_golden(x, local, weights[1 - rank], mx=mx)
+            torch.save(expected, directory / f"{name}-gold-{rank}.pt")
+
+
+def _read(path):
+    return torch.load(path, weights_only=True, map_location="cpu", mmap=True)
+
+
+def _dense_only(p, directory, rounds, path):
+    from models.Kimi.kda_dense.dense import Dense
+
+    dense = Dense(p)
+    inputs, rows = _read(directory / f"input-{p.rank}.pt")
+    inputs = inputs.to(p.device)
+    timings = []
+    for name in ("bf16", "mx"):
+        weights = _load_dense(_read(directory / f"{name}-weights-{p.rank}.pt"), p.device)
+        outputs = {}
+        for count in rows:
+            x = inputs[:count]
+            p.barrier()
+            direct = dense(x, weights)
+            p.check()
+            live = None
+            if rounds:
+                live, item = measure(p, f"dense.{name}.m{count}", lambda: dense(x, weights), rounds, evict_mib=224)
+                timings.append(item)
+            outputs[count] = (direct.cpu(), None if live is None else live.cpu())
+        torch.save(outputs, directory / f"{name}-out-{p.rank}.pt")
+    if path and p.rank == 0:
+        Path(path).write_text(json.dumps(timings), encoding="utf-8")
+
+
+def check_dense(directory):
+    """Compare outputs on CPU after both devices have been released."""
+    from models.Kimi.megamoe.validate import _close, _compare
+
+    for rank in range(2):
+        _, rows = _read(directory / f"input-{rank}.pt")
+        for name in ("bf16", "mx"):
+            expected = _read(directory / f"{name}-gold-{rank}.pt")
+            actual = _read(directory / f"{name}-out-{rank}.pt")
+            for count in rows:
+                direct, live = actual[count]
+                label = f"Dense {name} rank {rank} rows {count}"
+                _close(direct, expected[:count], label)
+                if name == "bf16" and count == 8:
+                    validate_golden({"dense": direct}, {"dense": expected[:count]}, rtol=0.02, atol=0.002)
+                if live is not None:
+                    _compare({"replay": live}, {"replay": direct})
+
+
 def _run(p, rounds, path, attention_only):
+    from models.Kimi.config import WIDTH
+    from models.Kimi.cp import STATE
+    from models.Kimi.decode import STEPS
+    from models.Kimi.kda_dense.kda import KdaAttention, make_cache
+    from models.Kimi.utils import random_weights
+
     if attention_only:
         first = KdaAttention(p)
     else:
@@ -219,9 +315,25 @@ def _run(p, rounds, path, attention_only):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", help="Two allocated devices separated by a comma")
-    parser.add_argument("--attention-only", action="store_true", help="Run KDA without loading FFN code or weights")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--attention-only", action="store_true", help="Run KDA without loading FFN code or weights")
+    mode.add_argument("--prepare-dense", type=Path, help="Save Dense weights, inputs and CPU references")
+    mode.add_argument("--dense-only", type=Path, help="Run prepared BF16 and MXFP8 Dense without KDA")
+    mode.add_argument("--check-dense", type=Path, help="Check saved Dense outputs on CPU")
+    parser.add_argument("--rows", nargs="+", type=int, help="Local row counts for --prepare-dense (default 8)")
     parser.add_argument("--rounds", type=int, default=0)
     parser.add_argument("--output", help="JSON timing results")
     args = parser.parse_args()
-    size = (672 if args.rounds else 16) << 20
-    run_pair(_run, args.rounds, args.output, args.attention_only, capacity=size, devices=args.device)
+    if args.rounds < 0:
+        parser.error("--rounds must be nonnegative")
+    if args.rows and (not args.prepare_dense or not all(1 <= n <= 3200 for n in args.rows)):
+        parser.error("--rows requires --prepare-dense and values in [1, 3200]")
+    if args.prepare_dense:
+        prepare_dense(args.prepare_dense, sorted(set(args.rows or [8])))
+    elif args.check_dense:
+        check_dense(args.check_dense)
+    elif args.dense_only:
+        run_pair(_dense_only, args.dense_only, args.rounds, args.output, capacity=64 << 20, devices=args.device)
+    else:
+        size = (672 if args.rounds else 16) << 20
+        run_pair(_run, args.rounds, args.output, args.attention_only, capacity=size, devices=args.device)

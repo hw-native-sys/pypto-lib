@@ -8,12 +8,11 @@
 # -----------------------------------------------------------------------------------------------------------
 """First K3.1 layer with an external residual and normalization boundary."""
 
+from models.Kimi.kda_dense.dense import Dense
 from models.Kimi.kda_dense.kda import EPS, DecodeCache, KdaAttention, PrefillResult, make_cache, seed_request
-from models.Kimi.megamoe.layer import Experts, FeedForward, PackedLinear, feed_forward
+from models.Kimi.megamoe.layer import DENSE, FeedForward
 
 __all__ = ["DENSE", "EPS", "DecodeCache", "FirstLayer", "PrefillResult", "make_cache", "seed_request"]
-
-DENSE = 33792 // 8
 
 
 class FirstLayer(KdaAttention):
@@ -21,12 +20,8 @@ class FirstLayer(KdaAttention):
 
     def __init__(self, pair, directory=None):
         super().__init__(pair, directory)
-        self.ffn = Experts(pair, self.directory / "megamoe.so")
+        self.ffn = Dense(pair, self.directory / "first_dense.so")
 
     def dense(self, normalized, weights: FeedForward):
         """Return only the FFN delta for the supplied post-attention normalized tokens."""
-        down = weights.down
-        inner = down.data.size(0) if isinstance(down, PackedLinear) else down.size(1)
-        if inner != DENSE:
-            raise ValueError("The first layer needs 4224 intermediate channels per TP8 shard")
-        return feed_forward(self.ffn, normalized, weights)
+        return self.ffn(normalized, weights)
