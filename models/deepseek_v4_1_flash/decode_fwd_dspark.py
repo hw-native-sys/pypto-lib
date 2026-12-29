@@ -736,7 +736,8 @@ def l2_decode_fwd_dspark_kernel(
     rank: pl.Scalar[pl.INT32],
 ) -> None:
     """Bind rank-local launch counts and separate native Engram tables for the TP1 KERNEL ABI."""
-    pl.static_assert(EP_SIZE == 8 and LM_HEAD_TP_SIZE == 1 and MAX_TOKEN == 64, "Expected EP8 TP1 and 64 rows")
+    pl.static_assert(EP_SIZE == 8 and LM_HEAD_TP_SIZE == 1 and DECODE_BATCH == 16, "Expected EP8 TP1 and 16 requests")
+    pl.static_assert(DECODE_SEQ >= 2 and DECODE_SEQ <= 8, "Expected DSpark K from 1 to 7")
     pl.static_assert(TARGET_FWD_WEIGHT_BANK_SIZE == 40 and DRAFT_WEIGHT_BANK_SIZE == 3, "Expected full banks")
     pl.static_assert(TARGET_FWD_N_LOCAL_EXPERTS == 48 and DRAFT_N_LOCAL_EXPERTS == 16, "Expected EP8 weights")
     # The rank-local KERNEL takes scalar counts directly, including during capture.

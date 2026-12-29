@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""vLLM Ascend owns prefill and the first sample. PyPTO owns the full K3 step."""
+"""vLLM Ascend owns prefill and the first sample. PyPTO owns the full DSpark step."""
 
 import torch
 import torch.distributed as dist
@@ -92,7 +92,7 @@ class V41Worker(NPUWorker):
             rid != self.request_id or self.anchor is None or count != 1 + len(reserved)
             or len(reserved) >= ROWS or reserved != [-1] * len(reserved)
         ):
-            raise ValueError("Expected one anchor and up to three unused proposal slots")
+            raise ValueError(f"Expected one anchor and up to {ROWS - 1} unused proposal slots")
         return _DECODE
 
     def _step(self):

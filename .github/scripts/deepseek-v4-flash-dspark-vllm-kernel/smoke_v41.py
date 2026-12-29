@@ -171,7 +171,7 @@ def _check(results, args):
             any(type(n) is not int or not 1 <= n <= ROWS for n in counts)
             or 1 + sum(counts) < len(ids) or (counts and 1 + sum(counts[:-1]) >= len(ids))
         ):
-            raise ValueError("Inconsistent number of K3 steps")
+            raise ValueError(f"Inconsistent number of K{ROWS - 1} steps")
         # Only DP rank zero owns a live request. The native first token precedes decode.
         for receipt in ranks:
             if receipt["delivered_ids"] != ids[1:]:
@@ -180,6 +180,8 @@ def _check(results, args):
         ref = json.loads(args.reference.read_text())
         if ref["worker"] != "auto" or ref["mode"] != "native":
             raise ValueError("Expected a --native reference")
+        if ref.get("draft_tokens", 3) != ROWS - 1:
+            raise ValueError("Reference DSpark width differs from the loaded graph")
         if ref["checkpoint"] != args.checkpoint:
             raise ValueError("Reference checkpoint differs from the loaded model")
         for i, (expected, actual) in enumerate(zip(ref["results"], results, strict=True)):
@@ -290,7 +292,7 @@ def main():
     if owner:
         args.checkpoint = _fingerprint(args.model)
         report = {
-            "checkpoint": args.checkpoint,
+            "checkpoint": args.checkpoint, "draft_tokens": ROWS - 1,
             "worker": args.worker, "sha256": args.sha256, "allow_requantize": args.allow_requantize,
             "kv_conversion": None if args.native else os.environ["DSPARK_V41_REQUANTIZE"],
             "mode": "native" if args.native else os.environ["DSPARK_V41_MODE"],

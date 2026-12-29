@@ -13,11 +13,12 @@ import json
 from pathlib import Path
 
 import torch
+from pypto_serving.model.deepseek_v41.dspark_runtime import draft_width
 from v41_kv import CONTEXT, MAX_PROMPT, PAGE_SIZE, transfer_prompt
 
 VOCAB = 129280
 RANKS = 8
-ROWS = 4
+ROWS = draft_width() + 1
 
 
 def check_limit(limit, prompt_length=3):
@@ -54,7 +55,7 @@ def _reserve(checkpoint, rank, device):
         layers, groups, max_seq_len=CONTEXT, request_slots=1, primary_num_blocks=groups[0].max_blocks_per_seq,
         abi=abi, max_prefill_tokens=CONTEXT,
     )
-    layout = DSparkResourceLayout(RANKS, CONTEXT, vocab_size=VOCAB)
+    layout = DSparkResourceLayout(RANKS, CONTEXT, vocab_size=VOCAB, draft_tokens=ROWS - 1)
     resources = allocate_dspark_host_resources(layout, pipeline_slots=1)
     slot = resources.decode_slot(0)
     slot.workspace["state_block_table"].fill_(-1)

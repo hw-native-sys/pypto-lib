@@ -46,8 +46,9 @@ def specialize(layout: str):
     target = fused.target_fwd
     draft = fused.draft
     if (
-        (model.EP_SIZE, model.CP_SIZE, model.LM_HEAD_TP_SIZE, model.DECODE_BATCH, model.DSPARK_SPEC_TOKENS)
-        != (8, 1, 1, 16, 3)
+        (model.EP_SIZE, model.CP_SIZE, model.LM_HEAD_TP_SIZE, model.DECODE_BATCH) != (8, 1, 1, 16)
+        or model.DSPARK_SPEC_TOKENS not in model.DSPARK_SUPPORTED_K
+        or fused.DECODE_SEQ != model.DSPARK_SPEC_TOKENS + 1
         or (target.WEIGHT_BANK_SIZE, target.N_LOCAL_EXPERTS) != (40, 48)
         or (draft.DRAFT_WEIGHT_BANK_SIZE, draft.N_LOCAL_EXPERTS) != (3, 16)
         or target.NATIVE_W13 != (layout == "native_w13")
@@ -69,6 +70,9 @@ def check_layout(artifact, fused, layout: str) -> None:
     params = {_strip_ssa_suffix(p.name): p for p in artifact.metadata.parameters}
     if len(params) != len(artifact.metadata.parameters):
         raise ValueError("Duplicate compiled parameter names after SSA normalization")
+    for name, width in (("accepted_ids", fused.DECODE_SEQ), ("draft_ids", fused.DECODE_SEQ - 1)):
+        if name not in params or tuple(params[name].shape or ()) != (fused.DECODE_BATCH, width):
+            raise ValueError(f"Compiled {name} shape disagrees with DSpark K={fused.DECODE_SEQ - 1}")
     target = fused.target_fwd
     native = layout == "native_w13"
     expected = {

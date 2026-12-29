@@ -32,7 +32,9 @@ def restore_decode(directory, scratch, digest):
     if pointer.get("routed_w13_layout") != "native_w13":
         raise ValueError("V4.1 mixed decode requires a native_w13 graph")
     fused = specialize("native_w13")
-    artifact = load_dspark_kernel(directory, scratch, "decode", native_w13_sha256=digest)
+    if fused.DECODE_SEQ != ROWS:
+        raise ValueError("V4.1 worker and model disagree on DSpark width")
+    artifact = load_dspark_kernel(directory, scratch, "decode", native_w13_sha256=digest, draft_tokens=ROWS - 1)
     check_layout(artifact, fused, "native_w13")
     return artifact
 

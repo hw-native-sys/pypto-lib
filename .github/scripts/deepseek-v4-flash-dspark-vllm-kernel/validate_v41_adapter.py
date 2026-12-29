@@ -800,3 +800,69 @@ def test_bounded_conversion_checks_each_value_and_preserves_native_rows():
     scale.fill_(3 * 2**-11)
     with pytest.raises(ValueError, match="error bound"):
         pack_rows(rows, compressed=True, allow_requantize="bounded")
+
+
+@pytest.mark.parametrize("width", range(1, 8))
+def test_native_width_in_fresh_process(width):
+    import os
+    import subprocess
+    import sys
+
+    env = dict(os.environ, PYPTO_V41_DSPARK_K=str(width))
+    env.pop("PYPTO_V41_DECODE_SEQ", None)
+    subprocess.run([sys.executable, "-B", "-c", """
+import os
+from prepare_v41 import specialize
+from v41_state import ROWS, accepted_tokens
+from pypto_serving.model.deepseek_v41.dspark_resources import DSparkResourceLayout
+
+k = int(os.environ["PYPTO_V41_DSPARK_K"])
+fused = specialize("native_w13")
+assert ROWS == fused.DECODE_SEQ == k + 1
+assert fused.MAX_TOKEN == 16 * ROWS
+assert fused.target_fwd.MOE_TOKENS == 16 * ROWS
+assert fused.draft.DRAFT_WEIGHT_BANK_SIZE == 3
+layout = DSparkResourceLayout(8, 256, vocab_size=129280)
+assert layout.state_shapes["state_tokens"][-1] == ROWS
+assert accepted_tokens(ROWS, list(range(ROWS))) == list(range(ROWS))
+try:
+    accepted_tokens(ROWS + 1, list(range(ROWS + 1)))
+except ValueError:
+    pass
+else:
+    raise AssertionError("Accepted more tokens than the graph can return")
+"""], env=env, check=True, timeout=120)
+
+
+def test_native_width_mismatch_rejected_before_restore(tmp_path):
+    import json
+
+    from dspark_kernel import load_dspark_kernel
+
+    request = dict(
+        model="DeepseekV41ForCausalLM", ranks=8, cp_size=1, lm_head_tp_size=1, decode_batch=16,
+        draft_tokens=3, engram_table_rows=[384006168, 384016682], packed_routed_weights=False,
+    )
+    (tmp_path / "kernel.json").write_text(json.dumps(dict(platform="a5", request=request)))
+    with pytest.raises(ValueError, match="Incompatible DSpark request"):
+        load_dspark_kernel(tmp_path, tmp_path, "decode", native_w13_sha256="a" * 64, draft_tokens=5)
+
+
+@pytest.mark.parametrize("width", range(1, 8))
+def test_scheduler_reserves_selected_width(scheduler_worker, monkeypatch, width):
+    import v41_worker
+
+    monkeypatch.setattr(v41_worker, "ROWS", width + 1)
+    worker = scheduler_worker
+    batch = _batch()
+    worker.fused.limit = batch.scheduled_new_reqs[0].sampling_params.max_tokens = width + 2
+    worker.fused.step = lambda: list(range(width + 1))
+    assert worker.execute_model(batch) is None
+    assert worker.sample_tokens(None).sampled_token_ids == [[17]]
+    assert worker.take_draft_token_ids() == (["r"], [[-1] * width])
+    batch.scheduled_new_reqs.clear()
+    batch.num_scheduled_tokens["r"] = width + 1
+    batch.scheduled_spec_decode_tokens["r"] = [-1] * width
+    assert worker.execute_model(batch) is None
+    assert worker.sample_tokens(None).sampled_token_ids == [list(range(width + 1))]
+    assert worker.finish_v41() == "retired"
