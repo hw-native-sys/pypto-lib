@@ -10,7 +10,7 @@
 #include "activation.hpp"
 #include "window.hpp"
 
-namespace k31 {
+namespace kimi_moe {
 #ifdef __DAV_VEC__
 using namespace kimi_pair;
 
@@ -101,4 +101,4 @@ __aicore__ inline void quantize(__gm__ BF *src, Bytes dst, Bytes scales, int row
     }
 }
 #endif
-} // namespace k31
+} // namespace kimi_moe

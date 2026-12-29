@@ -11,7 +11,7 @@
 #include "quant.hpp"
 #include "routing.hpp"
 
-namespace k31 {
+namespace kimi_moe {
 constexpr int Width = 7168;
 constexpr int LocalRows = 400;
 constexpr int Shard = 768;
@@ -63,6 +63,34 @@ __aicore__ inline void return_experts(__gm__ uint64_t *ctx, Feature data, __gm__
                                     rank, slots, size, core, cores);
             first += size;
         }
+    }
+}
+
+// Two subblocks of rows, each with one 128-column Gate and Up panel.
+template <int Channels, bool Split, bool MX = true>
+__aicore__ inline void activate_pair(Data dst, Data scale, int rows) {
+    constexpr int TileCols = 128;
+    constexpr int Region = GateRows * TileCols;
+    constexpr int Bytes = Region * 4;
+    static_assert(2 * (Bytes + Region + Region / 32) <= 192 * 1024);
+    for (int off = 0; off < rows; off += GateRows) {
+        int bank = off / GateRows;
+        int size = rows - off < GateRows ? rows - off : GateRows;
+        auto gate = reinterpret_cast<__ubuf__ BF *>(bank * Bytes);
+        auto output = reinterpret_cast<Buffer>(2 * Bytes + bank * (Region + Region / 32));
+        auto factors = reinterpret_cast<__ubuf__ uint16_t *>(output + Region);
+        wait_intra_block(PIPE_V, bank);
+        kimi_activation::activate<Split, Region, 0>(gate, size);
+        if constexpr (MX)
+            pack<TileCols, true>(gate, output, factors, size);
+        sync<PIPE_V, PIPE_MTE3>(bank);
+        if constexpr (MX) {
+            write_rows(dst + off * Channels, output, size, TileCols, Channels);
+            write_rows(scale + off * (Channels / 32), (Buffer)factors, size, TileCols / 32, Channels / 32);
+        } else {
+            write_rows(dst + off * Channels * 2, (Buffer)gate, size, TileCols * 2, Channels * 2);
+        }
+        set_intra_block(PIPE_MTE3, bank);
     }
 }
 
@@ -341,4 +369,4 @@ __aicore__ inline void fold_norm(__gm__ uint64_t *ctx, __gm__ float *prob, __gm_
     }
 }
 #endif
-} // namespace k31
+} // namespace kimi_moe

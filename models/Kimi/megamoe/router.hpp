@@ -9,7 +9,7 @@
 #pragma once
 #include "shared.hpp"
 
-namespace k31 {
+namespace kimi_moe {
 constexpr int Routes = Experts * 32;
 
 // Keep the router reduction order independent of the expert row tile.
@@ -211,4 +211,4 @@ __aicore__ inline void select_routes(__gm__ float *scores, __gm__ float *correct
     pipe_barrier(PIPE_ALL);
 }
 #endif
-} // namespace k31
+} // namespace kimi_moe

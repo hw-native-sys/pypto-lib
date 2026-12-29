@@ -9,7 +9,7 @@
 #pragma once
 #include <cstdint>
 
-namespace k31 {
+namespace kimi_moe {
 using Data = __gm__ uint8_t *;
 using Local = __ubuf__ uint8_t *;
 using L1 = __cbuf__ uint8_t *;
@@ -47,6 +47,25 @@ template <pipe_t A, pipe_t B> __aicore__ inline void sync(int flag) {
 
 // One UB stage holds the same rows of Gate and Up for a single 128-column pair.
 constexpr int GateRows = ((Panel<128>::TileM + 31) / 32) * 16;
+
+#ifdef __DAV_CUBE__
+__aicore__ inline void store_gate(__cc__ float *c, int col, int m, int aligned) {
+    // FIX writes Gate then Up into the same AIV1 stage. Publish only complete pairs.
+    constexpr int TileN = 128;
+    constexpr uint64_t mode = uint64_t(QuantMode_t::F322BF16);
+    for (int off = 0; off < m; off += GateRows) {
+        int bank = off / GateRows;
+        int size = m - off > GateRows ? GateRows : m - off;
+        auto dst = reinterpret_cast<__ubuf__ BF *>((2 * bank + col) * GateRows * TileN * 2);
+        if (!col)
+            wait_intra_block(PIPE_FIX, 16 + bank);
+        copy_matrix_cc_to_ub(dst, c + off * 16, 0, TileN, size, TileN, aligned, 0, true, 0, 0,
+                             mode, 0, false, true, 0, 0, false, false, 0, false, false, false, false, false, false);
+        if (col)
+            set_intra_block(PIPE_FIX, 16 + bank);
+    }
+}
+#endif
 
 #ifdef __DAV_VEC__
 // Build the two E2M1-to-E4M3 lookup tables once per grouped GEMM.
@@ -253,19 +272,8 @@ __aicore__ inline void compute(Data x, Data x_scale, Data w_scale, __gm__ BF *y,
     sync<PIPE_M, PIPE_FIX>(side);
     constexpr uint64_t mode = uint64_t(QuantMode_t::F322BF16);
     if constexpr (Epilogue) {
-        // FIX writes Gate then Up into the same AIV1 stage. Publish only complete pairs.
         static_assert(TileN == 128 && TileM <= 2 * GateRows);
-        for (int off = 0; off < m; off += GateRows) {
-            int bank = off / GateRows;
-            int size = m - off > GateRows ? GateRows : m - off;
-            auto dst = reinterpret_cast<__ubuf__ BF *>((2 * bank + col) * GateRows * TileN * 2);
-            if (!col)
-                wait_intra_block(PIPE_FIX, 16 + bank);
-            copy_matrix_cc_to_ub(dst, c + off * 16, 0, TileN, size, TileN, aligned, 0, true, 0, 0,
-                                 mode, 0, false, true, 0, 0, false, false, 0, false, false, false, false, false, false);
-            if (col)
-                set_intra_block(PIPE_FIX, 16 + bank);
-        }
+        store_gate(c, col, m, aligned);
     } else {
         uint64_t shape = (uint64_t(N) << 32) | (uint64_t(m) << 16) | (uint64_t(TileN) << 4);
         uint64_t control = (1ULL << 43) | ((mode & 31) << 34) | (((mode >> 5) & 1) << 29) | aligned;
@@ -381,4 +389,4 @@ __aicore__ inline void grouped(Data x, Data xs, Data w, Data ws, __gm__ BF *y, _
     }
     drain(sequence);
 }
-}  // namespace k31
+}  // namespace kimi_moe

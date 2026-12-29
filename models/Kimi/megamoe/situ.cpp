@@ -52,7 +52,7 @@ template <int Rows>
 __aicore__ inline void shared_tile(__gm__ bfloat16_t *x, __gm__ uint8_t *q,
                                    __gm__ uint8_t *scales, int rows) {
 #ifdef __DAV_VEC__
-    using namespace k31;
+    using namespace kimi_moe;
     constexpr int Width = 768;
     constexpr int Gap = kimi_activation::TileSlots;
     constexpr int K = Rows * Width;

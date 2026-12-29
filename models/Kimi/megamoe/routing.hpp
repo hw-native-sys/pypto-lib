@@ -9,7 +9,7 @@
 #pragma once
 #include "window.hpp"
 
-namespace k31 {
+namespace kimi_moe {
 using namespace kimi_pair;
 constexpr int Experts = 28;
 constexpr int Top = 16;
@@ -459,4 +459,4 @@ __aicore__ inline void fold(__gm__ uint64_t *ctx, __gm__ float *prob, __gm__ BF 
     }
 }
 #endif
-}  // namespace k31
+}  // namespace kimi_moe

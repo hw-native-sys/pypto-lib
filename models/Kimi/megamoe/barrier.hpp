@@ -8,7 +8,7 @@
 // -----------------------------------------------------------------------------------------------------------
 #pragma once
 
-namespace k31 {
+namespace kimi_moe {
 __aicore__ inline void barrier() {
     pipe_barrier(PIPE_ALL);
 #ifdef __DAV_CUBE__
@@ -23,4 +23,4 @@ __aicore__ inline void barrier() {
     wait_intra_block(PIPE_S, 11);
 #endif
 }
-} // namespace k31
+} // namespace kimi_moe
