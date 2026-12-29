@@ -6,14 +6,9 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Host-built A5 graphs for one strict per-layer Ascend K=7 decode step.
-
-ASC_K7_BUILD_ROOT overrides the generated Mode A header location. By default,
-prefer the HBG scratch build when available and fall back to build/track0.
-"""
+"""Build the per-layer Ascend A5 K=7 decode and Markov startup graphs."""
 
 import json
-import os
 from pathlib import Path
 import re
 
@@ -29,24 +24,12 @@ CLUSTERS = 32
 SOURCE_LAYERS = (2, 8, 14, 20, 24, 28, 32, 36)
 _REUSE_EXCLUSIONS = 0b11 | sum(1 << layer for layer in SOURCE_LAYERS)
 _KERNELS = Path(__file__).resolve().parent / "kernels"
-_ASC_K7_ROOT = Path(os.environ.get("ASC_K7_SOURCE_ROOT", Path.home() / "work/dsv41-scratch/pure-asc-k7"))
-_ASC_K7_HBG_BUILD = _ASC_K7_ROOT.parent.parent / "tmp/pypto-hbg-perlayer/tmp/c2-attn-h0/asc-k7-c2"
-if "ASC_K7_BUILD_ROOT" in os.environ:
-    _ASC_K7_BUILD_ROOT = Path(os.environ["ASC_K7_BUILD_ROOT"])
-elif (
-    (_ASC_K7_HBG_BUILD / "resident-mode-a/resident_native_target.hpp").is_file()
-    and (_ASC_K7_HBG_BUILD / "generated/resident_native_generated_prepare.hpp").is_file()
-):
-    _ASC_K7_BUILD_ROOT = _ASC_K7_HBG_BUILD
-else:
-    _ASC_K7_BUILD_ROOT = _ASC_K7_ROOT / "build/track0"
-_MODEL_DIR = _ASC_K7_ROOT / "track1-engine/src/models/deepseek_v4_1_flash_lowlat"
-_RESIDENT = _ASC_K7_BUILD_ROOT / "resident-mode-a"
+_NATIVE = _KERNELS / "asc_k7_native"
+_RESIDENT = _NATIVE / "resident"
 _ASC_K7_INCLUDES = (
     pto_isa_include_dir(), _KERNELS, _RESIDENT, _RESIDENT / "kernels",
-    _ASC_K7_ROOT / "include", _ASC_K7_ROOT / "csrc", _ASC_K7_ROOT / "csrc/runtime",
-    _MODEL_DIR, _MODEL_DIR / "kernels", _ASC_K7_BUILD_ROOT / "generated",
-    _ASC_K7_ROOT / "track3-moe-mla/draft_lm_k7", _ASC_K7_ROOT / "csrc/ascend_kernels/engram",
+    _NATIVE / "include", _NATIVE / "csrc", _NATIVE / "csrc/runtime",
+    _NATIVE / "generated", _NATIVE / "csrc/ascend_kernels/engram",
 )
 _PREPARE = _KERNELS / "asc_k7_prepare_tp8.cpp"
 _SOURCE = _KERNELS / "asc_k7_target_source_tp8.cpp"
