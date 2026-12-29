@@ -8,9 +8,10 @@ EP8 and TP8 rank order.
 
 The [K3.2 Flash interface](https://gitcode.com/cann/ops-megakernel/tree/564aa249d107ff13f254f2fc3688b7a6ed615fd8/models/kimi_k3_2_flash/mega_moe_kimi3_v2)
 defines the shapes, data types and Decode range. This implementation
-uses the Kimi TP peer windows from PR #2371, its own weight packers
-and a Python object bound to the process group. A single mixed kernel
-on the group's current stream includes router scoring, Top-16, both
+uses the Kimi TP peer windows from PR #2371, the same
+[weight packer](../../Kimi/megamoe/packing.py) as K3.1 Pro and a Python
+object bound to the process group. A single mixed kernel on the
+group's current stream includes router scoring, Top-16, both
 latent projections, shared and routed experts, TP and EP exchange,
 RMSNorm and the final sum. HCCL initializes the group before capture.
 
@@ -21,28 +22,28 @@ single dtype for each pair of dense projections. The two pairs can
 choose independently between BF16 and MXFP8 E4M3. The standard
 configuration uses MXFP8 latent and BF16 shared projections.
 
-| Input | Shape on each rank | Type |
-|---|---|---|
-| Router | [576, 4352] | BF16 |
-| Router correction bias | [576] | FP32 |
-| Post-combine RMSNorm weight | [2048] | FP32 |
-| Latent Down | [4352, 2048] | BF16 or MXFP8 |
-| Latent Up | [2048, 4352] | BF16 or MXFP8 |
-| Shared Gate/Up | [4352, 1024] | BF16 or MXFP8 |
-| Shared Down | [512, 4352] | BF16 or MXFP8 |
-| Routed Gate/Up | [72, 4096, 1024] | packed E2M1 |
-| Routed Down | [72, 2048, 1024] | packed E2M1 |
-| Routed Gate/Up scales | [72, 4096, 32, 2] | E8M0 |
-| Routed Down scales | [72, 2048, 32, 2] | E8M0 |
+| Input | Weight shape | Weight type | E8M0 scale shape |
+|---|---|---|---|
+| Router `wg` | [576, 4352] | BF16 | None |
+| Router correction `bias` | [576] | FP32 | None |
+| Post-combine `norm_weight` | [2048] | FP32 | None |
+| Latent Down `w_latent_down` | [4352, 2048] | BF16 or MXFP8 | [68, 2048, 2] for MX |
+| Latent Up `w_latent_up` | [2048, 4352] | BF16 or MXFP8 | [32, 4352, 2] for MX |
+| Shared Gate/Up `sw1` | [4352, 1024] | BF16 or MXFP8 | [68, 1024, 2] for MX |
+| Shared Down `sw2` | [512, 4352] | BF16 or MXFP8 | [8, 4352, 2] for MX |
+| Routed Gate/Up `w1` | [72, 4096, 1024] | packed E2M1 | [72, 4096, 32, 2] |
+| Routed Down `w2` | [72, 2048, 1024] | packed E2M1 | [72, 2048, 32, 2] |
 
 * Use `pack_projection(matrix, scale)` with a [K, N] dense matrix.
   MX scales use [K/64, N, 2] or [N, K/64, 2]. Pass `None` for BF16.
 * Use `pack_experts(w1, w2, descale_w1, descale_w2)` for all 72 local
-  experts. Pack the earlier K value in the low nibble. Gate precedes
-  Up in both branches. E8M0 scales can use a uint8 carrier.
-* Both packers accept dense CPU tensors or TorchNPU carriers. Convert
-  format 29 or 50 back to ND at load time, then pack into the shared
-  128-column panel layout. Move every packed tensor to the rank's
+  experts. Each [E, N, K/2] weight stores the earlier K value in the
+  low nibble. Gate precedes Up in both branches. The [E, N, K/64, 2]
+  scales describe consecutive groups of 32 channels. Pass uint8 or
+  E8M0 scales and uint8, int8 or E4M3 carriers for the FP4 bytes.
+* Both packers accept CPU tensors or TorchNPU carriers on one device.
+  They convert formats 29 and 50 back to ND at load time and rearrange
+  the bytes into 128-column NZ panels. Move every packed tensor to the rank's
   device before binding the operator. Keep weights and group alive
   while a captured graph can reference them.
 

@@ -16,22 +16,16 @@ from typing import NamedTuple
 
 import torch
 
-from models.Kimi.megamoe.layer import ExpertMatrices
-from models.Kimi.megamoe.ops import _check, _ptr
+from models.Kimi.megamoe.ops import _check, _ptr, projection_ptrs
+from models.Kimi.megamoe.packing import ExpertMatrices, Projection, expert_panels, projection_panels
 from models.kimi_k3_2_flash.mega_moe.config import (
     INTERMEDIATE, LATENT, LOCAL, MAX_ROWS, ROUTED, SHARD, TOP_K, WIDTH, WORLD,
 )
 
 
 BF = torch.bfloat16
-MX = torch.float8_e4m3fn
 DENSE_SHAPES = ((WIDTH, LATENT), (LATENT, WIDTH), (WIDTH, 2 * SHARD), (SHARD, WIDTH))
 EXPERT_SHAPES = ((2 * INTERMEDIATE, LATENT), (LATENT, INTERMEDIATE))
-
-
-class Projection(NamedTuple):
-    data: torch.Tensor
-    scale: torch.Tensor | None
 
 
 class Weights(NamedTuple):
@@ -45,67 +39,19 @@ class Weights(NamedTuple):
     experts: ExpertMatrices
 
 
-def _nd(tensor):
-    """Convert a TorchNPU NZ carrier once during checkpoint loading."""
-    if tensor.device.type == "npu":
-        import torch_npu
-
-        if torch_npu.get_npu_format(tensor) in (29, 50):
-            return torch_npu.npu_format_cast(tensor, 2)
-    return tensor
-
-
-def _bytes(tensor, shape):
-    if tensor.dtype not in (torch.uint8, torch.int8, MX, getattr(torch, "float8_e8m0fnu", None)):
-        raise TypeError("Expected packed bytes or a one-byte floating point carrier")
-    _check(tensor, shape, tensor.dtype, tensor.device)
-    return _nd(tensor).view(torch.uint8)
-
-
 def pack_projection(matrix, scale=None):
-    """Pack a logical [K, N] matrix with optional E8M0 scales in either supported axis order."""
-    k, n = matrix.shape
-    if (k, n) not in DENSE_SHAPES:
+    """Pack a [K, N] BF16 or E4M3 matrix with optional paired E8M0 scales."""
+    if matrix.shape not in DENSE_SHAPES:
         raise ValueError("Invalid K3.2 Flash latent or shared projection")
-    _check(matrix, (k, n), MX if scale is not None else BF, matrix.device)
-    c0 = 16 if scale is None else 32
-    data = _nd(matrix).t().reshape(n // 128, 128, k // c0, c0).transpose(1, 2).contiguous()
-    if scale is None:
-        return Projection(data, None)
-    if scale.device != matrix.device:
-        raise ValueError("Projection data and scales must be on the same device")
-    if scale.shape == (n, k // 64, 2):
-        factors = _bytes(scale, (n, k // 64, 2)).transpose(0, 1)
-    else:
-        factors = _bytes(scale, (k // 64, n, 2))
-    factors = factors.reshape(k // 64, n // 128, 8, 16, 2)
-    return Projection(data.view(torch.uint8), factors.permute(1, 2, 0, 3, 4).contiguous())
+    return projection_panels(matrix, scale)
 
 
 def pack_experts(w1, w2, descale_w1, descale_w2):
-    """Pack all 72 local FP4 experts. Gate precedes up and the low nibble comes first."""
-    if any(t.device != w1.device for t in (w2, descale_w1, descale_w2)):
-        raise ValueError("Expert data and scales must be on the same device")
-
-    def panels(raw, scale, n, k):
-        codes = _bytes(raw, (LOCAL, n, k // 2)).view(LOCAL, n // 128, 128, k // 32, 16)
-        factors = _bytes(scale, (LOCAL, n, k // 64, 2)).view(LOCAL, n // 128, 8, 16, k // 64, 2)
-        return codes.transpose(2, 3).contiguous(), factors.transpose(3, 4).contiguous()
-
-    return ExpertMatrices(*panels(w1, descale_w1, *EXPERT_SHAPES[0]), *panels(w2, descale_w2, *EXPERT_SHAPES[1]))
-
-
-def _projection_ptrs(projections, device):
-    args = []
-    for (data, scale), (k, n) in zip(projections, DENSE_SHAPES, strict=True):
-        if scale is None:
-            _check(data, (n // 128, k // 16, 128, 16), BF, device)
-            args.extend((_ptr(data), None))
-        else:
-            _check(data, (n // 128, k // 32, 128, 32), torch.uint8, device)
-            _check(scale, (n // 128, 8, k // 64, 16, 2), torch.uint8, device)
-            args.extend((_ptr(data), _ptr(scale)))
-    return args
+    """Pack all 72 local FP4 experts. Gate precedes Up and the low nibble comes first."""
+    return expert_panels(
+        w1, w2, descale_w1, descale_w2,
+        local=LOCAL, latent=LATENT, intermediate=INTERMEDIATE,
+    )
 
 
 def _check_rows(rows):
@@ -151,7 +97,7 @@ class MegaMoE:
         mx = [p.scale is not None for p in projections]
         if mx[0] != mx[1] or mx[2] != mx[3]:
             raise ValueError("Latent and shared projections must each use a matching pair of dtypes")
-        self.dense = _projection_ptrs(projections, device)
+        self.dense = projection_ptrs(projections, DENSE_SHAPES, device)
         if library is None:
             root = Path(__file__).resolve().parents[3]
             build = Path(os.getenv("PYPTO_PROG_BUILD_DIR", root / "build_output"))

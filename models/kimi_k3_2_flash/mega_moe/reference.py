@@ -13,7 +13,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-from models.Kimi.megamoe.reference import _fp4, _mx, quantize_mx, router_golden
+from models.Kimi.megamoe.reference import _fp4, _mx, quantize_projection, router_golden
 from models.kimi_k3_2_flash.mega_moe.config import (
     INTERMEDIATE, LATENT, LOCAL, MAX_ROWS, ROUTED, SHARD, TOP_K, WIDTH, WORLD,
 )
@@ -28,9 +28,7 @@ def _matrix(n, k, seed):
 def _projection(w, mx):
     if not mx:
         return tuple(pack_projection(w.t().contiguous()))
-    data, scale = quantize_mx(w)
-    factors = scale.view(w.size(0), -1, 2).transpose(0, 1).contiguous()
-    return tuple(pack_projection(data.t().contiguous(), factors))
+    return tuple(pack_projection(*quantize_projection(w)))
 
 
 def _mx_latent_down(x, w):

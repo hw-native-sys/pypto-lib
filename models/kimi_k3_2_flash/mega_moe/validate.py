@@ -18,7 +18,7 @@ import torch
 import torch.distributed as dist
 
 from golden import validate_golden
-from models.Kimi.megamoe.layer import ExpertMatrices
+from models.Kimi.megamoe.packing import ExpertMatrices
 from models.kimi_k3_2_flash.mega_moe.config import WORLD
 from models.kimi_k3_2_flash.mega_moe.layer import MegaMoE, Projection, Weights
 from models.kimi_k3_2_flash.mega_moe.reference import prepare
