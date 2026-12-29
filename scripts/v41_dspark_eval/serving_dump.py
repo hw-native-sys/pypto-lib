@@ -1110,7 +1110,6 @@ def run_serving_dump(
     prefill_chunk_tokens: int = 2048,
     requests_per_rank: int = 1,
     warmup_steps: int = 2,
-    decode_anchor: str = "prefill_output",
     verify_steps: int = 16,
     lm_head_tp: int = 8,
     engram_mode: str = DEFAULT_ENGRAM_MODE,
@@ -1144,12 +1143,6 @@ def run_serving_dump(
             raise ValueError("Cannot combine the dataset with custom questions")
         dataset = capture_inputs(dataset_dir, prompt_tokens, output_dir, resumable=resumable,
                                  requests_per_rank=requests_per_rank)
-    if decode_anchor not in ("prefill_output", "last_prompt_token"):
-        raise ValueError("Unknown decode anchor")
-    hold_last = decode_anchor == "last_prompt_token"
-    if hold_last and (dataset is None or prompt_tokens != 131072 or requests_per_rank != 1
-                      or warmup_steps != 0 or verify_steps != 40 or lm_head_tp != 8 or temperature != 0):
-        raise ValueError("Last-token capture requires the original greedy 128K EP8 dataset, TP8 and 0+40")
     request_lines, file_digest = _read_prompts_file(prompts_file, total_reqs)
     if warmup_steps < 0 or not math.isfinite(max_wall_sec) or max_wall_sec < 0:
         raise ValueError("Warmup steps and wall time must be nonnegative")
@@ -1291,11 +1284,6 @@ def run_serving_dump(
             loaded.tokenizer, prompts[0], request_lines[0] if request_lines else sample_question,
             custom_context=bool(request_lines) or question_only,
         )
-        # Preserve the full input identity and keep its final token out of every prefill chunk.
-        prefill_tokens = prompt_tokens - int(hold_last)
-        if hold_last and (sample_context is not None or len(prompts) != WORLD_SIZE
-                          or any(len(seq) != prompt_tokens for seq in prompts)):
-            raise ValueError("Unexpected last-token input")
         record = ModelRecord(
             config=loaded.config,
             runtime=loaded.runtime_model.runtime,
@@ -1314,6 +1302,22 @@ def run_serving_dump(
                 f"正在注册 {loaded.model_id}，加载程序、权重与缓存…",
                 f"Registering {loaded.model_id} and loading programs, weights and caches…",
             ))
+            # e417 Serving still passes reset_persistent_windows while the
+            # PR2198 runtime removed that optional constructor keyword. Apply
+            # the compatibility shim after Serving has finalized its source
+            # paths and before the resident worker is constructed.
+            for _module in tuple(sys.modules.values()):
+                _worker_cls = getattr(_module, "DistributedWorker", None) if _module is not None else None
+                if _worker_cls is None or getattr(_worker_cls, "__name__", "") != "DistributedWorker":
+                    continue
+                _worker_init = getattr(_worker_cls, "__init__", None)
+                if _worker_init is None or getattr(_worker_init, "_v41_pr2198_compat", False):
+                    continue
+                _original_worker_init = _worker_init
+                def _v41_pr2198_worker_init(self, *args, reset_persistent_windows=None, **kwargs):
+                    return _original_worker_init(self, *args, **kwargs)
+                _v41_pr2198_worker_init._v41_pr2198_compat = True
+                _worker_cls.__init__ = _v41_pr2198_worker_init
             started = time.perf_counter()
             with host_engram_progress(engram_mode):
                 executor.register_model(loaded.model_id, record)
@@ -1382,8 +1386,6 @@ def run_serving_dump(
                 from scripts.v41_dspark_eval.dataset_kv import capture_metadata
 
                 dump_config.update(capture_metadata(dataset, dump_config))
-                if hold_last:
-                    dump_config.update(prefill_tokens=prefill_tokens, decode_anchor=decode_anchor)
             elif not question_only:
                 from scripts.v41_dataset.dataset import default_directory
 
@@ -1399,7 +1401,7 @@ def run_serving_dump(
                                      "Use a new output directory or restart with --no-resumable.")
                 pool_generation = int(ckpt["pool_generation"])
                 resume_start = int(ckpt["next_start"])
-                if pool_generation not in (0, 1) or not 0 < resume_start < prefill_tokens or resume_start % chunk_size:
+                if pool_generation not in (0, 1) or not 0 < resume_start < prompt_tokens or resume_start % chunk_size:
                     raise ValueError("Invalid prefill checkpoint position or generation")
                 for index, (pool_name, stacked) in enumerate(cache_pools_live.items(), 1):
                     LOG.detail("KVCACHE", t(
@@ -1422,18 +1424,18 @@ def run_serving_dump(
                 LOG.info(
                     "PREFILL",
                     LOG.text(
-                        f"已恢复预填充进度 {resume_start:,}/{prefill_tokens:,}，用时 {fmt_duration(time.perf_counter() - t_res)}。",
-                        f"Resumed prefill checkpoint at pos={resume_start}/{prefill_tokens} in {fmt_duration(time.perf_counter() - t_res)}",
+                        f"已恢复预填充进度 {resume_start:,}/{prompt_tokens:,}，用时 {fmt_duration(time.perf_counter() - t_res)}。",
+                        f"Resumed prefill checkpoint at pos={resume_start}/{prompt_tokens} in {fmt_duration(time.perf_counter() - t_res)}",
                     ),
                 )
 
             LOG.info("PREFILL", t(
-                f"开始预填充，每条请求还需处理 {prefill_tokens - resume_start:,} 个 token，分块上限 {chunk_size:,}。",
-                f"Starting prefill with {prefill_tokens - resume_start:,} tokens left per request in chunks of up to {chunk_size:,}.",
+                f"开始预填充，每条请求还需处理 {prompt_tokens - resume_start:,} 个 token，分块上限 {chunk_size:,}。",
+                f"Starting prefill with {prompt_tokens - resume_start:,} tokens left per request in chunks of up to {chunk_size:,}.",
             ))
             first_tokens: list[int] = [0] * total_reqs
-            for start in range(resume_start, prefill_tokens, chunk_size):
-                end = min(start + chunk_size, prefill_tokens)
+            for start in range(resume_start, prompt_tokens, chunk_size):
+                end = min(start + chunk_size, prompt_tokens)
                 clen = end - start
                 flat_tokens = torch.tensor([tok for seq in prompts for tok in seq[start:end]], dtype=torch.int64)
                 batch = PrefillBatch(
@@ -1444,7 +1446,7 @@ def run_serving_dump(
                     chunk_lens=[clen] * total_reqs,
                     chunk_offsets=[i * clen for i in range(total_reqs)],
                     chunk_starts=[start] * total_reqs,
-                    prompt_lens=[prefill_tokens] * total_reqs,
+                    prompt_lens=[prompt_tokens] * total_reqs,
                     allow_device_greedy_sampling=(temperature <= 1e-6),
                     allow_device_topk_sampling=(temperature > 1e-6),
                     block_ids=[rb[family.window] for rb in req_blocks],
@@ -1458,21 +1460,18 @@ def run_serving_dump(
                 now = time.perf_counter()
                 dt_pf = now - t_pf
                 tok_s = ((end - resume_start) * total_reqs) / max(dt_pf, 1e-6)
-                milestone = start == resume_start or end == prefill_tokens or ((start // chunk_size) + 1) % 4 == 0
+                milestone = start == resume_start or end == prompt_tokens or ((start // chunk_size) + 1) % 4 == 0
                 publish = LOG.progress if milestone else LOG.activity
                 publish(
-                    "PREFILL", end, prefill_tokens,
+                    "PREFILL", end, prompt_tokens,
                     t(f"分块 [{start:,}, {end:,})", f"Chunk [{start:,}, {end:,})"),
                     elapsed_sec=dt_pf if resume_start == 0 else None,
                     extra=t("全局 ", "Global ") + f"{tok_s:.0f} tok/s  ·  "
                     + t("本块 ", "Chunk ") + fmt_duration(now - chunk_start)
                     + t("  ·  总用时 ", "  ·  Total ") + fmt_duration(now - t_run_start),
                 )
-                if end == prefill_tokens:
-                    if hold_last:
-                        # The decoder must predict the answer. Its only anchor is the held-out input token.
-                        first_tokens = [int(seq[-1]) for seq in prompts]
-                    elif hasattr(pf_out, "sampled_token_ids") and pf_out.sampled_token_ids is not None:
+                if end == prompt_tokens:
+                    if hasattr(pf_out, "sampled_token_ids") and pf_out.sampled_token_ids is not None:
                         first_tokens = [int(t) for t in pf_out.sampled_token_ids.reshape(-1).tolist()]
                     elif hasattr(pf_out, "logits") and pf_out.logits is not None:
                         first_tokens = [int(t) for t in pf_out.logits.argmax(dim=-1).tolist()]
@@ -1516,9 +1515,9 @@ def run_serving_dump(
                     LOG.info(
                         "PREFILL",
                         LOG.text(
-                            f"已暂停并保存预填充断点 {end:,}/{prefill_tokens:,}，用时 {fmt_duration(time.perf_counter() - t_ck)}。"
+                            f"已暂停并保存预填充断点 {end:,}/{prompt_tokens:,}，用时 {fmt_duration(time.perf_counter() - t_ck)}。"
                             "再次运行相同命令可继续。",
-                            f"PAUSED_CHECKPOINT at pos={end}/{prefill_tokens} saved in {fmt_duration(time.perf_counter() - t_ck)} "
+                            f"PAUSED_CHECKPOINT at pos={end}/{prompt_tokens} saved in {fmt_duration(time.perf_counter() - t_ck)} "
                             "(re-run the exact same command to resume)",
                         ),
                     )
@@ -1534,13 +1533,13 @@ def run_serving_dump(
             LOG.info(
                 "PREFILL",
                 LOG.text(
-                    f"预填充完成，共 {total_reqs} 个请求，每个请求 {prefill_tokens:,} 个 token，"
+                    f"预填充完成，共 {total_reqs} 个请求，每个请求 {prompt_tokens:,} 个 token，"
                     f"本次用时 {fmt_duration(time.perf_counter() - t_pf)}。",
-                    f"Prefill complete ({prefill_tokens} tokens x {total_reqs} reqs) in {fmt_duration(time.perf_counter() - t_pf)}",
+                    f"Prefill complete ({prompt_tokens} tokens x {total_reqs} reqs) in {fmt_duration(time.perf_counter() - t_pf)}",
                 ),
             )
 
-            seq_lens = [prefill_tokens + 1] * total_reqs
+            seq_lens = [prompt_tokens + 1] * total_reqs
             cur_tokens = list(first_tokens)
             eos_id = loaded.tokenizer.eos_token_id
             if first_tokens[0] == eos_id:

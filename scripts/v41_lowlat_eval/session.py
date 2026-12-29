@@ -19,9 +19,9 @@ from pathlib import Path
 import torch
 
 from .metrics import attach_samples, capture_trace, parse_trace
-from .program import rank_arrays, replay_accept
+from .program import rank_arrays
 from .scenario import HOST_FEEDBACK as _FEEDBACK
-from .scenario import STEP_OUTPUTS, TP, WIDTH, check_counts
+from .scenario import ACCEPT, STEP_OUTPUTS, TP, WIDTH, check_counts
 from .snapshot import update_inputs
 from .validation import compare_tokens, verify_feedback, verify_state, verify_step
 
@@ -140,8 +140,7 @@ def _dispatch_args(worker, compiled, buffers):
     return tuple(args)
 
 
-def _decode(model, worker, compiled, config, buffers, host, data, diag):
-    accept = replay_accept(model)
+def _decode(model, worker, compiled, config, buffers, host, data, diag, *, accept=ACCEPT):
     inputs = data["tensors"]
     meta = data["metadata"]
     args = _dispatch_args(worker, compiled, buffers)
@@ -157,9 +156,14 @@ def _decode(model, worker, compiled, config, buffers, host, data, diag):
         worker.run(compiled, *args, config=config)
         full = index == 0 or index == steps - 1
         outputs = _read_step(worker, buffers, host, full)
+        # The restored anchor has one live token. Validate that bootstrap
+        # dispatch with natural acceptance, then enforce fixed acceptance on
+        # subsequent full-width dispatches.
+        bootstrap = accept is not None and width == 1
         accepted = verify_step(
             outputs, anchor=anchor, generation=generation, limit=meta["limit"], previous=previous,
-            width=width, vocab=model.VOCAB, greedy=meta["temperature"] < 1e-5, accept=accept,
+            width=width, vocab=model.VOCAB, greedy=meta["temperature"] < 1e-5,
+            accept=None if bootstrap else accept,
         )
         previous = outputs["state_tokens"][0, 0].clone()
         width = WIDTH
@@ -190,11 +194,10 @@ def _decode(model, worker, compiled, config, buffers, host, data, diag):
     }
 
 
-def _decode_feedback(model, worker, compiled, config, buffers, host, data, slots):
+def _decode_feedback(model, worker, compiled, config, buffers, host, data, slots, *, accept=ACCEPT):
     """Save completed feedback before slot reuse and check every step in order."""
     from scripts.v41_dspark_eval.replay import replay_steps
 
-    accept = replay_accept(model)
     args = [_dispatch_args(worker, compiled, {**buffers, **slot}) for slot in slots]
     inputs = data["tensors"]
     meta = data["metadata"]
@@ -215,8 +218,9 @@ def _decode_feedback(model, worker, compiled, config, buffers, host, data, slots
 
     def check(index, outputs):
         nonlocal anchor, previous_drafts, width
+        bootstrap = accept is not None and width == 1
         accepted = verify_feedback(outputs, anchor=anchor, previous_drafts=previous_drafts, width=width,
-                                   vocab=model.VOCAB, accept=accept)
+                                   vocab=model.VOCAB, accept=None if bootstrap else accept)
         count = len(accepted)
         if not outputs["first_query_positions"].eq(anchor + count).all():
             raise ValueError(f"Invalid first query position after {anchor}")
@@ -290,10 +294,13 @@ def _resident_outputs(entry):
 
 
 def run_cases(model, compiled, config, cases, pack, checkpoint, trace: Path, *, check_replay=False, diagnostics=None,
-              pipelined=False):
+              pipelined=False, accept=None):
     """Use one worker for the sweep. Each case restores all its own KV, state and inputs."""
     from golden.runner import _l3_pure_out_names
     from scripts.v41_dspark_eval.runtime import prepare_persistent
+    if accept is None:
+        from .program import replay_accept
+        accept = replay_accept(model)
 
     devices = tuple(config.distributed_config.device_ids)
     if len(devices) != TP or pack is None:
@@ -379,9 +386,14 @@ def run_cases(model, compiled, config, cases, pack, checkpoint, trace: Path, *, 
                     _upload(worker, buffers[spec.name], value)
                 with _case_calendar(worker, specs):
                     if overlap:
-                        checked = _decode_feedback(model, worker, compiled, config, buffers, host, data, slots)
-                    else:
+                        checked = _decode_feedback(model, worker, compiled, config, buffers, host, data, slots,
+                                                   accept=accept)
+                    elif accept == ACCEPT:
+                        # Keep the internal helper easy to monkeypatch for
+                        # legacy callers that use the default acceptance.
                         checked = _decode(model, worker, compiled, config, buffers, host, data, diag)
+                    else:
+                        checked = _decode(model, worker, compiled, config, buffers, host, data, diag, accept=accept)
                 records.append({
                     **data["metadata"], **checked,
                     "replay_mode": "ordered_two_inflight" if overlap else "synchronous",

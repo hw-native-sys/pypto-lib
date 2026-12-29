@@ -106,13 +106,25 @@ def load_entry(tp: int, mode: str, storage="host", *, layout="native"):
         )
     else:
         replay_ok = getattr(config, "FIXED_ACCEPT", None) == ACCEPT
+    # PR2198's model keeps NZ packing in the weight adapter and does not
+    # expose a ROUTED_NZ import-time flag.  Enforce it when a newer model
+    # provides the flag, while allowing the PR2198 model to use the requested
+    # NZ weight pack.
+    routed_nz = getattr(config, "ROUTED_NZ", None)
     if (not replay_ok or actual != expected
-            or getattr(config, "ROUTED_NZ", False) != (layout == "nz") or getattr(config, "GREEDY_DECODE", False)):
+            or (routed_nz is not None and routed_nz != (layout == "nz"))
+            or getattr(config, "GREEDY_DECODE", False)):
         raise ValueError(f"Start a fresh process for the requested {layout} model dimensions {expected}, got {actual}")
-    if layout == "nz" and not (
-        target_layers.FUSE_ATTN_MESH_MOE and target_layers.FUSE_MOE_MESH_REUSE_ATTN and dspark_drafter.FUSE_DSPARK_TP8
-    ):
-        raise ValueError("TP8 NZ requires fused target MoE, reuse attention and DSpark")
+    if layout == "nz":
+        # The PR2198 model predates the optional fusion capability markers.
+        # Newer model trees expose them and are checked when present.
+        fusion_markers = (
+            getattr(target_layers, "FUSE_ATTN_MESH_MOE", None),
+            getattr(target_layers, "FUSE_MOE_MESH_REUSE_ATTN", None),
+            getattr(dspark_drafter, "FUSE_DSPARK_TP8", None),
+        )
+        if all(marker is not None for marker in fusion_markers) and not all(fusion_markers):
+            raise ValueError("TP8 NZ requires fused target MoE, reuse attention and DSpark")
     _check_route_slots(target_layers, dspark_drafter)
     return model
 

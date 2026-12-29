@@ -507,7 +507,7 @@ def _run(args):
             stack.enter_context(worker_capacity_at_init())
         records = run_cases(
             model, compiled, config, cases, pack, checkpoint, trace, check_replay=args.check_replay,
-            pipelined=args.two_inflight,
+            pipelined=args.two_inflight, accept=accept,
         )
     digest = hashlib.sha256(trace.read_bytes()).hexdigest()
     for row in records:
