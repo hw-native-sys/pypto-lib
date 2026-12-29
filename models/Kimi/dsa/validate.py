@@ -58,6 +58,23 @@ def _index_check(p):
     validate_golden({"topk": result}, {"topk": truth}, atol=0, rtol=0)
 
 
+def _prefill_pack_check(device):
+    # Exact BF16 inputs put 92 and 216 halfway between adjacent E4M3 codes.
+    # Vary the scale across both rows and groups. A zero group has a zero descale.
+    rows = TP
+    scales = torch.tensor([7 / 1024, 1 / 128, 0, 1 / 256], dtype=torch.float32).repeat(rows, 1)
+    scales[1::2] *= 2
+    values = torch.zeros(rows, KV_RANK // 128, 128)
+    values[:, :, :8] = torch.tensor([448, -448, 92, -92, 216, -216, 0.0, -0.0])
+    values[:, 2].zero_()
+    latent = (values * scales.unsqueeze(-1)).flatten(1).bfloat16()
+    aux = torch.arange(rows * AUX).view(rows, AUX).bfloat16()
+    fields = (values.to(FP8).flatten(1), aux, scales)
+    expected = torch.cat([t.view(torch.uint8) for t in fields], dim=1)
+    packed = _latent(latent.to(device), aux.to(device))
+    validate_golden({"prefill_kv": packed.cpu()}, {"prefill_kv": expected}, atol=0, rtol=0)
+
+
 def _prefill_check(layer):
     # Use distinct rows for both halves and exercise a partially filled last page.
     p = layer.pair
@@ -230,6 +247,7 @@ def _run(p):
     w = example_weights()
     layer = DSA(p, w)
     _index_check(p)
+    _prefill_pack_check(p.device)
     _prefill_check(layer)
     _front_check(layer, w)
     _pack_check(layer, unit_energy=True)

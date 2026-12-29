@@ -52,14 +52,21 @@ The indexer maintains separate key and scale pages.
   onto one endpoint. It cannot validate independent weights for all
   remote head shards or full TP16 latency.
 
-## Decode compatibility
+## Cache compatibility
+
+Prefill follows the [CANN recipe's KV packing](https://github.com/hicann/cann-recipes-infer/blob/6884deab91ffffed341f5af67a5c2dd0d1106eec/models/kimi_k3_1/models/modeling_kimi_k3.py#L4023-L4039).
+It passes the BF16 RMSNorm result to `npu_dynamic_block_quant` with
+one row and 128 channels per block. Each row stores the E4M3 codes,
+the original BF16 auxiliary channels and four FP32 descales.
+Replacing explicit FP32 scaling can change the stored bytes and
+subsequent expert routing. Rebuild resident pages from the prompt
+when switching from the previous packer.
 
 The rounding boundaries follow the quantized Decode Prolog in
 [the Kimi K3.1 CANN recipe](https://github.com/hicann/cann-recipes-infer/blob/6884deab91ffffed341f5af67a5c2dd0d1106eec/models/kimi_k3_1/models/modeling_kimi_k3.py#L3931-L4020).
 Replacing separate matrix multiplies and BF16 KV normalization can
 change Indexer selections, cache bytes and downstream expert routing.
 Regenerate Decode reference outputs when switching implementations.
-Prefill still rounds normalized KV to BF16 before packing.
 
 ## Build and validation
 
@@ -88,9 +95,11 @@ python -m models.Kimi.dsa.validate --device "$TASK_DEVICE"
 ```
 
 The validation checks the CP2 permutation and its inverse on distinct
-token rows. It compares six-head Prefill to padded CANN attention with
-shuffled sparse IDs, causal tails and a partially filled last page on a
-2080-token prompt. A constructed 2304-token context checks selection
+token rows. A byte-level Prefill check covers E4M3 ties, signed zero,
+a zero group, per-row scales and BF16 auxiliary channels. The six-head
+Prefill check compares against padded CANN attention on a 2080-token
+prompt with shuffled sparse IDs, causal tails and a partial last page.
+A constructed 2304-token context checks selection
 with exactly 2048 positive-scoring positions. Decode projections and
 Q-A normalization are compared with Torch at 8, 136 and 256 tokens.
 Two 32-request cases exercise reversed physical pages, zero groups,

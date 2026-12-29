@@ -60,13 +60,12 @@ def _index(x, normalized, weights, rotate, scores):
 
 
 def _latent(latent, aux):
-    # Pack the four FP32 descales explicitly. Each covers 128 latent
-    # channels and the 64 auxiliary channels stay in BF16.
-    groups = latent.float().reshape(-1, 4, 128)
-    scales = (groups.abs().amax(dim=-1) / 448.0).clamp_min(1.0e-30)
-    kv = (groups / scales.unsqueeze(-1)).clamp(-448, 448).to(FP8)
-    return torch.cat((kv.view(torch.uint8).flatten(1), aux.contiguous().view(torch.uint8),
-                      scales.contiguous().view(torch.uint8)), dim=1)
+    import torch_npu
+
+    # Keep the recipe's BF16 input and per-row FP8 rounding for each 128-channel group.
+    kv, scales = torch_npu.npu_dynamic_block_quant(latent, dst_type=FP8, row_block_size=1, col_block_size=128)
+    fields = kv.view(torch.uint8), aux.contiguous().view(torch.uint8), scales.view(torch.uint8)
+    return torch.cat(fields, dim=1)
 
 
 def select(q, qs, scores, cache: Cache, step: Step):
