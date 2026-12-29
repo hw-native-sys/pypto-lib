@@ -83,7 +83,7 @@ def _rows(record: dict, number: int) -> list[dict]:
             raise ValueError("Unknown routed layout")
         if record["prompt_tokens"] not in CONTEXTS or record["stage"] not in ("perf", "run"):
             raise ValueError("Expected a 16K or 128K performance case")
-        check_counts(record["accepted_counts"], record["warmup"], record["rounds"])
+        check_counts(record["accepted_counts"], record["warmup"], record["rounds"], accept=record["fixed_accept"])
     warmup, rounds = record["warmup"], record["rounds"]
     counts, samples = record["accepted_counts"], record["samples"]
     if (warmup < 0 or rounds < 1 or not isinstance(counts, list) or len(counts) != warmup + rounds
@@ -167,7 +167,7 @@ def _markdown(rows: list[dict], lang: str) -> str:
         mode = tr("真实权重", "Real") if row["mode"] == "real" else tr("合成冒烟", "Synthetic smoke")
         if row["format"] == RESULT:
             mode += f" · {row['routed_layout'].upper()}"
-            mode += tr(" · B1 K7 固定接受5", " · B1 K7 fixed 5")
+            mode += tr(f" · B1 K7 固定接受{row['fixed_accept']}", f" · B1 K7 fixed {row['fixed_accept']}")
             check = tr("仅测性能", "Performance only")
         lines.append(
             f"| {row['case']} | {mode} / {row['stage']} | {row['tp']} | {row['prompt_tokens']} | "

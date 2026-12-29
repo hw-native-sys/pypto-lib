@@ -101,10 +101,20 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(rows[0]["fixed_accept"], "5")
         self.assertEqual(rows[1]["tpot_ms"], "1.0")
         for field, value in (("batch", 2), ("tp", 4), ("draft_tokens", 5), ("fixed_accept", 4),
-                             ("verify_width", 6), ("mode", "smoke"), ("prompt_tokens", 8192),
-                             ("accepted_counts", [1, 4, 6]), ("stage", "accuracy"), ("accuracy", {})):
+                             ("fixed_accept", 7), ("verify_width", 6), ("mode", "smoke"), ("prompt_tokens", 8192),
+                             ("accepted_counts", [1, 4, 6]), ("accepted_counts", [1, 6, 6]),
+                             ("stage", "accuracy"), ("accuracy", {})):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 write_report(self.root, [{**fixed, field: value}])
+        six = dict(fixed, fixed_accept=6, accepted_counts=[1, 6, 6], final_anchor=16398, routed_layout="nz")
+        write_report(self.root, [six], "en")
+        self.assertIn("fixed 6", self.md.read_text())
+        with self.csv.open(encoding="utf-8") as source:
+            rows = list(csv.DictReader(source))
+        self.assertEqual(rows[0]["accepted_tokens"], "12")
+        self.assertEqual(rows[0]["fixed_accept"], "6")
+        with self.assertRaises(ValueError):
+            write_report(self.root, [dict(six, accepted_counts=[1, 5, 5], final_anchor=16396)])
         with self.assertRaises(ValueError):
             write_report(self.root, [fixed, _record()])
 

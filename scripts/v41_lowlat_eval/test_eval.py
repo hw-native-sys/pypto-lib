@@ -70,6 +70,18 @@ class TransitionTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validation.verify_step(out, **options)
 
+    def test_fixed_six_latency_replay(self):
+        out, options = _step(6)
+        self.assertEqual(validation.verify_step(out, accept=6, **options), [0, 1, 2, 3, 4, 9])
+        for n in (1, 2, 3, 4, 5, 7, 8):
+            out, options = _step(n)
+            with self.assertRaises(ValueError):
+                validation.verify_step(out, accept=6, **options)
+        out, options = _step(1)
+        out["active_widths"].fill_(1)
+        options["width"] = 1
+        self.assertEqual(validation.verify_step(out, accept=6, **options), [9])
+
     def test_anchor_only_and_partial_header(self):
         out, options = _step(1)
         out["active_widths"].fill_(1)
@@ -369,14 +381,89 @@ class DriverTest(unittest.TestCase):
         self.assertEqual(keys[0], keys[2])
         self.assertNotEqual(keys[0], keys[1])
 
-    def _feedback_run(self, corrupt=None):
+    def test_latency_replay_detection_and_compile_kwargs(self):
+        def legacy_host(slot_ids):
+            return slot_ids
+
+        def replay_host(slot_ids, latency_replay=False):
+            return slot_ids
+
+        legacy_entry = SimpleNamespace(_func=legacy_host)
+        replay_entry = SimpleNamespace(_func=replay_host)
+        self.assertFalse(eval.program.has_latency_replay(legacy_entry))
+        self.assertTrue(eval.program.has_latency_replay(replay_entry))
+        self.assertEqual(eval.program.replay_accept(SimpleNamespace(decode_fwd_lowlat=legacy_entry)), 5)
+        self.assertEqual(
+            eval.program.replay_accept(SimpleNamespace(decode_fwd_lowlat=replay_entry, REPLAY_TOKENS=6)), 6
+        )
+        with self.assertRaisesRegex(ValueError, "replay acceptance"):
+            eval.program.replay_accept(SimpleNamespace(decode_fwd_lowlat=replay_entry, REPLAY_TOKENS=7))
+
+        # Verify compile_model passes latency_replay=True only when declared by the host entry.
+        for label, entry, expected_kwargs in (
+            ("legacy", legacy_entry, {}),
+            ("pr2418", replay_entry, {"latency_replay": True}),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as root:
+                work = Path(root)
+                calls = []
+
+                def fake_compile(*, config, **kwargs):
+                    calls.append(kwargs)
+                    out = Path(config.save_kernels_dir)
+                    (out / "orchestration").mkdir(parents=True, exist_ok=True)
+                    for rel in ("distributed_meta.json", "binary_manifest.json", "orchestration/host_orch.py"):
+                        (out / rel).write_text("{}")
+                    return SimpleNamespace(output_dir=str(out))
+
+                entry.compile = fake_compile
+                entry.param_names = ("engram_scales", "slot_ids")
+                model = SimpleNamespace(ENGRAM_STORAGE="device", decode_fwd_lowlat=entry)
+                fake_passes = SimpleNamespace(
+                    PassContext=lambda *a, **kw: contextlib.nullcontext(),
+                    runtime_kind_from_name=lambda n: n,
+                    get_default_verification_level=lambda: 0,
+                    get_default_diagnostic_phase=lambda: 0,
+                )
+                fake_prebuilt = SimpleNamespace(BuildKind=SimpleNamespace(DISTRIBUTED="dist"),
+                                                prepare_prebuilt=lambda *a, **kw: None)
+                fake_manifest = SimpleNamespace(MANIFEST_NAME="manifest.ready",
+                                                encode_manifest=lambda m: b"{}",
+                                                make_manifest=lambda *a, **kw: {})
+                mods = {
+                    "pypto.pypto_core": SimpleNamespace(passes=fake_passes),
+                    "pypto.runtime._prebuilt": fake_prebuilt,
+                    "pypto.jit._artifact_manifest": fake_manifest,
+                }
+                with (patch.dict(sys.modules, mods),
+                      patch.dict(os.environ, V41_EVAL_VERSION_MODE="fixed"),
+                      patch.object(eval.program, "run_config",
+                                   side_effect=lambda devs, **kw: SimpleNamespace(**kw)),
+                      patch.object(eval.program, "_ready_handle",
+                                   return_value=SimpleNamespace(key="k", spec="s")),
+                      contextlib.redirect_stdout(io.StringIO())):
+                    eval.program.compile_model(work, model, "key-" + label, 8)
+                self.assertEqual(calls, [expected_kwargs])
+
+        fake_tools = SimpleNamespace(usable=True, digest="tool-digest")
+        with (patch.dict(sys.modules, {"pypto.jit._toolchain": SimpleNamespace(capture_toolchain=lambda *a: fake_tools)}),
+              patch.dict(os.environ, V41_EVAL_VERSION_MODE="fixed"),
+              patch.object(eval.program, "ROOT", Path(__file__).resolve().parents[2])):
+            k5 = eval.program.build_key(8, "real", "host", layout="native", fixed_accept=5)
+            k6 = eval.program.build_key(8, "real", "host", layout="native", fixed_accept=6)
+            self.assertNotEqual(k5, k6)
+            with self.assertRaisesRegex(ValueError, "fixed acceptance"):
+                eval.program.build_key(8, "real", "host", layout="native", fixed_accept=7)
+
+    def _feedback_run(self, corrupt=None, *, accept=5):
         from scripts.v41_lowlat_eval import session
 
         out, _ = _step(1)
         out["first_query_positions"] = torch.zeros(8, 1, dtype=torch.int32)
         specs = [SimpleNamespace(name=k, shape=t.shape, dtype=t.dtype) for k, t in out.items()]
-        model = SimpleNamespace(ENGRAM_STORAGE="device", decode_fwd_lowlat=SimpleNamespace(_func=lambda: None),
-                                VOCAB=12, REJECTION_STATE_META_WIDTH=100,
+        entry_fn = (lambda latency_replay=False: None) if accept == 6 else (lambda: None)
+        model = SimpleNamespace(ENGRAM_STORAGE="device", decode_fwd_lowlat=SimpleNamespace(_func=entry_fn),
+                                REPLAY_TOKENS=accept, VOCAB=12, REJECTION_STATE_META_WIDTH=100,
                                 STATE_ENGRAM_HISTORY_START=8)
         data = dict(metadata=dict(steps=4, warmup=1, rounds=3, anchor=100, temperature=0., limit=1024),
                     tensors=dict(engram_token_map=torch.empty(0), generations=torch.tensor([7]),
@@ -397,15 +484,16 @@ class DriverTest(unittest.TestCase):
             def result():
                 self.assertEqual(min(outstanding), step)
                 outstanding.remove(step)
-                feedback, _ = _step(5 if step else 1)
+                feedback, _ = _step(accept if step else 1)
                 if step:
-                    feedback["accepted_ids"][:, 0, :4] += 1
+                    feedback["accepted_ids"][:, 0, :accept - 1] += 1
                 else:
                     feedback["active_widths"].fill_(1)
-                pos = 101 + 5 * step
+                pos = 101 + accept * step
                 feedback["first_query_positions"] = torch.full((8, 1), pos)
                 feedback["state_meta"][:, 0, 2:4] = pos
-                feedback["state_meta"][:, 0, 8:11] = torch.tensor([4, 3, 2] if step else [0, 2, 3])
+                tail = [accept - 1, accept - 2, accept - 3] if step else [0, 2, 3]
+                feedback["state_meta"][:, 0, 8:11] = torch.tensor(tail)
                 if corrupt:
                     corrupt(step, feedback)
                 for name, value in feedback.items():
@@ -455,6 +543,13 @@ class DriverTest(unittest.TestCase):
         self.assertEqual(len(results), 4)
         self.assertEqual(results, sorted(results))
         self.assertEqual(row["state_checks"], "first_last")
+        self.assertEqual(len(set(row["step_digests"])), 4)
+
+    def test_two_ordered_steps_fixed_six_replay(self):
+        row = self._feedback_run(accept=6)
+        self.assertEqual(row["accepted_counts"], [1, 6, 6, 6])
+        self.assertEqual(row["final_anchor"], 119)
+        self.assertEqual(row["replay_mode"], "ordered_two_inflight")
         self.assertEqual(len(set(row["step_digests"])), 4)
 
     def test_intermediate_feedback_survives_slot_reuse(self):

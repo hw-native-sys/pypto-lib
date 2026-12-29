@@ -8,18 +8,20 @@ channels and share one token stream.
 
 | Prompt tokens | TP | Batch | Drafts K | Verification rows | Tokens per steady step | Warmup | Timed steps |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 16,384 | 8 | 1 | 7 | 8 | 5 | 10 | 100 |
-| 131,072 | 8 | 1 | 7 | 8 | 5 | 10 | 100 |
+| 16,384 | 8 | 1 | 7 | 8 | 6 (`latest`) / 5 (`fixed`) | 10 | 100 |
+| 131,072 | 8 | 1 | 7 | 8 | 6 (`latest`) / 5 (`fixed`) | 10 | 100 |
 
 Both cases run 40 target layers and three DSpark layers with separate
 per-layer weight banks, real gate routing and full Engram. The first warmup
 dispatch consumes only the committed anchor and creates seven proposals.
-Each later dispatch scores eight positions. The device sampler commits
-four previous draft IDs followed by one target token. The model updates
-the KV state, advances positions by five and publishes seven new proposals.
-No step resets the recurrent state. For 10 warmups, measurement starts 46
-tokens after the restored anchor. Each 100-step timing interval commits 500
-tokens across the entire group.
+Each later dispatch scores eight positions. On `latest` revisions exposing
+the compile-time `latency_replay` constexpr (PR #2418+), preparation compiles
+with `latency_replay=True` and each steady step commits five previous draft
+IDs followed by one target token (6 tokens/step, 55 warmup tokens, 600
+measured tokens across 100 steps, 655 total). Legacy `fixed` revisions retain
+4 drafts + 1 target (5 tokens/step, 46 warmup tokens, 500 measured tokens,
+546 total). The model updates the KV state, advances positions accordingly
+and publishes seven new proposals. No step resets the recurrent state.
 
 This is controlled performance replay. Forced output IDs are unsuitable
 for testing agreement with serving. A failed check invalidates the run.

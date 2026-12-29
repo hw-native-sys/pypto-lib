@@ -14,6 +14,7 @@ CONTEXTS = (16384, 131072)
 DRAFT_TOKENS = 7
 WIDTH = DRAFT_TOKENS + 1
 ACCEPT = 5
+VALID_ACCEPTS = (5, 6)
 PLAN = "v41_lowlat_fixed_plan_v2"
 RESULT = "v41_lowlat_fixed_v2"
 
@@ -23,23 +24,33 @@ STEP_OUTPUTS = ("accepted_ids", "accepted_counts", "active_widths", "last_sample
 HOST_FEEDBACK = (*STEP_OUTPUTS, "first_query_positions")
 
 
-def scenario_fields():
+def _check_accept(fixed_accept):
+    if type(fixed_accept) is not int or fixed_accept not in VALID_ACCEPTS:
+        raise ValueError("Expected fixed acceptance 5 or 6")
+
+
+def scenario_fields(fixed_accept=ACCEPT):
+    _check_accept(fixed_accept)
     return dict(tp=TP, batch=BATCH, mode="real", draft_tokens=DRAFT_TOKENS, verify_width=WIDTH,
-                fixed_accept=ACCEPT, runtime="host_build_graph")
+                fixed_accept=fixed_accept, runtime="host_build_graph")
 
 
 def check_scenario(record):
-    if any(record.get(k) != v or type(record[k]) is not type(v) for k, v in scenario_fields().items()):
-        raise ValueError("Expected real TP8, batch 1, K=7, verification width 8 and fixed acceptance 5")
+    accept = record.get("fixed_accept")
+    if (type(accept) is not int or accept not in VALID_ACCEPTS
+            or any(record.get(k) != v or type(record[k]) is not type(v)
+                   for k, v in scenario_fields(accept).items())):
+        raise ValueError("Expected real TP8, batch 1, K=7, verification width 8 and fixed acceptance 5 or 6")
     if record.get("engram_storage") not in ("device", "host"):
         raise ValueError("Expected full Engram on device or host")
     if record.get("warmup", 0) < 1 or record.get("rounds", 0) < 1:
         raise ValueError("Reserve at least one warmup step for the initial anchor and one measured step")
 
 
-def check_counts(counts, warmup, rounds):
+def check_counts(counts, warmup, rounds, *, accept=ACCEPT):
+    _check_accept(accept)
     # The first call consumes the serving anchor and primes seven real proposals.
     if (warmup < 1 or rounds < 1 or not isinstance(counts, list) or len(counts) != warmup + rounds
-            or any(type(value) is not int or value != (1 if i == 0 else ACCEPT)
+            or any(type(value) is not int or value != (1 if i == 0 else accept)
                    for i, value in enumerate(counts))):
-        raise ValueError("Expected one anchor token on the first warmup and exactly five tokens on each later step")
+        raise ValueError(f"Expected one anchor token on the first warmup and exactly {accept} tokens on each later step")

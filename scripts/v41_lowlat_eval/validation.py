@@ -36,18 +36,19 @@ def compare_tokens(tokens, expected):
     }
 
 
-def verify_step(outputs, *, anchor, generation, limit, previous, width, vocab, greedy):
+def verify_step(outputs, *, anchor, generation, limit, previous, width, vocab, greedy, accept=ACCEPT):
     """Check the live prefix on every rank, including the proposal consumed by the next step."""
-    accepted = verify_feedback(outputs, anchor=anchor, previous_drafts=previous[1:], width=width, vocab=vocab)
+    accepted = verify_feedback(outputs, anchor=anchor, previous_drafts=previous[1:], width=width, vocab=vocab,
+                               accept=accept)
     verify_state(outputs, anchor=anchor, generation=generation, limit=limit, accepted=accepted, vocab=vocab, greedy=greedy)
     return accepted
 
 
-def verify_feedback(outputs, *, anchor, previous_drafts, width, vocab):
+def verify_feedback(outputs, *, anchor, previous_drafts, width, vocab, accept=ACCEPT):
     """Check the values returned by the chip into this dispatch's output slot."""
     counts = outputs["accepted_counts"].flatten()
     count = int(counts[0])
-    if (counts.numel() != TP or width not in (1, WIDTH) or count != min(width, ACCEPT)
+    if (counts.numel() != TP or width not in (1, WIDTH) or count != min(width, accept)
             or not counts.eq(count).all()):
         raise ValueError(f"Invalid or divergent acceptance at position {anchor}: {counts.tolist()}")
     live = outputs["accepted_ids"][:, 0, :count]

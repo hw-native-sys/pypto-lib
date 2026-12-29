@@ -19,7 +19,7 @@ from pathlib import Path
 import sys
 import tempfile
 
-from .scenario import ACCEPT, DRAFT_TOKENS, HOST_FEEDBACK, TP, WIDTH
+from .scenario import ACCEPT, DRAFT_TOKENS, HOST_FEEDBACK, TP, VALID_ACCEPTS, WIDTH
 
 SIMPLER_COMMIT = Path(__file__).with_name("simpler.pin").read_text(encoding="ascii").strip()
 MODEL = "deepseek_v4_1_flash_lowlat"
@@ -56,6 +56,23 @@ def routed_layout(version_mode, requested):
     return layout
 
 
+def has_latency_replay(entry) -> bool:
+    """Return True when the host entry accepts a compile-time latency_replay constexpr."""
+    func = getattr(entry, "_func", None)
+    return func is not None and "latency_replay" in inspect.signature(func).parameters
+
+
+def replay_accept(model) -> int:
+    """Resolve steady-step replay token count: 6 (5 drafts + target) on PR #2418+, 5 on legacy."""
+    entry = getattr(model, "decode_fwd_lowlat", None)
+    if entry is not None and has_latency_replay(entry):
+        accept = getattr(model, "REPLAY_TOKENS", None)
+        if type(accept) is not int or accept not in VALID_ACCEPTS:
+            raise ValueError(f"Unsupported lowlat replay acceptance {accept!r}")
+        return accept
+    return ACCEPT
+
+
 def load_entry(tp: int, mode: str, storage="host", *, layout="native"):
     """Set import-time dimensions without exposing the driver flags to the model parser."""
     if tp != TP or mode != "real" or storage not in ("device", "host") or layout not in ("native", "nz"):
@@ -81,7 +98,15 @@ def load_entry(tp: int, mode: str, storage="host", *, layout="native"):
         config.TP_SIZE, config.DECODE_BATCH, config.DECODE_SEQ, config.N_EXPERTS, config.DRAFT_EXPERTS,
         config.WEIGHT_BANK_SIZE, config.DRAFT_WEIGHT_BANK_SIZE, model.ENGRAM_SHARD_ROWS, model.ENGRAM_STORAGE,
     )
-    if (getattr(config, "FIXED_ACCEPT", None) != ACCEPT or actual != expected
+    if has_latency_replay(model.decode_fwd_lowlat):
+        replay_ok = (
+            getattr(config, "REPLAY_DRAFTS", None) == ACCEPT
+            and getattr(config, "REPLAY_TOKENS", None) == ACCEPT + 1
+            and getattr(model, "REPLAY_TOKENS", None) == ACCEPT + 1
+        )
+    else:
+        replay_ok = getattr(config, "FIXED_ACCEPT", None) == ACCEPT
+    if (not replay_ok or actual != expected
             or getattr(config, "ROUTED_NZ", False) != (layout == "nz") or getattr(config, "GREEDY_DECODE", False)):
         raise ValueError(f"Start a fresh process for the requested {layout} model dimensions {expected}, got {actual}")
     if layout == "nz" and not (
@@ -108,13 +133,15 @@ def _rank_entry(entry):
     return entry
 
 
-def build_key(tp: int, mode: str, storage="host", *, layout="native") -> str:
+def build_key(tp: int, mode: str, storage="host", *, layout="native", fixed_accept=ACCEPT) -> str:
     from pypto.jit._toolchain import capture_toolchain
 
+    if type(fixed_accept) is not int or fixed_accept not in VALID_ACCEPTS:
+        raise ValueError(f"Unsupported fixed acceptance {fixed_accept!r}")
     tools = capture_toolchain("a5", "host_build_graph")
     if not tools.usable:
         raise RuntimeError(f"Cannot identify A5 toolchain: {tools.failures}")
-    digest = hashlib.sha256(f"{MODEL}:fixed-k7-accept5:{SIMPLER_COMMIT}:{tp}:{mode}:{tools.digest}".encode())
+    digest = hashlib.sha256(f"{MODEL}:fixed-k7-accept{fixed_accept}:{SIMPLER_COMMIT}:{tp}:{mode}:{tools.digest}".encode())
     digest.update(f":routed={layout}".encode())
     if rank_arrays(storage):
         from scripts.v41_dspark_eval import resident_abi
@@ -188,7 +215,8 @@ def compile_model(workdir: Path, model, key: str, tp: int) -> Path:
                     entry = get_entry(model)
                 if rank_arrays(model.ENGRAM_STORAGE):
                     entry = _rank_entry(entry)
-                compiled = entry.compile(config=cfg)
+                compile_kwargs = {"latency_replay": True} if has_latency_replay(entry) else {}
+                compiled = entry.compile(config=cfg, **compile_kwargs)
             if Path(compiled.output_dir).resolve() != program.resolve():
                 raise RuntimeError(f"Unexpected build location {compiled.output_dir}")
             if os.environ.get("V41_EVAL_VERSION_MODE") == "latest" and not rank_arrays(model.ENGRAM_STORAGE):

@@ -73,6 +73,13 @@ class ModelOverlayTest(unittest.TestCase):
         self.commit()
         native = overlay.prepare_model(self.source, self.target.with_name("native"))
         self.assertEqual(json.loads((native / overlay._MANIFEST).read_text())["changed"], [])
+        config.write_text(
+            config.read_text().replace("FIXED_ACCEPT = 5 if _options.lowlat_fixed_five else 0",
+                                       "REPLAY_DRAFTS = 5\nREPLAY_TOKENS = REPLAY_DRAFTS + 1")
+        )
+        self.commit()
+        pr2418 = overlay.prepare_model(self.source, self.target.with_name("pr2418"))
+        self.assertEqual(json.loads((pr2418 / overlay._MANIFEST).read_text())["changed"], [])
 
     def test_native_controls_and_tampering(self):
         for name, edits in overlay._CONTROLS.items():

@@ -19,9 +19,9 @@ from pathlib import Path
 import torch
 
 from .metrics import attach_samples, capture_trace, parse_trace
-from .program import rank_arrays
+from .program import rank_arrays, replay_accept
 from .scenario import HOST_FEEDBACK as _FEEDBACK
-from .scenario import ACCEPT, STEP_OUTPUTS, TP, WIDTH, check_counts
+from .scenario import STEP_OUTPUTS, TP, WIDTH, check_counts
 from .snapshot import update_inputs
 from .validation import compare_tokens, verify_feedback, verify_state, verify_step
 
@@ -141,6 +141,7 @@ def _dispatch_args(worker, compiled, buffers):
 
 
 def _decode(model, worker, compiled, config, buffers, host, data, diag):
+    accept = replay_accept(model)
     inputs = data["tensors"]
     meta = data["metadata"]
     args = _dispatch_args(worker, compiled, buffers)
@@ -158,7 +159,7 @@ def _decode(model, worker, compiled, config, buffers, host, data, diag):
         outputs = _read_step(worker, buffers, host, full)
         accepted = verify_step(
             outputs, anchor=anchor, generation=generation, limit=meta["limit"], previous=previous,
-            width=width, vocab=model.VOCAB, greedy=meta["temperature"] < 1e-5,
+            width=width, vocab=model.VOCAB, greedy=meta["temperature"] < 1e-5, accept=accept,
         )
         previous = outputs["state_tokens"][0, 0].clone()
         width = WIDTH
@@ -182,7 +183,7 @@ def _decode(model, worker, compiled, config, buffers, host, data, diag):
                 for rank, shard in enumerate(buffers[name].shards):
                     worker.copy_to(shard.data_ptr, host[name][rank].data_ptr(), shard.nbytes, worker_id=rank)
 
-    check_counts(counts, meta["warmup"], meta["rounds"])
+    check_counts(counts, meta["warmup"], meta["rounds"], accept=accept)
     return {
         "accepted_counts": counts, "final_anchor": anchor, "step_digests": digests,
         "accuracy": compare_tokens(history, data["expected"]) if data.get("expected") else None,
@@ -193,6 +194,7 @@ def _decode_feedback(model, worker, compiled, config, buffers, host, data, slots
     """Save completed feedback before slot reuse and check every step in order."""
     from scripts.v41_dspark_eval.replay import replay_steps
 
+    accept = replay_accept(model)
     args = [_dispatch_args(worker, compiled, {**buffers, **slot}) for slot in slots]
     inputs = data["tensors"]
     meta = data["metadata"]
@@ -214,7 +216,7 @@ def _decode_feedback(model, worker, compiled, config, buffers, host, data, slots
     def check(index, outputs):
         nonlocal anchor, previous_drafts, width
         accepted = verify_feedback(outputs, anchor=anchor, previous_drafts=previous_drafts, width=width,
-                                   vocab=model.VOCAB)
+                                   vocab=model.VOCAB, accept=accept)
         count = len(accepted)
         if not outputs["first_query_positions"].eq(anchor + count).all():
             raise ValueError(f"Invalid first query position after {anchor}")
@@ -254,7 +256,7 @@ def _decode_feedback(model, worker, compiled, config, buffers, host, data, slots
         # Read the actual live prefix now. Never use the fixed acceptance
         # target to slice an unvalidated buffer or consume unspecified IDs.
         count = int(outputs["accepted_counts"][0, 0])
-        if count != ACCEPT:
+        if count != accept:
             raise ValueError(f"Invalid acceptance at step {index}: {count}")
         accepted = outputs["accepted_ids"][0, 0, :count].tolist()
         if len(accepted) != count or any(token < 0 or token >= model.VOCAB for token in accepted):
@@ -271,7 +273,7 @@ def _decode_feedback(model, worker, compiled, config, buffers, host, data, slots
         check(last, outputs)
 
     results = replay_steps(meta["steps"], submit, consume)
-    check_counts(counts, meta["warmup"], meta["rounds"])
+    check_counts(counts, meta["warmup"], meta["rounds"], accept=accept)
     return {
         "host_result_monotonic_ns": results,
         "accepted_counts": counts, "final_anchor": anchor, "step_digests": digests,

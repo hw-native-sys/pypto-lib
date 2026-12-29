@@ -334,6 +334,11 @@ class DailyTests(unittest.TestCase):
             self.assertEqual(edges, list(range(1, 801)))
         self.assertEqual(json.loads(files["raw.json"])[1]["step_boundaries"], 99)
         for invalid in (data[:1], [data[0], dict(data[1], accepted_counts=[1]+[5]*107+[4, 6])],
+                        [data[0], dict(data[1], fixed_accept=6, final_anchor=data[1]["anchor"]+655,
+                                       accepted_counts=[1]+[6]*109,
+                                       summary={"accepted_tokens": 600,
+                                                **{name: dict(fastest_rank_median_ms=1, tpot_ms=400/600)
+                                                   for name in ("aicore_wall_us", "device_wall_us")}})],
                         [{k: v for k, v in data[0].items() if k != "dataset_id"}, data[1]],
                         [dict(data[0], prompt_sha256=data[1]["prompt_sha256"]), data[1]],
                         [dict(data[0], capture_pins={}), data[1]],
@@ -342,6 +347,18 @@ class DailyTests(unittest.TestCase):
             path.write_text(json.dumps(invalid))
             with self.assertRaises(ValueError):
                 reports.bundle("lowlat", raw, versions, env=env)
+        data_six = [
+            dict(row, fixed_accept=6, final_anchor=row["anchor"] + 655, accepted_counts=[1] + [6] * 109,
+                 summary={"accepted_tokens": 600,
+                          **{name: dict(fastest_rank_median_ms=1, tpot_ms=400 / 600)
+                             for name in ("aicore_wall_us", "device_wall_us")}})
+            for row in data
+        ]
+        path.write_text(json.dumps(data_six))
+        with patch.object(reports, "collect", return_value=timings), patch("original_trace.originals", return_value={}):
+            rows_six, _ = reports.bundle("lowlat", raw, versions, env=env)
+        self.assertAlmostEqual(rows_six[0][3], 400 / 600)
+        self.assertAlmostEqual(rows_six[0][4], 1500.0)
 
 
 if __name__ == "__main__":

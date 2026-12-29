@@ -218,16 +218,24 @@ def _lowlat(folder, versions):
     rows = []
     layout = "nz" if versions.get("version_mode") == "latest" else "native"
     require(versions.get("routed_layout", layout) == layout, "Incorrect lowlat deployment layout")
+    fixed_accept = None
     for row in records:
         require(row.get("routed_layout", "native") == layout, "Wrong lowlat routed layout")
         dataset.check_capture(row, row["prompt_tokens"], producer=True)
-        expected = dict(tp=8, batch=1, mode="real", draft_tokens=7, verify_width=8, fixed_accept=5,
+        accept = row.get("fixed_accept")
+        require(type(accept) is int and accept in (5, 6), "Wrong lowlat fixed acceptance")
+        if fixed_accept is None:
+            fixed_accept = accept
+        require(accept == fixed_accept, "Mixed lowlat fixed acceptance")
+        expected = dict(tp=8, batch=1, mode="real", draft_tokens=7, verify_width=8, fixed_accept=accept,
                         stage="perf", runtime="host_build_graph", engram_storage="device", warmup=10,
                         rounds=100, rank=0, request=0, temperature=0, top_p=1, seed=0,
                         model_revision=versions["pypto_lib"], simpler_commit=versions["simpler"],
                         build_id=versions["build_id"], checkpoint_identity=versions["checkpoint_identity"])
-        require(all(row.get(k) == v for k, v in expected.items()) and row["accepted_counts"] == [1] + [5] * 109
-                and row["final_anchor"] - row["anchor"] == 546
+        measured_tokens = 100 * accept
+        total_tokens = 1 + 109 * accept
+        require(all(row.get(k) == v for k, v in expected.items()) and row["accepted_counts"] == [1] + [accept] * 109
+                and row["final_anchor"] - row["anchor"] == total_tokens
                 and row["snapshot_id"] == versions["snapshot_ids"][str(row["prompt_tokens"])],
                 "Wrong lowlat input, runtime, or acceptance schedule")
         require(row.get("version_mode", "fixed") == versions.get("version_mode", "fixed"), "Mixed lowlat modes")
@@ -240,10 +248,10 @@ def _lowlat(folder, versions):
             require(len(data) == 100 and all(len(step) == 8 and all(map(positive, step)) for step in data),
                     "Incomplete lowlat timings")
             fastest = min(map(median, zip(*data, strict=True))) / 1000
-            tpot = math.fsum(max(step) / 1000 for step in data) / 500
+            tpot = math.fsum(max(step) / 1000 for step in data) / measured_tokens
             summary = row["summary"][clock]
             require(math.isclose(fastest, summary["fastest_rank_median_ms"]) and math.isclose(tpot, summary["tpot_ms"])
-                    and row["summary"]["accepted_tokens"] == 500, "Incorrect lowlat summary")
+                    and row["summary"]["accepted_tokens"] == measured_tokens, "Incorrect lowlat summary")
             medians.append(fastest)
         rows.append((f"{row['prompt_tokens'] // 1024}K", *medians, tpot, 1000 / tpot))
         row.pop("step_digests", None)

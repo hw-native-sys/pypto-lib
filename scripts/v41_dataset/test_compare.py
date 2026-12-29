@@ -103,14 +103,14 @@ def high(root, new):
         save(root / "ep64" / f"gb{8 * b}.json", data)
 
 
-def low(root, new):
+def low(root, new, accept=5):
     records = []
     for i, n in enumerate(c.scenario.CONTEXTS):
         v = 1320 if new else 1200
         samples = dict(aicore_wall_us=[[900] * 8] * 100, device_wall_us=[[v] * 7 + [2 * v]] * 100)
         row = dict(
             **snapshot(new, n),
-            **c.scenario.scenario_fields(),
+            **c.scenario.scenario_fields(accept),
             format=c.scenario.RESULT,
             stage="perf",
             warmup=10,
@@ -126,10 +126,10 @@ def low(root, new):
             model_revision=PINS["pypto_lib"],
             simpler_commit=PINS["simpler"],
             pins=PINS,
-            accepted_counts=[1] + [5] * 109,
+            accepted_counts=[1] + [accept] * 109,
             prompt_tokens=n,
             anchor=n + 1,
-            final_anchor=n + 547,
+            final_anchor=n + 1 + 1 + 109 * accept,
             limit=n + 889,
             step_digests=[SHA] * 110,
             devices=list(range(8)),
@@ -139,7 +139,7 @@ def low(root, new):
             converter=SHA,
             accuracy=None,
             samples=samples,
-            summary=c.summarize(samples, [5] * 100),
+            summary=c.summarize(samples, [accept] * 100),
         )
         records.append(row)
     save(root / "results.json", records)
@@ -239,6 +239,15 @@ class ComparisonTests(unittest.TestCase):
         records[-1]["samples"]["device_wall_us"].pop()
         save(path, records)
         self.assertEqual(c.compare("lowlat", self.pair, 5)["status"], "invalid")
+        low(self.pair[0], False, accept=6)
+        low(self.pair[1], True, accept=6)
+        pair_six = c.compare("lowlat", self.pair, 5)
+        self.assertEqual(pair_six["status"], "compared")
+        self.assertAlmostEqual(pair_six["changes"]["16K"]["group_tpot_ms"]["old"], 0.4)
+        low(self.pair[0], False, accept=5)
+        mismatch = c.compare("lowlat", self.pair, 5)
+        self.assertEqual(mismatch["status"], "incompatible")
+        self.assertIn("fixed_accept", mismatch["different"])
 
     def test_reject_mixed_host_and_input_evidence(self):
         for i, p in enumerate(self.pair):

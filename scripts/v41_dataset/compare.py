@@ -339,11 +339,12 @@ def lowlat(source, candidate):
             simpler_commit=row["pins"]["simpler"],
         )
         require(row.get("routed_layout", "nz") == "nz", "Expected NZ packed weights")
-        scenario.check_counts(row["accepted_counts"], 10, 100)
+        accept = row["fixed_accept"]
+        scenario.check_counts(row["accepted_counts"], 10, 100, accept=accept)
         length = row["prompt_tokens"]
         require(
             row["anchor"] >= length
-            and row["final_anchor"] == row["anchor"] + 546
+            and row["final_anchor"] == row["anchor"] + 1 + 109 * accept
             and row["limit"] >= row["final_anchor"]
             and len(row["step_digests"]) == 110,
             "Invalid TP8 replay window",
@@ -357,6 +358,7 @@ def lowlat(source, candidate):
             checkpoint=fingerprint(row["checkpoint_identity"]),
             weights=fingerprint(row["weight_id"]),
             converter=fingerprint(row["converter"]),
+            fixed_accept=accept,
         )
         if not common:
             common = spec
@@ -554,6 +556,7 @@ def compare(suite, paths, threshold):
         "weights",
         "build",
         "converter",
+        "fixed_accept",
         "manifest_sha256",
         "init_memref_patch",
     )
@@ -621,7 +624,7 @@ def markdown(report):
         f"变化率绝对值超过 {report['threshold_pct']:g}% 时提示复测。此工具不切换输入或更新线上报告。",
         "",
         "Device 取八卡各自中位数的最小值。每卡吞吐按每卡批量 × 实测接受数 × 1000 ÷ Device 耗时折算。"
-        "TP8 的 p50、p99 取每步最慢卡，整组 TPOT 用其总耗时除以 500。"
+        "TP8 的 p50、p99 取每步最慢卡，整组 TPOT 用其总耗时除以测量阶段接受的总 token 数。"
         "Prefill 每端各取五轮最慢卡耗时的中位数。",
         "",
         "Device gap 取每个相邻步边界的最大同卡间隔，再取中位数。Host Δ 取下一步最早提交减去上一步最晚完成的中位数。"

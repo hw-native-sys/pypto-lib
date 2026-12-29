@@ -162,11 +162,12 @@ def _prepare(args):
     program.check_simpler()
     layout = program.routed_layout(selected["version_mode"], args.routed_layout)
     model = program.load_entry(args.tp, mode, storage, layout=layout)
-    key = program.build_key(args.tp, mode, storage, layout=layout)
+    accept = program.replay_accept(model)
+    key = program.build_key(args.tp, mode, storage, layout=layout, fixed_accept=accept)
     work = args.workdir.resolve()
     work.mkdir(parents=True, exist_ok=True)
     plan = {
-        "format": PLAN, "routed_layout": layout, **scenario_fields(), "engram_storage": storage,
+        "format": PLAN, "routed_layout": layout, **scenario_fields(accept), "engram_storage": storage,
         "simpler_commit": program.SIMPLER_COMMIT,
         "warmup": warmup, "rounds": rounds, "build_id": key, **selected, "cases": [],
     }
@@ -343,7 +344,12 @@ def _run(args):
         raise ValueError("Requested devices differ from the allocation")
     layout = program.routed_layout(selected["version_mode"], plan["routed_layout"])
     model = program.load_entry(tp, mode, storage, layout=layout)
-    key = program.build_key(tp, mode, storage, layout=layout)
+    accept = program.replay_accept(model)
+    if accept != plan["fixed_accept"]:
+        raise ValueError(
+            f"Lowlat fixed acceptance mismatch ({accept} vs prepared {plan['fixed_accept']}). Rerun prepare."
+        )
+    key = program.build_key(tp, mode, storage, layout=layout, fixed_accept=accept)
     if key != plan["build_id"]:
         raise ValueError(
             f"Lowlat build mismatch ({key[:12]} vs prepared {plan['build_id'][:12]}). "
@@ -384,7 +390,7 @@ def _run(args):
     digest = hashlib.sha256(trace.read_bytes()).hexdigest()
     for row in records:
         row.update(
-            trace_sha256=digest, format=RESULT, **scenario_fields(), stage=args.command, devices=args.device, trace=trace.name,
+            trace_sha256=digest, format=RESULT, **scenario_fields(accept), stage=args.command, devices=args.device, trace=trace.name,
             **selected, simpler_commit=plan["simpler_commit"],
             build_id=key, weight_id=plan.get("weight_id"),
             engram_storage=storage, routed_layout=layout,
