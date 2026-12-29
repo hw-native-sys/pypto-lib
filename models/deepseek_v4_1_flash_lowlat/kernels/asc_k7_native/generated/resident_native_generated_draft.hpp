@@ -9,7 +9,7 @@ namespace resident::draft_gather {
 #ifdef DSV41_K7_RESIDENT
 extern "C" __aicore__ inline void kernel_entry(__gm__ int64_t*);
 #endif
-#include "/data/disk2/pyptouser/zzjc/work/dsv41-scratch/track1-proj/link/dspark_cycle/_jit_dspark_cycle_20261128_000654_msucgjc2/next_levels/dspark_cycle_rank/kernels/aiv/draft_main_gather.cpp"
+#include "aiv/draft_main_gather.cpp"
 #undef kernel_entry
 }
 #undef get_block_idx
@@ -21,7 +21,7 @@ namespace resident::draft_rms {
 #ifdef DSV41_K7_RESIDENT
 extern "C" __aicore__ inline void kernel_entry(__gm__ int64_t*);
 #endif
-#include "/data/disk2/pyptouser/zzjc/work/dsv41-scratch/track1-proj/link/dspark_cycle/_jit_dspark_cycle_20261128_000654_msucgjc2/next_levels/dspark_cycle_rank/kernels/aiv/draft_main_full_rms.cpp"
+#include "aiv/draft_main_full_rms.cpp"
 #undef kernel_entry
 }
 #undef get_block_idx
@@ -33,7 +33,7 @@ namespace resident::draft_rms_ahead {
 #ifdef DSV41_K7_RESIDENT
 extern "C" __aicore__ inline void kernel_entry(__gm__ int64_t*);
 #endif
-#include "/data/disk2/pyptouser/zzjc/work/dsv41-scratch/track1-proj/link/dspark_cycle/_jit_dspark_cycle_20261128_000654_msucgjc2/next_levels/dspark_cycle_rank/kernels/aiv/draft_main_full_rms.cpp"
+#include "aiv/draft_main_full_rms.cpp"
 #undef kernel_entry
 }
 #undef get_block_idx
@@ -45,7 +45,7 @@ namespace resident::draft_embed {
 #ifdef DSV41_K7_RESIDENT
 extern "C" __aicore__ inline void kernel_entry(__gm__ int64_t*);
 #endif
-#include "/data/disk2/pyptouser/zzjc/work/dsv41-scratch/track1-proj/link/dspark_cycle/_jit_dspark_cycle_20261128_000654_msucgjc2/next_levels/dspark_cycle_rank/kernels/aiv/embed_tokens.cpp"
+#include "aiv/embed_tokens.cpp"
 #undef kernel_entry
 }
 #undef get_block_idx
@@ -57,7 +57,7 @@ namespace resident::draft_identity {
 #ifdef DSV41_K7_RESIDENT
 extern "C" __aicore__ inline void kernel_entry(__gm__ int64_t*);
 #endif
-#include "/data/disk2/pyptouser/zzjc/work/dsv41-scratch/track1-proj/link/dspark_cycle/_jit_dspark_cycle_20261128_000654_msucgjc2/next_levels/dspark_cycle_rank/kernels/aiv/embed_identity_mix_0.cpp"
+#include "aiv/embed_identity_mix_0.cpp"
 #undef kernel_entry
 }
 #undef get_block_idx
