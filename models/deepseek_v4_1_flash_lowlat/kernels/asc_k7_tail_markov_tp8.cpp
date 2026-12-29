@@ -103,7 +103,8 @@ __aicore__ inline void run_markov_tail(const __gm__ DraftTailPacket& packet, __g
     if (carry->draft_mode == kDraftPropose) {
         const auto* layers = pointer<const DraftLayerPacket>(packet.draft_layers);
         const auto& h1 = bind<dsv41_k7::runtime::DraftCollectiveBinding>(layers[kDraftLayers - 1].moe_collective);
-        if (!h1.layout.normalize) {
+        const bool fused_head_norm = h1.layout.normalize != 0;
+        if (!fused_head_norm) {
             stages.draft_norm(packet.draft_head, packet.markov, w.cluster, w.role);
 #if defined(__DAV_VEC__)
             pto::PtoSetWaitFlag<PIPE_MTE3, PIPE_S>();
@@ -117,7 +118,7 @@ __aicore__ inline void run_markov_tail(const __gm__ DraftTailPacket& packet, __g
 #endif
         }
         stages.draft_project(packet.draft_head, packet.markov, w.cluster, w.role, packet.markov_table,
-                             packet.target_select, false);
+                             packet.target_select, fused_head_norm);
         const bool ok = stages.propose(packet.markov, w.cluster, w.role, packet.markov_table,
                                        nullptr, packet.target_select, packet.accept);
         dsv41_k7::draft::join();
@@ -143,10 +144,10 @@ __aicore__ inline void run_markov_tail(const __gm__ DraftTailPacket& packet, __g
 } // namespace
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
-    if (asc_k7_tail::valid_grid(args)) {
+    const auto w = asc_k7_tail::worker(args);
+    if (asc_k7_tail::valid_grid(args, w)) {
         auto* handles = asc_k7_handles(args);
         auto* carry = asc_k7_carry(args);
-        const auto w = asc_k7_tail::worker(args);
         const auto& engine = dsv41_k7::draft::bind<EnginePacket>(handles[0]);
         const auto& run = dsv41_k7::draft::bind<EngineRun>(handles[1]);
         if (engine.receipt_addr && carry->step_idx < run.step_limit) {

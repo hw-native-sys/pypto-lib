@@ -54,12 +54,11 @@ __aicore__ inline void run_layer(const __gm__ EnginePacket& engine, __gm__ AscK7
 #if defined(__DAV_CUBE__)
     wire = hc640::wire(attn.mesh_post, epoch);
 #elif defined(__DAV_VEC__)
+    // The previous task retired the packed operand credit after publishing GM.
     if (layer != 0 && w.role == 1)
         set_intra_block(PIPE_S, hc640::OperandReady);
 #endif
-    // Every Cube loads its QA/HC and QB suffix in this invocation. GM carries
-    // the activation and its scale rows from Context or the previous H1.
-    reuse_mla::run(attn, layer, w.cluster, w.role, epoch, wire, false);
+    reuse_mla::run(attn, layer, w.cluster, w.role, epoch, wire, true);
     if (dsv41::aux::pointer<int64_t>(attn.mesh_post)[16] == 1)
         hc640::publish_attn_wire(w.cluster);
     else
@@ -71,14 +70,8 @@ __aicore__ inline void run_layer(const __gm__ EnginePacket& engine, __gm__ AscK7
         return;
     stages.moe(current.moe, layer, w.cluster, w.role);
 
-    // Keep the native V-side H1 packet intact to retain the GM carry and the
-    // D2 fused head norm. On Cube retire only, without the native next-layer
-    // or next-head L1 prime.
-#if defined(__DAV_VEC__)
-    stages.collective(current.moe_collective, 2 * layer + 1, w.cluster, w.role, nullptr, 0);
-#else
-    hc640::retire(w.role, false, packet.fault);
-#endif
+    const uint64_t next_head = feeds_next_attention ? uint64_t{0} : packet.draft_head;
+    stages.collective(current.moe_collective, 2 * layer + 1, w.cluster, w.role, nullptr, next_head);
     const bool failed = capture_fault(packet, carry, w);
 #if defined(__DAV_CUBE__)
     if (!failed && feeds_next_attention)
@@ -90,13 +83,13 @@ __aicore__ inline void run_layer(const __gm__ EnginePacket& engine, __gm__ AscK7
 } // namespace
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
-    if (asc_k7_tail::valid_grid(args)) {
+    const auto w = asc_k7_tail::worker(args);
+    if (asc_k7_tail::valid_grid(args, w)) {
         auto* handles = asc_k7_handles(args);
         auto* carry = asc_k7_carry(args);
         const auto layer = args[2];
         if (layer >= 0 && layer < dsv41_k7::kDraftLayers)
-            run_layer(dsv41_k7::draft::bind<dsv41_k7::EnginePacket>(handles[0]), carry,
-                      asc_k7_tail::worker(args), static_cast<int>(layer));
+            run_layer(dsv41_k7::draft::bind<dsv41_k7::EnginePacket>(handles[0]), carry, w, static_cast<int>(layer));
         else
             trap();
     }

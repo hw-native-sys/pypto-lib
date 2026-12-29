@@ -17,6 +17,7 @@
 #pragma clang section rodata=".text.asc_k7.rodata"
 #include "asc_k7_hbg_common.hpp"
 #include "intrinsic.h"
+#include <dsv41_k7/config.hpp>
 
 namespace asc_k7_tail {
 struct Worker {
@@ -33,9 +34,15 @@ __aicore__ inline Worker worker(__gm__ int64_t* args) {
 #endif
 }
 
-__aicore__ inline bool valid_grid(__gm__ int64_t* args) {
-    if (get_block_num(args) == 32)
+__aicore__ inline bool valid_grid(__gm__ int64_t* args, Worker w) {
+#if defined(__DAV_VEC__)
+    const bool role_matches = w.role == 1 + get_subblockid();
+#else
+    constexpr bool role_matches = true;
+#endif
+    if (get_block_num(args) == dsv41_k7::kNumClusters && w.cluster == get_block_idx() && role_matches)
         return true;
+    asc_k7_exit_fence();
     trap();
     return false;
 }
@@ -50,8 +57,6 @@ __aicore__ inline __attribute__((always_inline)) void commit_cycle(const __gm__ 
 #if defined(__DAV_VEC__) || defined(ASC_K7_MARKOV_NATIVE)
 #include "asc_k7_tensor.hpp"
 #if defined(__DAV_VEC__) && !defined(ASC_K7_TAIL_COMMON_ONLY)
-#include <dsv41_k7/config.hpp>
-
 namespace pto {
 using TapShardShape = TileShape2D<bfloat16_t, dsv41_k7::kStepRows, dsv41_k7::kShardedHcCols>;
 using TapShardStride = BaseShape2D<bfloat16_t, DYNAMIC, DYNAMIC>;
@@ -153,10 +158,6 @@ __aicore__ inline void run_front(const __gm__ EnginePacket& engine, __gm__ AscK7
     }
 
     const bool target_norm_ready = carry->target_norm_ready != 0;
-    if (target_norm_ready && w.cluster != get_block_idx()) {
-        trap();
-        return;
-    }
     const EngineStages stages{packet.fault, target_norm_ready};
     if (!target_norm_ready) {
         if (w.owner()) publish_epochs(packet);
@@ -187,11 +188,7 @@ __aicore__ inline void run_front(const __gm__ EnginePacket& engine, __gm__ AscK7
         fail(carry, w, kBadPacket);
     if (healthy && (mode == kDraftPropose || mode == kDraftSeedContext)) {
         const auto& first = bind<DraftLayerPacket>(packet.draft_layers);
-#if defined(__DAV_VEC__)
         const uint64_t first_attention = mode == kDraftPropose ? first.attention : uint64_t{0};
-#else
-        constexpr uint64_t first_attention = 0;  // D0 primes its own L1 after dispatch.
-#endif
         stages.prepare_context(packet.draft_context, first_attention, packet.accept, mode, w.cluster, w.role);
         if (capture_fault(packet, carry, w))
             return;
@@ -207,10 +204,11 @@ __aicore__ inline void run_front(const __gm__ EnginePacket& engine, __gm__ AscK7
 } // namespace
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
-    if (asc_k7_tail::valid_grid(args)) {
+    const auto w = asc_k7_tail::worker(args);
+    if (asc_k7_tail::valid_grid(args, w)) {
         auto* handles = asc_k7_handles(args);
         auto* carry = asc_k7_carry(args);
-        run_front(dsv41_k7::draft::bind<dsv41_k7::EnginePacket>(handles[0]), carry, asc_k7_tail::worker(args));
+        run_front(dsv41_k7::draft::bind<dsv41_k7::EnginePacket>(handles[0]), carry, w);
     }
     asc_k7_exit_fence();
 }
