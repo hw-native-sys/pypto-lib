@@ -42,7 +42,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     if (logical_blocks(args) != 32) {
         trap();
     } else {
-        const auto* handles = asc_k7_handles(args);
+        const auto handles = asc_k7_handles(args);
 #if defined(__DAV_CUBE__)
         dsv41_k7::draft::markov_table::build(reinterpret_cast<__gm__ bfloat16_t*>(handles[0]),
                                           reinterpret_cast<__gm__ bfloat16_t*>(handles[1]),

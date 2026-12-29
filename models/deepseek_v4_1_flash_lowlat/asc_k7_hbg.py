@@ -27,7 +27,7 @@ from pypto.runtime import pto_isa_include_dir
 TP_SIZE = 8
 CLUSTERS = 32
 SOURCE_LAYERS = (2, 8, 14, 20, 24, 28, 32, 36)
-_SOURCE_LAYER_MASK = sum(1 << layer for layer in SOURCE_LAYERS)
+_REUSE_EXCLUSIONS = 0b11 | sum(1 << layer for layer in SOURCE_LAYERS)
 _KERNELS = Path(__file__).resolve().parent / "kernels"
 _ASC_K7_ROOT = Path(os.environ.get("ASC_K7_SOURCE_ROOT", Path.home() / "work/dsv41-scratch/pure-asc-k7"))
 _ASC_K7_HBG_BUILD = _ASC_K7_ROOT.parent.parent / "tmp/pypto-hbg-perlayer/tmp/c2-attn-h0/asc-k7-c2"
@@ -49,7 +49,6 @@ _ASC_K7_INCLUDES = (
     _ASC_K7_ROOT / "track3-moe-mla/draft_lm_k7", _ASC_K7_ROOT / "csrc/ascend_kernels/engram",
 )
 _PREPARE = _KERNELS / "asc_k7_prepare_tp8.cpp"
-_SWA = _KERNELS / "asc_k7_target_swa_tp8.cpp"
 _SOURCE = _KERNELS / "asc_k7_target_source_tp8.cpp"
 _REUSE = _KERNELS / "asc_k7_target_reuse_tp8.cpp"
 _TAIL_FRONT = _KERNELS / "asc_k7_tail_front_tp8.cpp"
@@ -61,14 +60,6 @@ _MARKOV = _KERNELS / "asc_k7_build_markov_tp8.cpp"
 @pl.jit.extern(core_type="mixed", aic_source=_PREPARE, aiv_source=_PREPARE,
                include_dirs=_ASC_K7_INCLUDES, dual_aiv_dispatch=True)
 def asc_k7_prepare_tp8(handles: pl.Tensor[[4], pl.INT64], carry: pl.InOut[pl.Tensor[[16], pl.INT64]]):
-    ...
-
-
-@pl.jit.extern(core_type="mixed", aic_source=_SWA, aiv_source=_SWA,
-               include_dirs=_ASC_K7_INCLUDES, dual_aiv_dispatch=True)
-def asc_k7_target_swa_tp8(
-    handles: pl.Tensor[[4], pl.INT64], carry: pl.InOut[pl.Tensor[[16], pl.INT64]], layer_id: pl.Scalar[pl.INT32],
-):
     ...
 
 
@@ -120,10 +111,7 @@ def asc_k7_step_rank(handles: pl.Tensor[[4], pl.INT64], carry: pl.InOut[pl.Tenso
     with pl.spmd(CLUSTERS, sync_start=True, allow_early_resolve=True):
         asc_k7_prepare_tp8(handles, carry)
     for layer in pl.unroll(40):
-        if layer < 2:
-            with pl.spmd(CLUSTERS, sync_start=True, allow_early_resolve=True):
-                asc_k7_target_swa_tp8(handles, carry, pl.cast(layer, pl.INT32))
-        elif ((_SOURCE_LAYER_MASK >> layer) & 1) != 0:
+        if ((_REUSE_EXCLUSIONS >> layer) & 1) != 0:
             with pl.spmd(CLUSTERS, sync_start=True, allow_early_resolve=True):
                 asc_k7_target_source_tp8(handles, carry, pl.cast(layer, pl.INT32))
         else:
@@ -168,13 +156,8 @@ def asc_k7_build_markov_program(
 def _expected_step():
     launches = [(_PREPARE.stem, None)]
     for layer in range(40):
-        if layer < 2:
-            name = _SWA.stem
-        elif layer in SOURCE_LAYERS:
-            name = _SOURCE.stem
-        else:
-            name = _REUSE.stem
-        launches.append((name, layer))
+        target = _SOURCE if layer < 2 or layer in SOURCE_LAYERS else _REUSE
+        launches.append((target.stem, layer))
     launches.append((_TAIL_FRONT.stem, None))
     launches.extend((_DRAFT.stem, layer) for layer in range(3))
     launches.append((_TAIL_MARKOV.stem, None))
@@ -199,6 +182,7 @@ def _validate_program(path: Path, entry: str, inputs: tuple[str, str], extent: i
     if not re.search(r"rt_set_outer_calendar_hash\((?:static_cast<uint64_t>\(0\)|0)\)", text):
         raise ValueError(f"{entry} is missing the static outer-calendar key")
     actual = []
+    target_callables = {_SOURCE.stem: set(), _REUSE.stem: set()}
     pattern = (
         r"CoreTaskArgs (params_t\d+);(.*?)MixedKernels (mixed_\d+) = \{(\d+), (\d+), (\d+)\};"
         r"\s*[^\n]*rt_submit_task\(\3, \1\)"
@@ -221,6 +205,10 @@ def _validate_program(path: Path, entry: str, inputs: tuple[str, str], extent: i
                 raise ValueError(f"{entry} requires a literal layer id for {name}: {scalars}")
             layer_id = int(layer[1])
         actual.append((name, layer_id))
+        if name in target_callables:
+            target_callables[name].add((aic, aiv0))
+    if entry == "asc_k7_step_rank" and any(len(ids) != 1 for ids in target_callables.values()):
+        raise ValueError(f"{entry} must have one callable pair per Target path: {target_callables}")
     if actual != expected or text.count("rt_submit_task(") != len(expected):
         raise ValueError(f"{entry} expected {len(expected)} launches, found {actual}")
     return len(actual)

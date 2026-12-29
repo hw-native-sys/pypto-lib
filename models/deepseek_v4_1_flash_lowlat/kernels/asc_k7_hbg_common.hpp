@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 struct alignas(64) AscK7StepCarry {
     uint32_t hc_base;
@@ -30,37 +31,39 @@ static_assert(alignof(AscK7StepCarry) == 64 && offsetof(AscK7StepCarry, target_n
 #include <pto/pto-inst.hpp>
 #include "tensor.h"
 
-__aicore__ inline const __gm__ uint64_t* asc_k7_handles(const __gm__ int64_t* args) {
-    const auto* tensor = reinterpret_cast<const __gm__ Tensor*>(args[0]);
-    // Simpler's start_offset counts elements. The handles tensor contains INT64 words.
-    const auto byte_offset = tensor->start_offset * sizeof(uint64_t);
-    const auto* bytes = reinterpret_cast<const __gm__ uint8_t*>(tensor->buffer.addr) + byte_offset;
-    const auto* handles = reinterpret_cast<const __gm__ uint64_t*>(bytes);
-    dcci(handles, cache_line_t::SINGLE_CACHE_LINE);
-    dsb(DSB_DDR);
-    return handles;
+template <typename T>
+__aicore__ inline T asc_k7_load(const __gm__ T* value) {
+    static_assert(sizeof(T) == sizeof(uint32_t) || sizeof(T) == sizeof(uint64_t));
+    using Word = std::conditional_t<sizeof(T) == sizeof(uint64_t), uint64_t, uint32_t>;
+    auto* word = reinterpret_cast<__gm__ Word*>(const_cast<__gm__ T*>(value));
+    return static_cast<T>(__builtin_cce_ld_dev(word, 0));
+}
+
+__aicore__ inline uint64_t asc_k7_int64_view(const __gm__ int64_t* args, int index) {
+    const auto* tensor = reinterpret_cast<const __gm__ Tensor*>(asc_k7_load(args + index));
+    // Simpler counts the offset in elements, and both views contain INT64 words.
+    return asc_k7_load(&tensor->buffer.addr) + asc_k7_load(&tensor->start_offset) * sizeof(uint64_t);
+}
+
+struct AscK7Handles {
+    const __gm__ uint64_t* words;
+
+    __aicore__ inline uint64_t operator[](int index) const {
+        return asc_k7_load(words + index);
+    }
+};
+
+__aicore__ inline AscK7Handles asc_k7_handles(const __gm__ int64_t* args) {
+    return {reinterpret_cast<const __gm__ uint64_t*>(asc_k7_int64_view(args, 0))};
 }
 
 __aicore__ inline __gm__ AscK7StepCarry* asc_k7_carry(const __gm__ int64_t* args) {
-    const auto* tensor = reinterpret_cast<const __gm__ Tensor*>(args[1]);
-    const auto byte_offset = tensor->start_offset * sizeof(uint64_t);
-    auto* bytes = reinterpret_cast<__gm__ uint8_t*>(tensor->buffer.addr) + byte_offset;
-    auto* words = reinterpret_cast<__gm__ uint64_t*>(bytes);
-    dcci(words, cache_line_t::SINGLE_CACHE_LINE);
-    dcci(words + 8, cache_line_t::SINGLE_CACHE_LINE);
-    dsb(DSB_DDR);
-    return reinterpret_cast<__gm__ AscK7StepCarry*>(words);
-}
-
-__aicore__ inline void asc_k7_flush_carry(__gm__ AscK7StepCarry* carry) {
-    auto* words = reinterpret_cast<__gm__ uint64_t*>(carry);
-    dcci(words, cache_line_t::SINGLE_CACHE_LINE, dcci_dst_t::CACHELINE_OUT);
-    dcci(words + 8, cache_line_t::SINGLE_CACHE_LINE, dcci_dst_t::CACHELINE_OUT);
-    dsb(DSB_DDR);
+    return reinterpret_cast<__gm__ AscK7StepCarry*>(asc_k7_int64_view(args, 1));
 }
 
 __aicore__ inline void asc_k7_exit_fence() {
+    // Drain native writes and L1 preloads before returning to the calendar.
+    // Simpler issues its DDR fence after the call and before publishing completion.
     pipe_barrier(PIPE_ALL);
-    dsb(DSB_DDR);
 }
 #endif

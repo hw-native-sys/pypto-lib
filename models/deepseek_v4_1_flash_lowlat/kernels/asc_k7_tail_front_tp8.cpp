@@ -113,8 +113,9 @@ using namespace dsv41_k7::draft;
 
 __aicore__ inline void fail(__gm__ AscK7StepCarry* carry, Worker w, uint32_t fault) {
     if (w.owner()) {
-        __builtin_cce_st_dev(carry->faults | fault, &carry->faults, 0);
+        __builtin_cce_st_dev(asc_k7_load(&carry->faults) | fault, &carry->faults, 0);
         __builtin_cce_st_dev(1u, &carry->hc_failed, 0);
+        dsb(DSB_DDR);
     }
 }
 
@@ -137,7 +138,7 @@ __aicore__ inline bool valid_head(const __gm__ HeadPacket& head, uint32_t rows, 
 }
 
 __aicore__ inline void run_front(const __gm__ EnginePacket& engine, __gm__ AscK7StepCarry* carry, Worker w) {
-    if (carry->hc_failed)
+    if (asc_k7_load(&carry->hc_failed))
         return;
     if (!engine.draft_addr) {
         fail(carry, w, kBadPacket);
@@ -157,7 +158,7 @@ __aicore__ inline void run_front(const __gm__ EnginePacket& engine, __gm__ AscK7
         return;
     }
 
-    const bool target_norm_ready = carry->target_norm_ready != 0;
+    const bool target_norm_ready = asc_k7_load(&carry->target_norm_ready) != 0;
     const EngineStages stages{packet.fault, target_norm_ready};
     if (!target_norm_ready) {
         if (w.owner()) publish_epochs(packet);
@@ -198,15 +199,17 @@ __aicore__ inline void run_front(const __gm__ EnginePacket& engine, __gm__ AscK7
             wait_intra_block(PIPE_S, DraftTailContract::Intra::kContextProjection);
 #endif
     }
-    if (healthy && valid_mode && w.owner())
+    if (healthy && valid_mode && w.owner()) {
         __builtin_cce_st_dev(static_cast<uint32_t>(mode), &carry->draft_mode, 0);
+        dsb(DSB_DDR);
+    }
 }
 } // namespace
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     const auto w = asc_k7_tail::worker(args);
     if (asc_k7_tail::valid_grid(args, w)) {
-        auto* handles = asc_k7_handles(args);
+        const auto handles = asc_k7_handles(args);
         auto* carry = asc_k7_carry(args);
         run_front(dsv41_k7::draft::bind<dsv41_k7::EnginePacket>(handles[0]), carry, w);
     }

@@ -56,7 +56,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
         return;
     }
 
-    const auto* handles = asc_k7_handles(args);
+    const auto handles = asc_k7_handles(args);
     auto* carry = asc_k7_carry(args);
     const auto* engine = reinterpret_cast<const __gm__ EnginePacket*>(handles[0]);
     const auto* run = reinterpret_cast<const __gm__ EngineRun*>(handles[1]);
@@ -72,16 +72,16 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
         hc_base = __builtin_cce_ld_dev(reinterpret_cast<__gm__ uint32_t*>(inputs->epoch_snapshot), 0);
     }
     if (cluster == 0 && role == 1) {
-        carry->hc_base = hc_base;
-        carry->rows = rows;
-        carry->active_u_sum = 0;
-        carry->faults = rows == kStepRows ? kEngineOk : kBadPacket;
-        carry->hc_fused_hits = 0;
-        carry->hc_failed = rows != kStepRows;
-        carry->draft_mode = 0;
-        carry->step_idx = step;
-        carry->target_norm_ready = 0;
-        asc_k7_flush_carry(carry);
+        __builtin_cce_st_dev(hc_base, &carry->hc_base, 0);
+        __builtin_cce_st_dev(rows, &carry->rows, 0);
+        __builtin_cce_st_dev(0u, &carry->active_u_sum, 0);
+        __builtin_cce_st_dev(static_cast<uint32_t>(rows == kStepRows ? kEngineOk : kBadPacket), &carry->faults, 0);
+        __builtin_cce_st_dev(0u, &carry->hc_fused_hits, 0);
+        __builtin_cce_st_dev(static_cast<uint32_t>(rows != kStepRows), &carry->hc_failed, 0);
+        __builtin_cce_st_dev(0u, &carry->draft_mode, 0);
+        __builtin_cce_st_dev(step, &carry->step_idx, 0);
+        __builtin_cce_st_dev(uint64_t{0}, &carry->target_norm_ready, 0);
+        dsb(DSB_DDR);
     }
     asc_k7_exit_fence();
 }
