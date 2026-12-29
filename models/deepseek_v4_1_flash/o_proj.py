@@ -674,7 +674,7 @@ def o_proj_fused_m256_cube(
     pl.system.set_intra_block(16, pipe=pl.PipeType.MTE1)
     weight = pl.tensor.view(wv, [LOCAL_O_WIDTH, 4096])
     scales = pl.tensor.view(wvs, [512, 1024])
-    peer_pool: pl.Tile[[ROWS, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create(
+    peer_pool: pl.Tile[[ROWS, 128], pl.BF16, pl.MemRef("a_pool"), pl.Mem.Vec] = pl.tile.create(
         [ROWS, 128], pl.BF16, target_memory=pl.Mem.Vec
     )
     mailbox = pl.tile.slice(peer_pool, [ROWS, 128], [0, 0])
@@ -1250,7 +1250,7 @@ def o_proj_fused_tail_cube(
         pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
     weight = pl.tensor.view(wv, [LOCAL_O_WIDTH, 4096])
     scales = pl.tensor.view(wvs, [512, 1024])
-    mailbox: pl.Tile[[ROWS, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create(
+    mailbox: pl.Tile[[ROWS, 128], pl.BF16, pl.MemRef("a_workspace"), pl.Mem.Vec] = pl.tile.create(
         [ROWS, 128], pl.BF16, target_memory=pl.Mem.Vec
     )
     # Apply the same K origin to the preload, main loop and next row.
@@ -1850,7 +1850,7 @@ def _o_proj_prefill_cube(
         xs = pl.tensor.view(scale_storage, [512, pl.tensor.dim(scale_storage, 0) // 512])
         weight = pl.tensor.view(wv, [LOCAL_O_WIDTH, 4096])
         scales = pl.tensor.view(wvs, [512, 1024])
-        mailbox: pl.Tile[[ROWS, 128], pl.BF16, pl.MemRef("projection_ub"), pl.Mem.Vec] = pl.tile.create(
+        mailbox: pl.Tile[[ROWS, 128], pl.BF16, pl.MemRef("a_workspace"), pl.Mem.Vec] = pl.tile.create(
             [ROWS, 128], pl.BF16, target_memory=pl.Mem.Vec
         )
         for panel in pl.range(worker, WORKERS, pl.tile.get_block_num()):
