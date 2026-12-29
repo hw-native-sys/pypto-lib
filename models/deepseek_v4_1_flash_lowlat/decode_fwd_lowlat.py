@@ -37,8 +37,9 @@ from .config import (
     DRAFT_WEIGHT_BANK_SIZE,
     DSPARK_DRAFT_LAYERS,
     DSPARK_QUERY_WIDTH,
-    FIXED_ACCEPT,
+    REPLAY_TOKENS,
     FLASH,
+    HAS_OUTER_CALENDAR_HASH,
     GREEDY_DECODE,
     INDEX_CACHE_GROUP,
     LM_HEAD_TP_SIZE,
@@ -81,7 +82,7 @@ from .decode_metadata import (
     store_proposal_probs,
 )
 from .decode_metadata import ROPE_ROWS_DYN as DRAFT_ROPE_ROWS_DYN
-from .dspark_drafter import MAIN_IN, dspark_drafter
+from .dspark_drafter import FUSE_DSPARK_TP8, MAIN_IN, dspark_drafter
 from .engram import (
     ENGRAM_K,
     ENGRAM_ROWS,
@@ -95,12 +96,16 @@ from .engram import (
 )
 from .hc import hc_head_norm, hc_head_norm_store
 from .lm_head import (
+    MEGA_LM_HEAD_TP8,
     VOCAB,
     clear_decode_signals,
+    clear_decode_signals_guarded,
     lm_head,
+    lm_head_draft_fused_tp8,
     lm_head_greedy,
     lm_head_project,
     lm_head_project_direct,
+    lm_head_target_greedy_tp8,
     publish_first_logit,
 )
 from .markov import (
@@ -117,6 +122,7 @@ from .markov import VOCAB_TILE as MARKOV_VOCAB_TILE
 from .quant import unpack_quantized_cache
 from .rope_tables import ROPE_ROWS_DYN, prepare_forward_rope_tables
 from .sample import (
+    ACCEPT_STREAM,
     PROPOSAL_STREAM,
     SAMPLED_IDS_PAD,
     dspark_rejection_sample,
@@ -129,6 +135,9 @@ from models.deepseek_v4_1_flash_lowlat.target_layers import (
     C2A_SOURCE_COUNT,
     COMPRESSED_SOURCE_UNITS,
     DSPARK_MAIN_IN,
+    FUSE_ATTN_MESH_MOE,
+    FUSE_TARGET_ENTRY,
+    FUSE_MOE_MESH_REUSE_ATTN,
     FWD_C1A_TABLE_DYN,
     FWD_C2A_TABLE_DYN,
     FWD_CMP_BLOCKS_DYN,
@@ -157,6 +166,15 @@ HC_MULT = FLASH.hc_mult
 WINDOW = FLASH.sliding_window
 FUSE_LM_VERIFY_TP8 = DECODE_BATCH == 1 and TP_SIZE == 8 and TARGET_ROWS in (6, 8) and VOCAB == 129280
 FUSE_MARKOV_TP8 = DECODE_BATCH == 1 and TP_SIZE == 8 and DSPARK_QUERY_WIDTH in (5, 7) and VOCAB == 129280
+FUSE_FINAL_TARGET_MESH_TP8 = (
+    GREEDY_DECODE and FUSE_LM_VERIFY_TP8 and MEGA_LM_HEAD_TP8
+    and FUSE_ATTN_MESH_MOE and FUSE_MOE_MESH_REUSE_ATTN
+    and TARGET_ROWS == 8 and DSPARK_QUERY_WIDTH == 7
+)
+FUSE_FINAL_DRAFT_MESH_TP8 = (
+    FUSE_DSPARK_TP8 and FUSE_MARKOV_TP8 and MEGA_LM_HEAD_TP8 and DSPARK_QUERY_WIDTH == 7
+)
+GREEDY_MARKOV_MODE = 7 if COMPACT_GREEDY_PROPOSALS else 5
 
 
 @pl.jit(auto_scope=False)
@@ -321,6 +339,7 @@ def decode_fwd_rank(
     confidences: pl.Out[pl.Tensor[[B_DYN, DSPARK_QUERY_WIDTH], pl.FP32]],
     committed: pl.Out[pl.Tensor[[DECODE_BATCH], pl.INT32]],
     rank: pl.Scalar[pl.INT32],
+    latency_replay: pl.constexpr = False,
 ):
     """Verify one rank's draft block and publish its next proposals."""
     local_x_hc = pl.create_tensor([PADDED_ROWS, HC_MULT, D], dtype=pl.FP32)
@@ -356,21 +375,23 @@ def decode_fwd_rank(
     draft_head_hidden.bind_dynamic(0, B_DYN)
     draft_ids.bind_dynamic(0, B_DYN)
     confidences.bind_dynamic(0, B_DYN)
+    if HAS_OUTER_CALENDAR_HASH:
+        pl.system.set_outer_calendar_hash(0)
     sample_row_indices = pl.create_tensor([PADDED_ROWS], dtype=pl.INT32)
-    decode_prepare(
+    _embedded, _prepared_mix, _widths, target_ids = decode_prepare(
         slot_ids, generations, state_tokens, state_meta,
         active_widths, target_embedding_weight,
         target_window_table, target_c2a_table, target_c1a_table, local_x_hc,
         local_pre_mix, local_position_ids, local_request_ids, local_window_slots,
         local_window_indices, local_c2a_slots, local_c1a_slots, local_query_starts, sample_row_indices,
-        mesh_window, mesh_signal, rank,
+        mesh_window, mesh_signal, rank, defer_embed=FUSE_TARGET_ENTRY,
     )
     engram_ids = engram_hash(
         state_tokens, state_meta, slot_ids, active_widths, engram_token_map,
         engram_multipliers, engram_primes, engram_offsets, STATE_ENGRAM_HISTORY_START,
     )
     # Device metadata masks unused verification rows in this fixed-capacity graph.
-    decode_fwd(
+    _fwd_x, _fwd_pre, l39_res, l39_part, l39_mix = decode_fwd(
         engram_ids, engram_scales, engram_payload, engram_wkv, engram_wkv_scale, engram_weight,
         engram_kv_window, engram_signal,
         local_x_hc, local_pre_mix, local_target_hidden_padded, hc_attn_fn,
@@ -390,31 +411,37 @@ def decode_fwd_rank(
         wq_a_scale, wq_b_scale, wkv_scale, wo_b_scale,
         index_wq_b_scale, routed_w13_scale, routed_w2_scale,
         shared_w1_scale, shared_w2_scale, shared_w3_scale,
-    )
-    decode_publish(
-        local_x_hc, local_pre_mix, local_target_hidden_padded,
-        local_position_ids, local_request_ids, local_window_slots, local_window_indices,
-        local_c2a_slots, local_c1a_slots, local_query_starts,
-        x_hc, pre_mix, target_hidden_padded,
-        position_ids, request_ids, window_slots, window_indices, c2a_slots, c1a_slots, query_starts,
+        defer_final_mesh=FUSE_FINAL_TARGET_MESH_TP8,
+        target_ids=target_ids, embedding_weight=target_embedding_weight,
     )
     if GREEDY_DECODE:
-        sample_proj_done = pl.system.task_invalid()
-        sample_hidden = local_x_hc[:TARGET_ROWS, :, :]
-        sample_pre_mix = local_pre_mix[:TARGET_ROWS, :]
-        sample_normalized = pl.create_tensor([TARGET_ROWS, D], dtype=pl.BF16)
-        hc_head_norm(
-            sample_hidden, sample_pre_mix, final_norm_weight,
-            sample_normalized, TARGET_ROWS, worker_limit=64, active_only=True,
-        )
-        proposals = pl.create_tensor([TARGET_ROWS, SAMPLED_IDS_PAD], dtype=pl.INT32)
-        prepare_rejection_proposals(slot_ids, generations, active_widths, state_tokens, state_meta, proposals)
-        shard = pl.create_tensor([PADDED_ROWS, VOCAB_PER_TP], dtype=pl.BF16)
-        lm_head_project(sample_normalized, lm_head_weight, sample_row_indices, shard, pl.cast(0, pl.INDEX))
-        publish_first_logit(shard, sampling_logits_window, rank)
-        winners = pl.create_tensor([TARGET_ROWS, WINNER_WORDS], dtype=pl.INT32)
-        lm_head_greedy(shard, target_winners_window, sampling_logits_done, rank, TARGET_ROWS, winners)
-        dspark_verify_greedy(winners, active_widths, proposals, target_sampled_ids, TARGET_ROWS)
+        if FUSE_LM_VERIFY_TP8 and MEGA_LM_HEAD_TP8:
+            sample_proj_done = lm_head_target_greedy_tp8(
+                local_x_hc, local_pre_mix, final_norm_weight, lm_head_weight,
+                active_widths, slot_ids, generations, state_tokens, state_meta,
+                target_winners_window, sampling_logits_window, sampling_logits_done,
+                target_sampled_ids, rank,
+                fuse_mesh=FUSE_FINAL_TARGET_MESH_TP8,
+                mesh_residual=l39_res, mesh_partial=l39_part, mesh_hc_mix=l39_mix,
+                mesh_window=mesh_window, mesh_signal=mesh_signal, mesh_epoch=81,
+            )
+        else:
+            sample_proj_done = pl.system.task_invalid()
+            sample_hidden = local_x_hc[:TARGET_ROWS, :, :]
+            sample_pre_mix = local_pre_mix[:TARGET_ROWS, :]
+            sample_normalized = pl.create_tensor([TARGET_ROWS, D], dtype=pl.BF16)
+            hc_head_norm(
+                sample_hidden, sample_pre_mix, final_norm_weight,
+                sample_normalized, TARGET_ROWS, worker_limit=64, active_only=True,
+            )
+            proposals = pl.create_tensor([TARGET_ROWS, SAMPLED_IDS_PAD], dtype=pl.INT32)
+            prepare_rejection_proposals(slot_ids, generations, active_widths, state_tokens, state_meta, proposals)
+            shard = pl.create_tensor([PADDED_ROWS, VOCAB_PER_TP], dtype=pl.BF16)
+            lm_head_project(sample_normalized, lm_head_weight, sample_row_indices, shard, pl.cast(0, pl.INDEX))
+            publish_first_logit(shard, sampling_logits_window, rank)
+            winners = pl.create_tensor([TARGET_ROWS, WINNER_WORDS], dtype=pl.INT32)
+            lm_head_greedy(shard, target_winners_window, sampling_logits_done, rank, TARGET_ROWS, winners)
+            dspark_verify_greedy(winners, active_widths, proposals, target_sampled_ids, TARGET_ROWS)
     elif FUSE_LM_VERIFY_TP8:
         sample_normalized = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
         hc_head_norm(
@@ -457,11 +484,18 @@ def decode_fwd_rank(
         num_sampled, last_sampled, anchor_ids, first_query_positions,
         local_target_hidden_padded, draft_table, draft_cos, draft_sin,
         context_slots, context_rope_cos, context_rope_sin, query_rope_cos, query_rope_sin,
-        markov_row_indices,
+        markov_row_indices, latency_replay,
+    )
+    decode_publish(
+        local_x_hc, local_pre_mix, local_target_hidden_padded,
+        local_position_ids, local_request_ids, local_window_slots, local_window_indices,
+        local_c2a_slots, local_c1a_slots, local_query_starts,
+        x_hc, pre_mix, target_hidden_padded,
+        position_ids, request_ids, window_slots, window_indices, c2a_slots, c1a_slots, query_starts,
     )
     draft_x_hc = pl.create_tensor([MOE_TOKENS, HC_MULT, D], dtype=pl.FP32)
     draft_pre_mix = pl.create_tensor([MOE_TOKENS, HC_MULT], dtype=pl.FP32)
-    dspark_drafter(
+    d2_res, d2_part, d2_mix = dspark_drafter(
         target_hidden, draft_main_proj_weight, draft_main_proj_scale, draft_main_norm_weight, num_sampled,
         last_sampled, zero_prefill_tokens, anchor_ids, first_query_positions,
         draft_table, context_slots, context_rope_cos, context_rope_sin,
@@ -476,53 +510,82 @@ def decode_fwd_rank(
         draft_shared_w1, draft_shared_w1_scale, draft_shared_w2,
         draft_shared_w2_scale, draft_shared_w3, draft_shared_w3_scale, draft_x_hc, draft_pre_mix,
         mesh_window, mesh_signal, rank, sample_proj_done,
+        defer_final_mesh=FUSE_FINAL_DRAFT_MESH_TP8,
     )
     markov_batch = pl.tensor.dim(num_sampled, 0)
     markov_rows = markov_batch * DSPARK_QUERY_WIDTH
     markov_flat_hidden = pl.reshape(draft_head_hidden, [markov_rows, D])
     if GREEDY_DECODE:
-        markov_hidden = draft_x_hc[:markov_rows, :, :]
-        markov_pre_mix = draft_pre_mix[:markov_rows, :]
-        markov_normalized = pl.create_tensor([markov_rows, D], dtype=pl.BF16)
-        hc_head_norm_store(
-            markov_hidden, markov_pre_mix, markov_final_norm_weight,
-            markov_normalized, markov_flat_hidden, markov_rows, worker_limit=64, row_tile=2,
-        )
-        draft_base = pl.create_tensor([LOGIT_ROWS, MARKOV_SHARD_PAD], dtype=pl.BF16)
-        offset = pl.cast(rank * VOCAB_PER_TP % MARKOV_VOCAB_TILE, pl.INDEX)
-        lm_head_project(markov_normalized, markov_lm_head_weight, markov_row_indices, draft_base, offset)
-        markov_history = pl.create_tensor([DSPARK_QUERY_WIDTH, WINNER_WORDS], dtype=pl.INT32)
-        if TP_SIZE == 8 and pl.system.available_cluster_count() == 32:
-            markov_propose_resident(
-                draft_base, draft_head_hidden, anchor_ids, markov_markov_w1, markov_markov_w2,
-                markov_confidence_weight, draft_ids, confidences, markov_winners_window, markov_logits_done,
-                markov_history, rank, TP_SIZE, True,
+        if FUSE_MARKOV_TP8 and MEGA_LM_HEAD_TP8:
+            markov_shard, _ = lm_head_draft_fused_tp8(
+                draft_x_hc, draft_pre_mix, markov_final_norm_weight,
+                markov_lm_head_weight, markov_flat_hidden,
+                fuse_mesh=FUSE_FINAL_DRAFT_MESH_TP8,
+                mesh_residual=d2_res, mesh_partial=d2_part, mesh_hc_mix=d2_mix,
+                mesh_window=mesh_window, mesh_signal=mesh_signal, rank=rank, mesh_epoch=88,
+            )
+            markov_propose_fast_tp8(
+                markov_shard, draft_head_hidden, anchor_ids, markov_markov_w1, markov_markov_w2,
+                markov_confidence_weight, sampling_temperatures, sampling_top_ks, sampling_top_ps,
+                sampling_seeds, first_query_positions, slot_ids, generations,
+                markov_logits_window, markov_logits_done, draft_ids, confidences,
+                state_tokens, state_meta, committed, rank,
+                mesh_signal, engram_signal, sampling_logits_done, mode=GREEDY_MARKOV_MODE,
             )
         else:
-            markov_propose_greedy(
-                draft_base, draft_head_hidden, anchor_ids, markov_markov_w1, markov_markov_w2,
-                markov_confidence_weight, draft_ids, confidences, markov_winners_window, markov_logits_done,
-                markov_history, rank, TP_SIZE,
+            markov_hidden = draft_x_hc[:markov_rows, :, :]
+            markov_pre_mix = draft_pre_mix[:markov_rows, :]
+            markov_normalized = pl.create_tensor([markov_rows, D], dtype=pl.BF16)
+            hc_head_norm_store(
+                markov_hidden, markov_pre_mix, markov_final_norm_weight,
+                markov_normalized, markov_flat_hidden, markov_rows, worker_limit=64, row_tile=2,
             )
-        if not COMPACT_GREEDY_PROPOSALS:
-            store_greedy_proposal_probs(slot_ids, generations, state_meta, draft_ids)
-        commit_drafts(
-            slot_ids, generations, draft_ids, state_tokens, state_meta, committed,
-            COMPACT_GREEDY_PROPOSALS,
-        )
+            draft_base = pl.create_tensor([LOGIT_ROWS, MARKOV_SHARD_PAD], dtype=pl.BF16)
+            offset = pl.cast(rank * VOCAB_PER_TP % MARKOV_VOCAB_TILE, pl.INDEX)
+            lm_head_project(markov_normalized, markov_lm_head_weight, markov_row_indices, draft_base, offset)
+            markov_history = pl.create_tensor([DSPARK_QUERY_WIDTH, WINNER_WORDS], dtype=pl.INT32)
+            if TP_SIZE == 8 and pl.system.available_cluster_count() == 32:
+                markov_propose_resident(
+                    draft_base, draft_head_hidden, anchor_ids, markov_markov_w1, markov_markov_w2,
+                    markov_confidence_weight, draft_ids, confidences, markov_winners_window, markov_logits_done,
+                    markov_history, rank, TP_SIZE, True,
+                )
+            else:
+                markov_propose_greedy(
+                    draft_base, draft_head_hidden, anchor_ids, markov_markov_w1, markov_markov_w2,
+                    markov_confidence_weight, draft_ids, confidences, markov_winners_window, markov_logits_done,
+                    markov_history, rank, TP_SIZE,
+                )
+            if not COMPACT_GREEDY_PROPOSALS:
+                store_greedy_proposal_probs(slot_ids, generations, state_meta, draft_ids)
+            commit_drafts(
+                slot_ids, generations, draft_ids, state_tokens, state_meta, committed,
+                COMPACT_GREEDY_PROPOSALS,
+            )
+            clear_decode_signals(committed, mesh_signal, engram_signal, sampling_logits_done, markov_logits_done)
     elif FUSE_MARKOV_TP8:
-        markov_normalized = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
-        hc_head_norm_store(
-            draft_x_hc, draft_pre_mix, markov_final_norm_weight,
-            markov_normalized, markov_flat_hidden, markov_rows, worker_limit=64, row_tile=1,
-        )
-        markov_shard, _ = lm_head_project_direct(markov_normalized, markov_lm_head_weight)
+        if MEGA_LM_HEAD_TP8:
+            markov_shard, _ = lm_head_draft_fused_tp8(
+                draft_x_hc, draft_pre_mix, markov_final_norm_weight,
+                markov_lm_head_weight, markov_flat_hidden,
+                fuse_mesh=FUSE_FINAL_DRAFT_MESH_TP8,
+                mesh_residual=d2_res, mesh_partial=d2_part, mesh_hc_mix=d2_mix,
+                mesh_window=mesh_window, mesh_signal=mesh_signal, rank=rank, mesh_epoch=88,
+            )
+        else:
+            markov_normalized = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
+            hc_head_norm_store(
+                draft_x_hc, draft_pre_mix, markov_final_norm_weight,
+                markov_normalized, markov_flat_hidden, markov_rows, worker_limit=64, row_tile=1,
+            )
+            markov_shard, _ = lm_head_project_direct(markov_normalized, markov_lm_head_weight)
         fast_markov, markov_handled = markov_propose_fast_tp8(
             markov_shard, draft_head_hidden, anchor_ids, markov_markov_w1, markov_markov_w2,
             markov_confidence_weight, sampling_temperatures, sampling_top_ks, sampling_top_ps,
             sampling_seeds, first_query_positions, slot_ids, generations,
             markov_logits_window, markov_logits_done, draft_ids, confidences,
             state_tokens, state_meta, committed, rank,
+            mesh_signal, engram_signal, sampling_logits_done, mode=4,
         )
         markov_filtered_fallback_tp8(
             markov_shard, draft_head_hidden, anchor_ids, markov_markov_w1, markov_markov_w2,
@@ -530,6 +593,10 @@ def decode_fwd_rank(
             sampling_seeds, first_query_positions, slot_ids, generations,
             markov_logits_window, markov_logits_done, draft_ids, confidences,
             state_tokens, state_meta, committed, rank, markov_handled, fast_markov,
+        )
+        clear_decode_signals_guarded(
+            committed, mesh_signal, engram_signal, sampling_logits_done, markov_logits_done,
+            markov_handled, fast_markov,
         )
     else:
         markov_hidden = draft_x_hc[:markov_rows, :, :]
@@ -553,8 +620,7 @@ def decode_fwd_rank(
         )
         store_proposal_probs(slot_ids, generations, state_meta, proposal_probs)
         commit_drafts(slot_ids, generations, draft_ids, state_tokens, state_meta, committed, False)
-
-    clear_decode_signals(committed, mesh_signal, engram_signal, sampling_logits_done, markov_logits_done)
+        clear_decode_signals(committed, mesh_signal, engram_signal, sampling_logits_done, markov_logits_done)
 
 
 @pl.jit.host
@@ -708,8 +774,9 @@ def decode_fwd_lowlat(
     draft_ids: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[B_DYN, DSPARK_QUERY_WIDTH], pl.INT32]]],
     confidences: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[B_DYN, DSPARK_QUERY_WIDTH], pl.FP32]]],
     committed: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[DECODE_BATCH], pl.INT32]]],
+    latency_replay: pl.constexpr = False,
 ):
-    """Run one complete recurrent DSpark L2 per rank."""
+    """Run verified DSpark decode unless explicitly specialized for a latency replay."""
     engram_kv_buf = pld.alloc_window_buffer([ENGRAM_WINDOW_ROWS, KV_OUT_LOCAL], dtype=pl.BF16)
     engram_signal_buf = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
     mesh_window_buf = pld.alloc_window_buffer([MESH_WINDOW_ROWS, D], dtype=pl.BF16)
@@ -778,7 +845,7 @@ def decode_fwd_lowlat(
             last_sampled[rank], anchor_ids[rank], first_query_positions[rank], context_slots[rank],
             context_rope_cos[rank], context_rope_sin[rank],
             query_rope_cos[rank], query_rope_sin[rank],
-            draft_head_hidden[rank], draft_ids[rank], confidences[rank], committed[rank], rank,
+            draft_head_hidden[rank], draft_ids[rank], confidences[rank], committed[rank], rank, latency_replay,
         )
 
 
@@ -881,7 +948,7 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, greedy
     }
     specs = {}
     for name, param in inspect.signature(entry._func).parameters.items():
-        if name in ("engram_scales", "engram_payload"):
+        if name in ("engram_scales", "engram_payload") or param.annotation is pl.constexpr:
             continue
         array = param.annotation
         ann = array.dtype
@@ -932,21 +999,49 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, greedy
     return [specs[name] for name in entry.param_names if name in specs]
 
 
-def verify_decode_state_outputs(outputs, active_requests=1, start_pos=2, *, greedy=False):
+def verify_accepted_tokens(outputs, active_requests=1):
+    """Check the emitted prefix against the target decisions before decoding any text."""
+    widths = outputs["active_widths"]
+    for rank in range(widths.shape[0]):
+        for request in range(active_requests):
+            width = int(widths[rank, request])
+            if not 0 <= width <= ROWS:
+                raise ValueError(f"Invalid active width {width} on rank {rank}, request {request}")
+            start = request * ROWS
+            decisions = outputs["target_sampled_ids"][rank, start:start + width, :2]
+            expected = []
+            for token, decision in decisions.tolist():
+                if not 0 <= token < VOCAB:
+                    raise ValueError(f"Invalid target token {token} on rank {rank}, request {request}")
+                expected.append(token)
+                if token == FLASH.eos_token_id or decision != 1:
+                    break
+            count = int(outputs["accepted_counts"][rank, request])
+            emitted = outputs["accepted_ids"][rank, request, :count].tolist()
+            if count != len(expected) or emitted != expected:
+                raise ValueError(f"Target prefix mismatch on rank {rank}, request {request}: {emitted} vs {expected}")
+            if expected and int(outputs["last_sampled"][rank, request]) != expected[-1]:
+                raise ValueError(f"Target boundary mismatch on rank {rank}, request {request}")
+
+
+def verify_decode_state_outputs(outputs, active_requests=1, start_pos=2, *, greedy=False, latency_replay=False):
     """Check the published state of each smoke-fixture request on every rank."""
     meta = outputs["state_meta"][:, :active_requests]
     tokens = outputs["state_tokens"][:, :active_requests]
     drafts = outputs["draft_ids"][:, :active_requests]
     accepted = outputs["accepted_counts"][:, :active_requests]
     confidences = outputs["confidences"][:, :active_requests]
+    # The batch-one stochastic fixture starts with a one-hot EOS proposal.
+    # Predict retirement from the draw independently of the device validity bit.
+    terminal = not greedy and not latency_replay and golden_uniform(0, start_pos, ACCEPT_STREAM) < 1 / VOCAB
     checks = (
-        ("committed", outputs["committed"][:, :active_requests] == 1),
-        ("draft count", meta[..., state_ops.STATE_DRAFT_COUNT] == DSPARK_QUERY_WIDTH),
+        ("valid", meta[..., state_ops.STATE_VALID] == int(not terminal)),
+        ("committed", outputs["committed"][:, :active_requests] == int(not terminal)),
+        ("draft count", meta[..., state_ops.STATE_DRAFT_COUNT] == (0 if terminal else DSPARK_QUERY_WIDTH)),
         ("accepted count", (accepted >= 1) & (accepted <= ROWS)),
         ("anchor", meta[..., state_ops.STATE_ANCHOR] == start_pos + accepted),
         ("committed position", meta[..., state_ops.STATE_COMMITTED] == start_pos + accepted),
         ("saved anchor token", tokens[..., 0] == outputs["last_sampled"][:, :active_requests]),
-        ("saved draft tokens", tokens[..., 1:1 + DSPARK_QUERY_WIDTH] == drafts),
         ("draft token range", (drafts >= 0) & (drafts < VOCAB)),
         ("draft confidences", (confidences >= 0) & (confidences <= 1)),
     )
@@ -954,19 +1049,33 @@ def verify_decode_state_outputs(outputs, active_requests=1, start_pos=2, *, gree
         if not valid.all():
             raise ValueError(f"decode smoke failed for {field} at {valid.logical_not().nonzero().tolist()}")
     probs = meta[..., state_ops.STATE_PROPOSAL_START:].view(torch.float32).unflatten(-1, (DSPARK_QUERY_WIDTH, VOCAB))
-    if FIXED_ACCEPT:
-        torch.testing.assert_close(accepted, torch.full_like(accepted, FIXED_ACCEPT), rtol=0, atol=0)
-        ids = outputs["accepted_ids"][:, :active_requests, :FIXED_ACCEPT]
+    if terminal:
+        verify_accepted_tokens(outputs, active_requests)
+        torch.testing.assert_close(accepted, torch.ones_like(accepted), rtol=0, atol=0)
+        torch.testing.assert_close(tokens[..., 0], torch.full_like(tokens[..., 0], FLASH.eos_token_id), rtol=0, atol=0)
+        # A retired slot retains its initial proposals. Markov must not overwrite them.
+        initial = torch.zeros_like(tokens[..., 1:])
+        initial[..., 0] = FLASH.eos_token_id
+        torch.testing.assert_close(tokens[..., 1:], initial, rtol=0, atol=0)
+        expected = torch.zeros_like(probs).scatter_(-1, initial.unsqueeze(-1), 1.0)
+        torch.testing.assert_close(probs, expected, rtol=0, atol=0)
+    elif not (tokens[..., 1:1 + DSPARK_QUERY_WIDTH] == drafts).all():
+        raise ValueError("decode smoke failed for saved draft tokens")
+    if latency_replay:
+        torch.testing.assert_close(accepted, torch.full_like(accepted, REPLAY_TOKENS), rtol=0, atol=0)
+        ids = outputs["accepted_ids"][:, :active_requests, :REPLAY_TOKENS]
         expected_ids = torch.zeros_like(ids)
         expected_ids[..., 1 if greedy else 0] = 1
-        expected_ids[..., -1] = outputs["last_sampled"][:, :active_requests]
+        boundary = outputs["target_sampled_ids"][:, REPLAY_TOKENS - 1:active_requests * ROWS:ROWS, 0]
+        expected_ids[..., -1] = boundary
+        torch.testing.assert_close(outputs["last_sampled"][:, :active_requests], boundary, check_dtype=False, rtol=0, atol=0)
         torch.testing.assert_close(ids, expected_ids, rtol=0, atol=0)
     if greedy:
-        if not FIXED_ACCEPT:
+        if not latency_replay:
             torch.testing.assert_close(accepted, torch.full_like(accepted, 2), rtol=0, atol=0)
         sampled = outputs["last_sampled"][:, :active_requests]
         torch.testing.assert_close(sampled, torch.zeros_like(sampled), rtol=0, atol=0)
-        if not FIXED_ACCEPT and "accepted_ids" in outputs:
+        if not latency_replay and "accepted_ids" in outputs:
             accepted_ids = outputs["accepted_ids"][:, :active_requests, :2]
             torch.testing.assert_close(accepted_ids, torch.zeros_like(accepted_ids), rtol=0, atol=0)
         torch.testing.assert_close(drafts, torch.zeros_like(drafts), rtol=0, atol=0)
@@ -977,7 +1086,7 @@ def verify_decode_state_outputs(outputs, active_requests=1, start_pos=2, *, gree
                 raise ValueError("Greedy proposals are missing the point-mass state tag")
             probs = expected
         torch.testing.assert_close(probs, expected, rtol=0, atol=0)
-    else:
+    elif not terminal:
         # The zero-weight fixture emits uniform proposals, replacing the initial one-hot distributions.
         torch.testing.assert_close(probs, torch.full_like(probs, 1 / VOCAB), rtol=1e-4, atol=0,
                                    msg="Stored proposals differ from the expected uniform smoke distribution")
@@ -999,7 +1108,7 @@ def verify_decode_state_outputs(outputs, active_requests=1, start_pos=2, *, gree
     check_replicated("confidences", confidences, rtol=1e-4, atol=1e-6)
     check_replicated("stored proposals", probs, rtol=1e-4, atol=1e-6)
 
-    if greedy:
+    if greedy or terminal:
         return
 
     # With uniform proposals the FP32 threshold directly indexes the vocabulary.
@@ -1020,7 +1129,7 @@ if __name__ == "__main__":
     parser.add_argument("--start-pos", type=int, default=2, help="committed prefix length in the fixture")
     parser.add_argument("--spec-tokens", type=int, choices=(5, 7), default=DSPARK_QUERY_WIDTH)
     parser.add_argument("--lowlat-fixed-five", action="store_true",
-                        help="TP8 latency replay only. Use seven proposals and commit five tokens per full step.")
+                        help="TP8 latency replay only. Force five of seven drafts plus one target token, ignoring rejection and EOS.")
     parser.add_argument("--routed-layout", choices=("native", "nz"), default="native")
     parser.add_argument("--fuse-qb-topk", action="store_true", help="Run Q-B and full attention TopK in one mixed kernel")
     parser.add_argument("--tp", type=int, choices=(2, 4, 8), default=TP_SIZE)
@@ -1059,6 +1168,8 @@ if __name__ == "__main__":
     )
     decode_steps = sum(_resident_loop_sizes()) if _bench_enabled() else 1
     specs = build_tensor_specs(start_pos=args.start_pos, decode_steps=decode_steps, greedy=args.greedy)
+    if args.lowlat_fixed_five:
+        print("[DSPARK] Latency replay accepts 5/7 drafts plus one target token. EOS does not stop replay.")
     verify_outputs = not args.compile_only and not _bench_enabled()
     if verify_outputs:
         inputs = {spec.name: spec for spec in specs}
@@ -1067,6 +1178,7 @@ if __name__ == "__main__":
         result = run(
             a5_default_runtime="host_build_graph",
             fn=decode_fwd_lowlat,
+            constexpr={"latency_replay": args.lowlat_fixed_five},
             specs=specs,
             golden_fn=None,
             return_tensors=verify_outputs,
@@ -1084,6 +1196,8 @@ if __name__ == "__main__":
             raise RuntimeError("Decode smoke output readback is missing")
         if "accepted_ids" not in result.tensors:
             raise RuntimeError("Decode smoke accepted_ids readback is missing")
+        if not args.lowlat_fixed_five:
+            verify_accepted_tokens(result.tensors)
         # The new anchor has not yet been processed by the target.
         counts = result.tensors["accepted_counts"]
         history = result.tensors["state_meta"][..., STATE_ENGRAM_HISTORY_START:state_ops.STATE_META_WIDTH]
@@ -1092,5 +1206,7 @@ if __name__ == "__main__":
             tail = query[rank, 0, :count].flip(0)[:state_ops.STATE_ENGRAM_HISTORY_WIDTH]
             expected[:tail.numel()] = tail
             torch.testing.assert_close(history[rank, 0], expected, rtol=0, atol=0)
-        verify_decode_state_outputs(result.tensors, start_pos=args.start_pos, greedy=args.greedy)
+        verify_decode_state_outputs(
+            result.tensors, start_pos=args.start_pos, greedy=args.greedy, latency_replay=args.lowlat_fixed_five,
+        )
         print("[DSPARK] Recurrent state and draft publication checks passed.", flush=True)

@@ -25,8 +25,10 @@ Symbolic tensor dimensions are declared alongside the kernels that use them.
 The component entries run their bounded cases by default. Use `--component`
 to select a stage, such as `kda.py --component convolution` or
 `attention.py --component prefill`; existing case and checkpoint options apply
-to that stage. `prefill_fwd.py` runs CPU weight checks without a checkpoint;
-`--check reference` runs the independent CPU backbone checks.
+to that stage. To run the CPU checks from Python, import
+`prefill_fwd` from `models.glm5_3_flash`. Call `prefill_fwd.run_weight_checks()`
+for weight checks without a checkpoint or `prefill_fwd.run_self_tests()` for
+the independent backbone checks.
 
 ## Why W8A8, and why a2a3 forces it
 
@@ -988,9 +990,8 @@ python models/glm5_3_flash/lm_head.py -p a2a3 -d 0,1 --compile-only
 
 `decode_fwd.py` exports the complete production decode L3 entry. Component validation stays with the operators in `kda.py`,
 `attention.py`, `indexer.py`, `dense_mlp.py`, `decode_layer.py` and `layer.py`,
-using their Torch references. `prefill_fwd.py --check reference` provides the
-independent CPU backbone checks; its default invocation checks weight loading
-and tensor contracts.
+using their Torch references. The CPU checks in `prefill_fwd.py` cover the
+backbone, weight loading and tensor contracts.
 
 Production multi-step decode, request reordering, slot reuse and prefix
 restoration are exercised through the serving runner and the complete L3
@@ -1217,8 +1218,7 @@ Each of these was a compile or simulator failure, not a guess:
 Execution is provided by `pypto-serving`; install that package and set
 `PYPTO_LIB_ROOT` to this checkout. The standalone command uses the same
 `Glm53ModelRunner` and compiled-kernel preparation as the serving worker.
-`prefill_fwd.py --check weights` and `--check reference` remain independent
-CPU checks in this repository.
+The CPU checks in `prefill_fwd.py` run independently of the serving runner.
 
 MTP operators and their standalone Torch references remain in `mtp.py`.
 

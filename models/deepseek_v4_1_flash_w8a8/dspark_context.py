@@ -115,7 +115,7 @@ def context_stage(
 
 @pl.jit.host
 def l3_context(
-    taps: pl.Tensor[[16, ROWS, TAP_WIDTH], pl.BF16],
+    taps: pl.Array[16, pl.Tensor[[ROWS, TAP_WIDTH], pl.BF16]],
     main_proj: pl.Tensor[[16, 1, TAP_WIDTH, D], pl.BF16, pl.NZ],
     main_norm: pl.Tensor[[16, D], pl.BF16],
     wkv: pl.Tensor[[16, LAYERS, D, K], pl.BF16, pl.NZ],
@@ -124,14 +124,14 @@ def l3_context(
     rope_sin: pl.Tensor[[16, ROWS, ROPE], pl.FP32],
     slots: pl.Tensor[[16, ROWS], pl.INT64],
     count: pl.Tensor[[1], pl.INT32],
-    cache: pl.InOut[pl.Tensor[[16, LAYERS, CACHE_ROWS, K], pl.BF16]],
+    cache: pl.InOut[pl.Array[16, pl.Tensor[[LAYERS, CACHE_ROWS, K], pl.BF16]]],
     owner: pl.Scalar[pl.INT32] = 0,
 ):
     for rank in pl.range(owner, owner + 4):
         context_stage(taps[rank], main_proj[rank, 0], main_norm[rank], wkv[rank],
                       kv_norm_weight[rank], rope_cos[rank], rope_sin[rank], slots[rank],
                       count, cache[rank], device=rank)
-    return cache
+    return None
 
 
 def golden_capture(hidden, rows, output, slot):

@@ -6,10 +6,307 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
-#pragma once
-
 #include <cstdint>
 #include <pto/pto-inst.hpp>
+
+#ifndef MEGA_SYNC_INCLUDED
+#define MEGA_SYNC_INCLUDED
+// Fine-grained Ascend A5 (dav-c310) FFTS cross-core and intra-cluster ticket primitives.
+// Same-type FFTS (mode 0x0, baseCount 0x1) requires no set_ffts_base_addr on A5; AIC (32) and
+// AIV (64) have independent 16-flag banks [0..15] that must drain once per generation before reuse.
+namespace mega_sync {
+
+constexpr uint16_t AIV1_OFFSET = pto::SYNC_FLAG_ID_MAX;
+
+// Shared AIV FFTS flag IDs used by mega_hc_mesh.hpp across all fused mesh kernels.
+constexpr uint16_t AIV_MESH_READY = 0;
+constexpr uint16_t AIV_MESH_DONE = 1;
+constexpr uint16_t AIV_NORM_DONE = 2;
+
+#if defined(__DAV_CUBE__)
+template <uint16_t Flag, pipe_t Pipe = PIPE_FIX>
+__aicore__ inline void aic_signal() {
+    static_assert(Flag < 16);
+    ffts_cross_core_sync(Pipe, pto::getFFTSMsg(0x0, Flag));
+}
+
+template <uint16_t Flag, pipe_t Pipe = PIPE_MTE2>
+__aicore__ inline void aic_wait() {
+    static_assert(Flag < 16);
+    wait_flag_dev(Pipe, Flag);
+}
+
+// Forward a global AIC FFTS completion to AIV0, AIV1, or both in this cluster.
+template <uint16_t AicFlag, int LocalFlag, bool ToLane0 = true, bool ToLane1 = true, pipe_t WaitPipe = PIPE_FIX>
+__aicore__ inline void aic_forward_to_aiv() {
+    static_assert(AicFlag < 16 && LocalFlag >= 0 && LocalFlag < 16);
+    wait_flag_dev(WaitPipe, AicFlag);
+    if constexpr (ToLane0)
+        set_intra_block(WaitPipe, LocalFlag);
+    if constexpr (ToLane1)
+        set_intra_block(WaitPipe, LocalFlag + AIV1_OFFSET);
+}
+
+template <int LocalFlag, pipe_t WaitPipe = PIPE_MTE2>
+__aicore__ inline void aic_wait_aiv0() {
+    static_assert(LocalFlag >= 0 && LocalFlag < 16);
+    wait_intra_block(WaitPipe, LocalFlag);
+}
+
+template <int LocalFlag, pipe_t WaitPipe = PIPE_MTE2>
+__aicore__ inline void aic_wait_both() {
+    static_assert(LocalFlag >= 0 && LocalFlag < 16);
+    wait_intra_block(WaitPipe, LocalFlag);
+    wait_intra_block(WaitPipe, LocalFlag + AIV1_OFFSET);
+}
+
+template <int LocalFlag, pipe_t Pipe = PIPE_MTE1>
+__aicore__ inline void aic_signal_both() {
+    static_assert(LocalFlag >= 0 && LocalFlag < 16);
+    set_intra_block(Pipe, LocalFlag);
+    set_intra_block(Pipe, LocalFlag + AIV1_OFFSET);
+}
+
+template <int Base, class T>
+__aicore__ inline void load_hc_row_scales(__gm__ T* scales) {
+    // Eight rows of 80 scale pairs in GM, sixteen-row MX_A_ZZ pitch in L1.
+    constexpr uint64_t pairs = 5120 / 64;
+    set_mte2_nz_para((pairs << 48) | (pairs << 32) | (1ULL << 16) | 1);
+    pto::A5LoadOp<>::template TLoadCubeInstr<pto::Layout::DN>(
+        reinterpret_cast<__cbuf__ uint16_t*>(Base),
+        reinterpret_cast<__gm__ uint16_t*>(scales), 160, pairs, 8, 1280);
+}
+#endif
+
+#if defined(__DAV_VEC__)
+__aicore__ inline void refresh_peers(int64_t handle, int rank, int peer) {
+    auto ctx = reinterpret_cast<__gm__ int64_t*>(handle);
+    dcci(ctx, cache_line_t::SINGLE_CACHE_LINE);
+    dcci(ctx + 2 + rank, cache_line_t::SINGLE_CACHE_LINE);
+    dcci(ctx + 2 + peer, cache_line_t::SINGLE_CACHE_LINE);
+}
+
+__aicore__ inline void refresh_all_peers(int64_t handle) {
+    auto ctx = reinterpret_cast<__gm__ int64_t*>(handle);
+    dcci(ctx, cache_line_t::SINGLE_CACHE_LINE);
+    dcci(ctx + 8, cache_line_t::SINGLE_CACHE_LINE);
+}
+
+template <class T>
+__aicore__ inline __gm__ T* peer_address(__gm__ T* local, int64_t handle, int peer) {
+    auto ctx = reinterpret_cast<__gm__ int64_t*>(handle);
+    int self = static_cast<int>(ctx[0]);
+    int64_t delta = ctx[2 + peer] - ctx[2 + self];
+    return local + delta / static_cast<int64_t>(sizeof(T));
+}
+
+template <uint16_t Flag, pipe_t Pipe = PIPE_MTE3>
+__aicore__ inline void aiv_signal() {
+    static_assert(Flag < 16);
+    ffts_cross_core_sync(Pipe, pto::getFFTSMsg(0x0, Flag));
+}
+
+template <uint16_t Flag, pipe_t Pipe = PIPE_MTE2>
+__aicore__ inline void aiv_wait() {
+    static_assert(Flag < 16);
+    wait_flag_dev(Pipe, Flag);
+}
+
+// Order prior scalar stores/waits (PIPE_S + DSB_DDR) ahead of an AIV FFTS signal on PIPE_MTE3.
+template <uint16_t Flag, event_t Ev = EVENT_ID7>
+__aicore__ inline void aiv_signal_after_scalar() {
+    static_assert(Flag < 16);
+    dsb(DSB_DDR);
+    set_flag(PIPE_S, PIPE_MTE3, Ev);
+    wait_flag(PIPE_S, PIPE_MTE3, Ev);
+    ffts_cross_core_sync(PIPE_MTE3, pto::getFFTSMsg(0x0, Flag));
+}
+
+// Order prior MTE3 and scalar stores ahead of an AIV FFTS barrier with DDR visibility.
+template <uint16_t Flag, event_t Ev = EVENT_ID7>
+__aicore__ inline void aiv_barrier_ddr() {
+    static_assert(Flag < 16);
+    set_flag(PIPE_MTE3, PIPE_S, Ev);
+    wait_flag(PIPE_MTE3, PIPE_S, Ev);
+    dsb(DSB_DDR);
+    set_flag(PIPE_S, PIPE_MTE3, Ev);
+    wait_flag(PIPE_S, PIPE_MTE3, Ev);
+    ffts_cross_core_sync(PIPE_MTE3, pto::getFFTSMsg(0x0, Flag));
+    wait_flag_dev(PIPE_S, Flag);
+    dsb(DSB_DDR);
+}
+
+// Non-blocking AIV -> AIC one-way release.
+template <uint16_t AivFlag, int LocalFlag, pipe_t Pipe = PIPE_MTE3>
+__aicore__ inline void aiv_forward_to_aic(bool forward_to_cube) {
+    static_assert(AivFlag < 16 && LocalFlag >= 0 && LocalFlag < 16);
+    wait_flag_dev(Pipe, AivFlag);
+    if (forward_to_cube)
+        set_intra_block(Pipe, LocalFlag);
+}
+
+// Scalar-ordered AIV -> AIC one-way release for scalar GM metadata.
+template <uint16_t AivFlag, int LocalFlag>
+__aicore__ inline void aiv_forward_to_aic_scalar(bool forward_to_cube) {
+    static_assert(AivFlag < 16 && LocalFlag >= 0 && LocalFlag < 16);
+    wait_flag_dev(PIPE_S, AivFlag);
+    dsb(DSB_DDR);
+    if (forward_to_cube)
+        set_intra_block(PIPE_S, LocalFlag);
+}
+
+template <event_t Ev = EVENT_ID7>
+__aicore__ inline void drain_mte3() {
+    set_flag(PIPE_MTE3, PIPE_V, Ev);
+    wait_flag(PIPE_MTE3, PIPE_V, Ev);
+    set_flag(PIPE_MTE3, PIPE_MTE2, Ev);
+    wait_flag(PIPE_MTE3, PIPE_MTE2, Ev);
+}
+
+template <class T, int R, int C, int Pitch = C, class TileT>
+__aicore__ inline void load_vec(TileT& tile, int addr, __gm__ T* ptr) {
+    pto::TASSIGN(tile, addr);
+    pto::GlobalTensor<T, pto::Shape<1, 1, 1, R, C>, pto::Stride<R * Pitch, R * Pitch, R * Pitch, Pitch, 1>> gm(ptr);
+    pto::TLOAD(tile, gm);
+}
+
+template <class T, int R, int C, int Pitch = C, class TileT>
+__aicore__ inline void store_vec(__gm__ T* ptr, TileT& tile) {
+    pto::GlobalTensor<T, pto::Shape<1, 1, 1, R, C>, pto::Stride<R * Pitch, R * Pitch, R * Pitch, Pitch, 1>> gm(ptr);
+    pto::TSTORE(gm, tile);
+}
+
+__aicore__ inline void loaded() {
+    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+}
+
+__aicore__ inline void computed() {
+    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+}
+
+// 60-AIV one-hop TP8 BF16 mesh all-gather into bank laneRow (4 groups x (7 send + 7 wait + 1 local)).
+template <uint16_t MeshReadyFlag>
+__aicore__ inline void one_hop_mesh_exchange(int v, int rank, int epoch, int64_t win_ctx,
+                                             __gm__ bfloat16_t* partial_base, __gm__ bfloat16_t* window,
+                                             __gm__ int32_t* signals) {
+    using BF = bfloat16_t;
+    constexpr int D = 5120;
+    constexpr int STAMP_ROW = 8;
+    constexpr int STAMP_UB = 24576;
+    using MeshRow2 = pto::GlobalTensor<BF, pto::Shape<1, 1, 1, 2, D>, pto::Stride<2 * D, 2 * D, 2 * D, D, 1>>;
+    using MeshStamp = pto::GlobalTensor<int32_t, pto::Shape<1, 1, 1, 1, 8>, pto::Stride<8, 8, 8, 8, 1>>;
+    using MeshSignal = pto::GlobalTensor<int32_t, pto::Shape<1, 1, 1, 1, 1>, pto::Stride<32, 32, 32, 32, 1>>;
+    const int bank = (epoch - 1) & 1;
+    const int laneRow = bank * 128;
+
+    if (v < 60) {
+        const int group = v / 15;
+        const int strip = v % 15;
+        const int send_start = group * 2;
+        const int signalOffset = (bank * 4 + group) * 32;
+        auto partial = partial_base + send_start * D;
+        if (strip < 7) {
+            pto::Tile<pto::TileType::Vec, int32_t, 1, 8> stamp;
+            pto::TASSIGN(stamp, STAMP_UB);
+            pto::TEXPANDS(stamp, epoch);
+            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
+            const int peer = strip >= rank ? strip + 1 : strip;
+            refresh_peers(win_ctx, rank, peer);
+            dsb(DSB_DDR);
+            pto::Tile<pto::TileType::Vec, BF, 2, D> stage;
+            pto::TASSIGN(stage, 0);
+            MeshRow2 src(partial);
+            pto::TLOAD(stage, src);
+            set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+            const int myRow = laneRow + rank * 16 + send_start;
+            auto row = peer_address(window, win_ctx, peer) + myRow * D;
+            MeshRow2 dst(row);
+            auto completion = reinterpret_cast<__gm__ int32_t*>(row + STAMP_ROW * D);
+            wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+            pto::TSTORE(dst, stage);
+            set_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
+            wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
+            dsb(DSB_DDR);
+            set_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
+            wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
+            MeshStamp sdst(completion);
+            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
+            pto::TSTORE(sdst, stamp);
+            aiv_signal<MeshReadyFlag>();
+            drain_mte3<EVENT_ID7>();
+        } else if (strip < 14) {
+            const int index = strip - 7;
+            const int peer = index >= rank ? index + 1 : index;
+            const int row = laneRow + peer * 16 + STAMP_ROW + send_start;
+            auto flag = reinterpret_cast<__gm__ int32_t*>(window + row * D);
+            MeshSignal ready(flag);
+            pto::comm::TWAIT(ready, epoch, pto::comm::WaitCmp::EQ);
+            st_dev(uint32_t{0}, reinterpret_cast<__gm__ uint32_t*>(flag), 0);
+            aiv_signal_after_scalar<MeshReadyFlag, EVENT_ID6>();
+        } else {
+            const int myRow = laneRow + rank * 16 + send_start;
+            pto::Tile<pto::TileType::Vec, BF, 2, D> stage;
+            pto::TASSIGN(stage, 0);
+            MeshRow2 src(partial);
+            MeshRow2 dst(window + myRow * D);
+            pto::TLOAD(stage, src);
+            set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+            wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+            pto::TSTORE(dst, stage);
+            set_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
+            wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
+            dsb(DSB_DDR);
+            MeshSignal progress(signals + signalOffset);
+            pto::comm::TNOTIFY(progress, 7, pto::comm::NotifyOp::AtomicAdd);
+            aiv_signal_after_scalar<MeshReadyFlag, EVENT_ID6>();
+            drain_mte3<EVENT_ID7>();
+        }
+    } else {
+        aiv_signal<MeshReadyFlag>();
+    }
+    aiv_wait<MeshReadyFlag, PIPE_S>();
+    dsb(DSB_DDR);
+    set_flag(PIPE_S, PIPE_MTE2, EVENT_ID5);
+    wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID5);
+}
+#endif
+
+} // namespace mega_sync
+
+#if defined(__DAV_VEC__)
+namespace pto {
+// Fold 32 [global ID, score bits] winner pairs, preserving the lowest ID on equal scores.
+template <class Pairs, class Result>
+__tf__ PTO_INTERNAL OP_NAME(TROWARGMAX) OP_TYPE(reduce)
+void foldWinnerPairsVF(typename Result::TileDType __out__ result, typename Pairs::TileDType __in__ pairs) {
+    auto src = (__ubuf__ uint32_t*)__cce_get_tile_ptr(pairs);
+    auto dst = (__ubuf__ uint32_t*)__cce_get_tile_ptr(result);
+    __VEC_SCOPE__ {
+        const auto live = pset_b32(PAT_VL32);
+        const auto one = pset_b32(PAT_VL1);
+        vector_u32 offsets, ids, winner;
+        vector_f32 scores, peak, level;
+        MaskReg ties;
+        vci((vector_s32&)offsets, 0, INC_ORDER);
+        vshls(offsets, offsets, 1, live, MODE_ZEROING);
+        vgather2(ids, src, offsets, live);
+        vgather2((vector_u32&)scores, src + 1, offsets, live);
+        vcmax(peak, scores, live, MODE_ZEROING);
+        vdup(level, peak, live, POS_LOWEST, MODE_ZEROING);
+        vcmp_eq(ties, scores, level, live);
+        vcmin(winner, ids, ties, MODE_ZEROING);
+        vsts(winner, dst, 0, ONEPT_B32, one);
+        vsts((vector_u32&)peak, dst, 1, ONEPT_B32, one);
+    }
+}
+} // namespace pto
+#endif
+#endif
+
+#if !defined(MEGA_SYNC_ONLY) && !defined(MEGA_TP8_VOCAB_INCLUDED)
+#define MEGA_TP8_VOCAB_INCLUDED
 #include "tensor.h"
 #include "intrinsic.h"
 
@@ -66,26 +363,41 @@ __aicore__ inline bool filtered(float temp, int k, float p) {
 
 #if defined(__DAV_VEC__)
 namespace pto {
-// Track the earliest maximum in each register lane, then minimize its global ID.
-template <class Scores, class Result>
+// Track the earliest maximum of scores (or base + prod when AddProd=true) per lane, minimizing global ID on ties.
+template <bool AddProd, class Scores, class Prod, class Result>
 __tf__ PTO_INTERNAL OP_NAME(TROWARGMAX) OP_TYPE(reduce)
-void firstMaxVF(typename Result::TileDType __out__ result, typename Scores::TileDType __in__ scores,
-                int width, int base) {
+void firstMaxImplVF(typename Result::TileDType __out__ result, typename Scores::TileDType __in__ scores,
+                    typename Prod::TileDType __in__ prod_arg, int width, int base) {
     auto values = (__ubuf__ float*)__cce_get_tile_ptr(scores);
+    auto pv = (__ubuf__ float*)__cce_get_tile_ptr(prod_arg);
     auto out = (__ubuf__ uint32_t*)__cce_get_tile_ptr(result);
     __VEC_SCOPE__ {
         auto all = pset_b32(PAT_ALL);
         auto one = pset_b32(PAT_VL1);
         vector_f32 best, peak, level;
         vector_s32 ids, winner, first;
-        vlds(best, values, 0, NORM);
+        if constexpr (AddProd) {
+            vector_f32 b0, p0;
+            vlds(b0, values, 0, NORM);
+            vlds(p0, pv, 0, NORM);
+            vadd(best, b0, p0, all, MODE_ZEROING);
+        } else {
+            vlds(best, values, 0, NORM);
+        }
         vci(ids, 0, INC_ORDER);
         vci(winner, 0, INC_ORDER);
         const uint16_t chunks = static_cast<uint16_t>((width + 63) / 64);
         for (uint16_t j = 1; j < chunks; ++j) {
             vector_f32 current;
             MaskReg active, improved;
-            vlds(current, values, j * 64, NORM);
+            if constexpr (AddProd) {
+                vector_f32 bj, pj;
+                vlds(bj, values, j * 64, NORM);
+                vlds(pj, pv, j * 64, NORM);
+                vadd(current, bj, pj, all, MODE_ZEROING);
+            } else {
+                vlds(current, values, j * 64, NORM);
+            }
             vadds(ids, ids, 64, all, MODE_ZEROING);
             vcmps_lt(active, ids, width, all);
             vcmp_gt(improved, current, best, active);
@@ -101,6 +413,12 @@ void firstMaxVF(typename Result::TileDType __out__ result, typename Scores::Tile
         vsts((vector_u32&)peak, out, 0, ONEPT_B32, one);
         vsts((vector_u32&)first, out, 1, ONEPT_B32, one);
     }
+}
+
+template <class Scores, class Result>
+__aicore__ inline void firstMaxVF(typename Result::TileDType result, typename Scores::TileDType scores,
+                                  int width, int base) {
+    firstMaxImplVF<false, Scores, Scores, Result>(result, scores, scores, width, base);
 }
 
 // Each live lane adds the eight 32-element reductions of one complete block.
@@ -199,28 +517,14 @@ void firstGroupVF(typename Index::TileDType __out__ result, typename Prefix::Til
 } // namespace pto
 
 namespace {
-// SYNCALL drains the local pipes. Order device stores before signaling the other AIVs.
+// Fine-grained AIV FFTS barrier with DDR ordering (no pipe_barrier(PIPE_ALL) stall).
 __aicore__ inline void sync_vec() {
-    dsb(DSB_DDR);
-    SYNCALL<SyncCoreType::AIVOnly>();
+    mega_sync::aiv_barrier_ddr<pto::SYNC_AIV_ONLY_ALL>();
 }
 
-template <class T>
-__aicore__ inline __gm__ T* peer_address(__gm__ T* local, int64_t handle, int peer) {
-    auto ctx = reinterpret_cast<__gm__ int64_t*>(handle);
-    int self = static_cast<int>(ctx[0]);
-    return local + (ctx[2 + peer] - ctx[2 + self]) / static_cast<int64_t>(sizeof(T));
-}
-
-__aicore__ inline void loaded() {
-    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-}
-
-__aicore__ inline void computed() {
-    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-}
+using mega_sync::peer_address;
+using mega_sync::loaded;
+using mega_sync::computed;
 
 __aicore__ inline void scalar_ready() {
     set_flag(PIPE_V, PIPE_S, EVENT_ID0);
@@ -354,4 +658,5 @@ __aicore__ inline int choose_token(Row<SAMPLE_TILE>& weights, int start, float t
 }
 
 } // namespace
+#endif
 #endif

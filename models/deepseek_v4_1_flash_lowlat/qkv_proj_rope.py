@@ -22,7 +22,7 @@ import pypto.language as pl
 import torch
 
 from .config import FLASH as M
-from .config import LOCAL_H, T_PAD, WINDOW_CACHE_BYTES
+from .config import HAS_OUTER_CALENDAR_HASH, LOCAL_H, T_PAD, WINDOW_CACHE_BYTES
 from models.deepseek_v4_1_flash_lowlat.gemm import (
     MX_K_TILE,
     MX_M_TILE,
@@ -881,6 +881,8 @@ def projection_window_test(
     query: pl.Out[pl.Tensor[[T_PAD, LOCAL_H * HEAD_DIM], pl.BF16]],
     kv: pl.Out[pl.Tensor[[T_PAD, HEAD_DIM], pl.BF16]],
 ):
+    if HAS_OUTER_CALENDAR_HASH:
+        pl.system.set_outer_calendar_hash(0)
     payload, scales = qkv_quant(hidden, T_PAD)
     _, codes = qkv_proj_rope(
         payload, scales, wa, sa, norm, wb, sb, wkv, skv, cos, sin, latent, query, kv, T_PAD, gamma, slots, cache,

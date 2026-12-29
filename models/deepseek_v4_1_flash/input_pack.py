@@ -124,7 +124,7 @@ def prepare_window_writers(
     slots: pl.Tensor, encoder_count: pl.Scalar[pl.INT32], replay_count: pl.Scalar[pl.INT32],
     cache_rows: pl.Scalar[pl.INDEX], writers: pl.Tensor,
 ):
-    """Resolve flat, stage-major slots into one write map per stage for all Reuse layers."""
+    """Resolve flat, stage-major slots into one write map per stage shared across layers."""
     stages = pl.tensor.dim(writers, 0)
     rows = pl.tensor.dim(writers, 1)
     owners = pl.create_tensor([stages, cache_rows], dtype=pl.INT32)
@@ -143,6 +143,29 @@ def prepare_window_writers(
     with pl.spmd(lanes, name_hint="window_writers"):
         resolved = _window_writers(last, targets)
     return resolved
+
+
+@pl.jit.inline(auto_scope=False)
+def prefill_validation_bucket(
+    rows: pl.Scalar[pl.INDEX], queries: pl.Scalar[pl.INT32], tokens: pl.Scalar[pl.INT32],
+    history_slots: pl.Tensor, main_slots: pl.Tensor,
+):
+    """Key standalone attention by local padding, live rows and KV staging work."""
+    bucket = pl.cast(rows, pl.UINT64)
+    bucket = bucket * 1315423911 + pl.cast(queries, pl.UINT64)
+    bucket = bucket * 1315423911 + pl.cast(tokens, pl.UINT64)
+    bucket = bucket * 1315423911 + pl.cast(pl.tensor.dim(history_slots, 0), pl.UINT64)
+    return bucket * 1315423911 + pl.cast(pl.tensor.dim(main_slots, 0), pl.UINT64)
+
+
+@pl.jit.inline(auto_scope=False)
+def standalone_window_writers(slots: pl.Tensor[[T_DYN], pl.INT64], active: pl.Scalar[pl.INT32], cache: pl.Tensor):
+    """Resolve the single CP1 stage against its physical window cache."""
+    cache_rows = pl.tensor.dim(cache, 0) * pl.tensor.dim(cache, 1)
+    writers = pl.create_tensor([1, pl.tensor.dim(slots, 0)], dtype=pl.INT32)
+    if active > 0:
+        _writers = prepare_window_writers(slots, active, active, cache_rows, writers)
+    return writers[0]
 
 
 @pl.jit.incore(level=pl.Level.AIV)

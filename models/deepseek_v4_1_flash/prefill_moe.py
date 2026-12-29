@@ -57,7 +57,7 @@ from gate import (
     GATE_LARGE_BIG_CAPACITY, GATE_SPLITK_CLUSTERS, GATE_SPLITK_EXPERTS,
     GATE_SPLITK_LARGE_M_TILE, GATE_SPLITK_WIDE_M_TILE, mega_gate, prepare_routing_bias,
 )
-from utils import materialize_kernel_source
+from kernel_source import materialize_kernel_source
 from hc import (
     MHC_INCLUDES, MHC_SOURCE, build_stacked_hc_specs, golden_hc_norm, golden_mega_mhc, mega_mhc_moe,
 )
@@ -373,6 +373,7 @@ def l2_prefill_megamoe(
 ):
     correction_bias.bind_dynamic(0, BIAS_DYN)
     num_active = pl.read(num_tokens, [ep_rank])
+    pl.system.set_outer_calendar_hash(pl.cast(pl.tensor.dim(correction_bias, 0), pl.INT64) * 1315423911 + num_active)
     prefill_moe(
         previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
         hc_ffn_fn, hc_ffn_scale, hc_ffn_base, norm_weight,
