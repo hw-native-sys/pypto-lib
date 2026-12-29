@@ -251,6 +251,11 @@ def test_timing_requires_identical_work_and_counts_all_intervals():
         "ttft_ms": 2000, "first_to_second_ms": 2000, "after_second_ms_per_token": 2000,
         "request_ms": 9000, "start_to_last_ms": 11000,
     }
+    bounded = dict(after, kv_conversion="bounded")
+    for control in (before, dict(before, kv_conversion="0")):
+        with pytest.raises(ValueError, match="KV conversion"):
+            compare([control, bounded])
+    assert compare([dict(before, kv_conversion="bounded"), bounded]) == report
     invalid = dict(after, checkpoint="d" * 64)
     with pytest.raises(ValueError, match="checkpoint"):
         compare([before, invalid])

@@ -45,6 +45,8 @@ def compare(runs):
         for field in ("checkpoint", "sha256", "kv_bytes", "versions", "allow_requantize"):
             if run[field] != first[field]:
                 raise ValueError(f"Cannot compare different {field}")
+        if run.get("kv_conversion") != first.get("kv_conversion"):
+            raise ValueError("Cannot compare different KV conversion policies")
         if run["mode"] != "capture" or not run["sha256"]:
             raise ValueError("Expected a pinned capture run")
         previous = run["init_seconds"]
