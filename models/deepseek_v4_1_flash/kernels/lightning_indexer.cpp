@@ -6795,16 +6795,72 @@ constexpr uint32_t kBlockSizeBits = 3;
 constexpr uint32_t kMaxTokens = 16384;
 constexpr uint32_t kMaxBlocks = 2048;
 constexpr uint32_t kIndexWidth = 512;
-// Adjacent rows belong to different AIVs. Publish only the four bytes owned
-// by this worker; scalar GM stores can write back a stale shared cache line.
-__aicore__ inline void publish_count(__gm__ int32_t* dst, int32_t value) {
-    __ubuf__ int32_t count[64];
-    fill_count(count, value);
-    asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    copy_ub_to_gm(dst, count, 1, 1, 0);
-    asc_sync_notify(PIPE_MTE3, PIPE_V, EVENT_ID0);
-    asc_sync_wait(PIPE_MTE3, PIPE_V, EVENT_ID0);
+
+// Reduce internal 16K spans. Every lane is valid and the newest block is in a later span.
+// Clamp real +Inf before using it as the NaN sentinel, then restore NaNs in groups of 64.
+__simd_vf__ inline void candidate_full_span(
+    __ubuf__ bfloat16_t* dst, __ubuf__ bfloat16_t* src, __ubuf__ float* scratch
+) {
+    const auto full = pset_b32(PAT_ALL);
+    uint32_t reduced_count = 8;
+    const auto reduced = plt_b32(reduced_count, POST_UPDATE);
+    vector_float value, maximum, positive_inf, quiet_nan;
+    vector_bfloat16_t rounded, packed;
+    vector_bool not_nan, block_has_nan;
+    vdup(positive_inf, __builtin_inff(), full, MODE_ZEROING);
+    vdup(quiet_nan, __builtin_nanf(""), full, MODE_ZEROING);
+    for (uint16_t chunk = 0; chunk < kMaxTokens / 64; ++chunk) {
+        vlds(rounded, src, chunk * 64, UNPK_B16);
+        vcvt(value, rounded, full, PART_EVEN);
+        vcmp_eq(not_nan, value, value, full);
+        vmins(value, value, 3.3895313892515355e38f, full, MODE_ZEROING);
+        vsel(value, value, positive_inf, not_nan);
+        vcgmax(maximum, value, full);
+        vsts(maximum, scratch, chunk * 8, NORM_B32, reduced);
+    }
+    mem_bar(VST_VLD);
+    for (uint16_t i = 0; i < kMaxBlocks / 64; ++i) {
+        vlds(maximum, scratch, i * 64, NORM);
+        vcmp_eq(block_has_nan, maximum, positive_inf, full);
+        vsel(maximum, quiet_nan, maximum, block_has_nan);
+        vcvt(packed, maximum, full, ROUND_R, RS_DISABLE, PART_EVEN);
+        vsts(packed, dst, i * 64, PK_B32, full);
+    }
+}
+
+// Publish disjoint groups of 64 counts, including empty rows. The logits pipeline
+// can then run across row boundaries without a V -> MTE3 -> V round trip per row.
+__simd_vf__ inline void candidate_counts(__ubuf__ uint32_t* lengths, uint32_t max_len) {
+    const auto full = pset_b32(PAT_ALL);
+    vector_uint32_t values, limit;
+    vector_bool shorter;
+    vlds(values, lengths, 0, NORM);
+    vdup(limit, max_len, full, MODE_ZEROING);
+    vcmps_lt(shorter, values, max_len, full);
+    vsel(values, values, limit, shorter);
+    vadds(values, values, kBlockSize - 1, full, MODE_ZEROING);
+    vshrs(values, values, kBlockSizeBits, full, MODE_ZEROING);
+    vsts(values, lengths, 0, NORM_B32, full);
+}
+
+__aicore__ inline void publish_counts(
+    __gm__ uint32_t* lengths, __gm__ uint32_t* counts, uint32_t active, uint32_t max_len,
+    uint32_t worker, uint32_t workers
+) {
+    constexpr uint32_t kRows = 64;
+    __ubuf__ uint32_t buf[kRows];
+    for (uint32_t row = worker * kRows; row < active; row += workers * kRows) {
+        const uint32_t n = min(kRows, active - row);
+        copy_gm_to_ub(buf, lengths + row, 1, n, 0);
+        asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        candidate_counts(buf, max_len);
+        asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        copy_ub_to_gm(counts + row, buf, 1, n, 0);
+        asc_sync_notify(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+        asc_sync_wait(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+    }
 }
 
 // Reduce BF16 scores in groups of eight and force the newest valid block into TopK.
@@ -6817,6 +6873,8 @@ __aicore__ inline __attribute__((always_inline)) void candidate_block_max(__gm__
     auto output = reinterpret_cast<__gm__ Tensor*>(args[2]);
     const uint32_t max_len = static_cast<uint32_t>(scores->shapes[1]);
     const uint32_t workers = get_block_num(args);
+
+    publish_counts(data<uint32_t>(args, 1), data<uint32_t>(args, 3), active, max_len, get_block_idx(args), workers);
     // Pipeline 16K-token chunks. Each 44 KiB stage owns its input, reduction scratch and output
     // until MTE3 finishes the write, so other stages can load and reduce without a pipe barrier.
     constexpr uint32_t kStages = 4;
@@ -6828,7 +6886,6 @@ __aicore__ inline __attribute__((always_inline)) void candidate_block_max(__gm__
     for (uint32_t row = get_block_idx(args); row < active; row += workers) {
         const uint32_t raw_len = data<uint32_t>(args, 1)[row];
         const uint32_t valid_len = raw_len < max_len ? raw_len : max_len;
-        publish_count(data<int32_t>(args, 3) + row, (valid_len + kBlockSize - 1) >> kBlockSizeBits);
         const uint32_t last_block = valid_len == 0 ? 0 : (valid_len - 1) >> kBlockSizeBits;
         for (uint32_t token_begin = 0; token_begin < valid_len; token_begin += kMaxTokens) {
             const uint32_t tokens = valid_len - token_begin < kMaxTokens ? valid_len - token_begin : kMaxTokens;
@@ -6839,7 +6896,10 @@ __aicore__ inline __attribute__((always_inline)) void candidate_block_max(__gm__
                           1, tokens, 0);
             asc_sync_notify(PIPE_MTE2, PIPE_V, event);
             asc_sync_wait(PIPE_MTE2, PIPE_V, event);
-            block_max_8(packed[stage], logits[stage], maxima[stage], tokens, block_begin, last_block);
+            if (valid_len - token_begin > kMaxTokens)
+                candidate_full_span(packed[stage], logits[stage], maxima[stage]);
+            else
+                block_max_8(packed[stage], logits[stage], maxima[stage], tokens, block_begin, last_block);
             asc_sync_notify(PIPE_V, PIPE_MTE3, event);
             asc_sync_wait(PIPE_V, PIPE_MTE3, event);
             copy_ub_to_gm(data<bfloat16_t>(args, 2) + row * output->strides[0] + block_begin,
