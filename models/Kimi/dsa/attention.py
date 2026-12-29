@@ -16,9 +16,9 @@ from typing import NamedTuple
 import torch
 import torch.nn.functional as F
 
-from models.Kimi.dsa.cache import Cache, Step, gather_pages, write, zigzag
+from models.Kimi.dsa.cache import Cache, Step, gather_pages, zigzag
 from models.Kimi.dsa.config import (
-    AUX, CACHE_BYTES, DIM, HEADS, INDEX, KV_RANK, LOCAL, PAGE, Q_RANK, TOP_K, TP, WIDTH,
+    AUX, CACHE_BYTES, DIM, HEADS, INDEX, KV_RANK, LOCAL, MAX_PROMPT, PAGE, Q_RANK, TOP_K, TP, WIDTH,
 )
 
 BF = torch.bfloat16
@@ -71,28 +71,32 @@ def _latent(latent, aux):
 
 def select(q, qs, scores, cache: Cache, step: Step):
     """Return logical key positions per query, applying the causal right alignment."""
-    result, _ = torch.ops.cann_ops_transformer.quant_lightning_indexer(
-        query=q.view(FP8).contiguous(), key=cache.keys.view(FP8),
-        weights=(scores * (DIM ** -0.5)).contiguous(),
-        query_dequant_scale=qs.view(torch.float8_e8m0fnu),
-        key_dequant_scale=cache.scales.view(step.pages, PAGE, 1, DIM // 64, 2).view(torch.float8_e8m0fnu),
-        topk=TOP_K, quant_mode=3, cu_seqlens_q=step.indexer, seqused_k=step.lengths,
-        block_table=step.table, metadata=step.metadata, layout_q="TND", layout_k="PA_BBND",
-        mask_mode=3, cmp_ratio=1, return_value=0,
-    )
-    return result.view(step.tokens, 1, TOP_K).int()
+
+    def run(rows, table, lengths, ends, metadata):
+        result, _ = torch.ops.cann_ops_transformer.quant_lightning_indexer(
+            query=q[rows].view(FP8).contiguous(), key=cache.keys.view(FP8),
+            weights=(scores[rows] * (DIM ** -0.5)).contiguous(),
+            query_dequant_scale=qs[rows].view(torch.float8_e8m0fnu),
+            key_dequant_scale=cache.scales.view(step.pages, PAGE, 1, DIM // 64, 2).view(torch.float8_e8m0fnu),
+            topk=TOP_K, quant_mode=3, cu_seqlens_q=ends, seqused_k=lengths,
+            block_table=table, metadata=metadata, layout_q="TND", layout_k="PA_BBND",
+            mask_mode=3, cmp_ratio=1, return_value=0,
+        )
+        return result.view(-1, 1, TOP_K).int()
+
+    if not step.index_parts:
+        return run(slice(None), step.table, step.lengths, step.indexer, step.metadata)
+    half = step.tokens // 2
+    first = run(slice(0, half), step.table[:1], step.lengths[:1], step.indexer[:2], step.index_parts[0])
+    last = run(slice(half, None), step.table[1:], step.lengths[1:], step.indexer[:2], step.index_parts[1])
+    return torch.cat((first, last))
 
 
 def sparse_attention(query, cache: Cache, indices, step: Step):
     import torch_npu
 
-    heads = query.size(1)
-    # The 950 CANN 9.3 sparse kernel accepts 8 or 128 heads but rejects
-    # unpadded groups of 6 and 96. Remove the extra lanes before V.
-    padded = 8 if heads == LOCAL else 128
-    query = F.pad(query, (0, 0, 0, padded - heads))
     kv = cache.kv.view(FP8)
-    result = torch_npu.npu_kv_quant_sparse_flash_attention(
+    return torch_npu.npu_kv_quant_sparse_flash_attention(
         query=query.contiguous(), key=kv, value=kv, sparse_indices=indices.contiguous(),
         scale_value=(DIM + AUX) ** -0.5, key_quant_mode=2, value_quant_mode=2,
         quant_scale_repo_mode=1, tile_size=128, rope_head_dim=AUX,
@@ -100,7 +104,6 @@ def sparse_attention(query, cache: Cache, indices, step: Step):
         block_table=step.table, sparse_block_size=1, layout_query="TND", layout_kv="PA_BSND",
         sparse_mode=3, attention_mode=2,
     )
-    return result[:, :heads, :].contiguous()
 
 
 class DSA:
@@ -142,15 +145,25 @@ class DSA:
             library = Path(os.getenv("PYPTO_PROG_BUILD_DIR", root / "build_output")) / "Kimi/dsa.so"
         self.lib = ct.CDLL(str(library))
         self.lib.run_gate.restype = None
+        self.lib.run_pack.restype = None
+        self.lib.run_sfa.restype = None
 
     def _check(self, x, step, cache, prefill):
-        if not prefill and len(step.slots) != step.tokens:
-            raise ValueError("Decode metadata must provide one address per token")
+        if not prefill:
+            _validate(step.slots, (step.tokens,), torch.int64)
         rows = step.tokens // TP if prefill else step.tokens
         _validate(x, (rows, WIDTH), BF)
-        if prefill and step.tokens % TP:
-            raise ValueError("CP2 Prefill requires complete TP16 blocks")
-        for t in (*step[:6], x, *cache):
+        if prefill:
+            if step.tokens % TP or not 0 < step.tokens <= MAX_PROMPT // 2:
+                raise ValueError("CP2 Prefill requires complete TP16 blocks")
+            blocks = (2 * step.tokens + PAGE - 1) // PAGE
+            if step.pages != blocks + 1 or step.slots.numel() not in (0, 2 * step.tokens):
+                raise ValueError("Expected a single CP2 prompt from prefill_step")
+            _validate(step.table, (2, blocks), torch.int32)
+            _validate(step.lengths, (2,), torch.int32)
+            _validate(step.cumulative, (2,), torch.int32)
+            _validate(step.indexer, (3,), torch.int32)
+        for t in (*step[:6], *step.index_parts, x, *cache):
             if t.device != self.pair.device:
                 raise ValueError("All inputs must be on the local 950")
         pages = cache.kv.size(0)
@@ -158,6 +171,34 @@ class DSA:
             raise ValueError("Resident cache is too small")
         for t, cols, dtype in zip(cache, (CACHE_BYTES, DIM, DIM // 32), (FP8, torch.uint8, torch.uint8), strict=True):
             _validate(t, (pages, PAGE, 1, cols), dtype)
+
+    def _prefill_sfa(self, query, pages, indices, step):
+        # The temporary CP pages contain the full prompt in logical key order.
+        # Persistent Decode pages can use an arbitrary block table.
+        _validate(query, (step.tokens, LOCAL, KV_RANK + AUX), BF)
+        _validate(indices, (step.tokens, 1, TOP_K), torch.int32)
+        _validate(pages.kv.view(FP8), (step.pages, PAGE, 1, CACHE_BYTES), FP8)
+        stream = torch.npu.current_stream(self.pair.device)
+        if stream != self.pair.stream:
+            raise ValueError("Prefill attention must run on the transport stream")
+        out = query.new_empty((step.tokens, LOCAL, KV_RANK))
+        tensors = (query, pages.kv, indices, step.table, step.cumulative, step.lengths, out)
+        pointers = (ct.c_void_p(t.data_ptr()) for t in tensors)
+        grid = min(self.pair.cubes, self.pair.vectors // 2, step.tokens)
+        scale = ct.c_float((DIM + AUX) ** -0.5)
+        self.lib.run_sfa(ct.c_void_p(stream.npu_stream), *pointers, step.tokens, scale, grid)
+        return out
+
+    def _write_decode(self, cache, slots, kv, aux, keys, scales):
+        # Keep aux as a view into the BF16 KVA projection. The kernel reads its original row stride.
+        stream = torch.npu.current_stream(self.pair.device)
+        if stream != self.pair.stream or aux.stride() != (KV_RANK + AUX, 1):
+            raise ValueError("Expected the KVA split view on the transport stream")
+        inputs = (kv.contiguous(), aux, keys.contiguous(), scales.contiguous(), slots)
+        pointers = (ct.c_void_p(t.data_ptr()) for t in (*inputs, *cache))
+        grid = min(self.pair.vectors, len(slots))
+        capacity = ct.c_uint64(cache.kv.size(0) * PAGE)
+        self.lib.run_pack(ct.c_void_p(stream.npu_stream), *pointers, len(slots), capacity, grid)
 
     def _output(self, full, values):
         gate = full @ self.gate
@@ -179,20 +220,25 @@ class DSA:
         p, w = self.pair, self.weights
         hidden = p.gather(x, TP)
         norm, _ = torch_npu.npu_rms_norm(hidden @ self.qa, w.q_gamma, 1.0e-6)
+        # Both query projections consume the same zigzag rows. KV and scores
+        # still use contiguous hidden rows in the original CP order.
+        norm = zigzag(p, norm)
         query = (norm @ self.local_qb).view(-1, LOCAL, DIM + AUX)
         kv, aux = (hidden @ self.kva).split([KV_RANK, AUX], dim=1)
         kv, _ = torch_npu.npu_rms_norm(kv, w.kv_gamma, 1.0e-6)
         q, qs, scores, keys, scales = _index(hidden, norm, w, self.rotate, self.scores)
         pages = gather_pages(p, step, (_latent(kv, aux), keys, scales), cache)
-        # Exchange the narrow query before absorbing K. CP2 sends one half
-        # to the peer and keeps the other half on its original rank.
-        content, extra = zigzag(p, query).split([DIM, AUX], dim=-1)
-        absorbed = (content.transpose(0, 1) @ self.k[self.lanes]).transpose(0, 1)
+        content, extra = query.split([DIM, AUX], dim=-1)
+        absorbed = torch_npu.npu_transpose_batchmatmul(
+            content.contiguous(), self.k[self.lanes], perm_x1=(1, 0, 2), perm_x2=(0, 1, 2), perm_y=(1, 0, 2),
+        ).view(-1, LOCAL, KV_RANK)
         combined = torch.cat((absorbed, extra), dim=-1)
-        indices = select(zigzag(p, q), zigzag(p, qs), zigzag(p, scores), pages, step)
-        latent = sparse_attention(combined, pages, indices, step)
-        value = (latent.transpose(0, 1) @ self.v[self.lanes]).transpose(0, 1).contiguous()
-        return self._output(hidden, zigzag(p, value, inverse=True).flatten(1))
+        indices = select(q, qs, zigzag(p, scores), pages, step)
+        latent = self._prefill_sfa(combined, pages, indices, step)
+        value = torch_npu.npu_transpose_batchmatmul(
+            latent, self.v[self.lanes], perm_x1=(1, 0, 2), perm_x2=(0, 1, 2), perm_y=(1, 0, 2),
+        ).view(-1, LOCAL * DIM)
+        return self._output(hidden, zigzag(p, value, inverse=True))
 
     def decode(self, x, step: Step, cache: Cache):
         """DSpark Verify processes 96 heads on the owner before the TP16 transpose."""
@@ -208,7 +254,7 @@ class DSA:
         kv, aux = (x @ self.kva).split([KV_RANK, AUX], dim=1)
         kv, _ = torch_npu.npu_rms_norm(kv, w.kv_gamma, 1.0e-6)
         q, qs, scores, keys, scales = _index(x, norm, w, self.rotate, self.scores)
-        write(cache, step.slots, (_latent(kv, aux), keys, scales))
+        self._write_decode(cache, step.slots, kv, aux, keys, scales)
         indices = select(q, qs, scores, cache, step)
         latent = sparse_attention(combined, cache, indices, step)
         packed = torch_npu.npu_transpose_batchmatmul(

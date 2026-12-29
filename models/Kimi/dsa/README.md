@@ -16,14 +16,21 @@ The indexer maintains separate key and scale pages.
 
 * `DSA.prefill` handles one prompt with two nonempty equal CP shards.
   It gathers TP16 input, exchanges the three paged fields and maps
-  contiguous quarter sequences [0, 1] and [2, 3] to zigzag pairs
-  [0, 3] and [1, 2]. Six attention heads are padded to eight for
-  sparse attention. The inverse permutation restores token order.
+  contiguous quarters [0, 1] and [2, 3] to zigzag pairs [0, 3] and
+  [1, 2] with a two-way transpose. The two query projections share
+  the exchanged normalized rows. KV stays in prompt order. Rank 0
+  indexes the outer quarters separately for prompts of 16384 tokens
+  or more. The CCE attention kernel handles all six local heads.
+  It reads the temporary prompt pages in their original contiguous
+  order after page zero. The inverse transpose restores token order.
+  Always use `prefill_step` for these two equal segments. Its optional
+  `index_parts` field holds the per-quarter Indexer metadata.
 * `DSA.decode` processes eight positions per live request. It performs
   projections and cache writes on the request owner with 96 heads.
-  Pad to 128 for the CANN 9.3 sparse operator and remove padding before
-  the value projection. Transpose the packed value shards across the
-  folded TP16 group.
+  One CCE launch quantizes the normalized KV rows, packs their auxiliary
+  channels and descales, and writes the KV, Indexer key and scale pages
+  at the same slots. Sparse attention keeps all 96 heads without padding.
+  The value projection packs the shards for transpose across the folded TP16 group.
   The gate input uses a separate TP16 AllGather. The CCE gate rounds
   sigmoid to BF16 before multiplication. The output projection in both
   phases ends with a TP16 ReduceScatter.
@@ -37,8 +44,13 @@ The indexer maintains separate key and scale pages.
   onto one endpoint. It cannot validate independent weights for all
   remote head shards or full TP16 latency.
 
-Build with the same environment as the Kimi TP entry. Make the CANN
-Python package `cann_ops_transformer` available for the quantized
+Build with the same environment as the Kimi TP entry. The Prefill CCE
+kernel specializes the KV read stage in the CANN 9.3 arch35 QSFA
+template. It requires the operator headers under
+`$ASCEND_HOME_PATH/opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc`.
+The tested version is weekly-20261223.01. Rebuild `dsa.so` and validate
+after changing the SDK because the template is internal to CANN.
+Make the CANN Python package `cann_ops_transformer` available for the quantized
 Lightning Indexer and its metadata operator. Use torch_npu with the
 950 KV quantized sparse attention and transpose batch matmul operators.
 For separate worktrees, include both checkout roots in `PYTHONPATH`
@@ -51,9 +63,17 @@ export TASK_QUEUE_ENABLE=0
 python -m models.Kimi.dsa.validate --device "$TASK_DEVICE"
 ```
 
-The validation uses a constructed 2304-token context with exactly
-2048 positive-scoring positions. It checks the selected set, a complete
-128-token CP prompt, the resident pages, and one subsequent Verify.
-The latter two cases use a dense causal Torch reference on the short
-context. The reference dequantizes the paged KV bytes and independently
-checks their values and auxiliary channels.
+The validation checks the CP2 permutation and its inverse on distinct
+token rows. It compares six-head Prefill to padded CANN attention with
+shuffled sparse IDs, causal tails and a partially filled last page on a
+2080-token prompt. A constructed 2304-token context checks selection
+with exactly 2048 positive-scoring positions. It compares all three Decode cache
+fields byte for byte against the Torch packing and scatter operations,
+including zero groups and reversed pages in a 32-request batch.
+A dense reference checks a complete 128-token CP prompt and the
+resident pages. Eight-token Verify calls
+start at positions 128, 124 and 0 on the same page table. These cover
+a new page, a page crossing and an empty prefix with stale cache rows.
+The dense causal Torch reference dequantizes the paged KV bytes and
+independently checks their values and auxiliary channels. It rounds the
+descaled latent values to BF16 before QK and PV, as the 950 SFA does.

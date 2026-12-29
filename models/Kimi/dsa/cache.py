@@ -30,6 +30,7 @@ class Step(NamedTuple):
     metadata: torch.Tensor
     pages: int
     tokens: int
+    index_parts: tuple[torch.Tensor, ...] = ()
 
 
 def allocate(device, pages):
@@ -43,17 +44,21 @@ def allocate(device, pages):
     return Cache(storage(CACHE_BYTES).view(torch.float8_e4m3fn), storage(DIM), storage(DIM // 32))
 
 
+def _index_metadata(indexer, sizes):
+    return torch.ops.cann_ops_transformer.quant_lightning_indexer_metadata(
+        num_heads_q=INDEX, num_heads_k=1, head_dim=DIM, topk=TOP_K, quant_mode=3,
+        cu_seqlens_q=indexer, seqused_k=sizes, batch_size=len(sizes),
+        max_seqlen_q=-1, max_seqlen_k=-1, layout_q="TND", layout_k="PA_BBND", mask_mode=3, cmp_ratio=1,
+    )
+
+
 def _step(table, lengths, cumulative, slots, pages, tokens, device):
     import cann_ops_transformer.ops  # noqa: F401
 
     ends = torch.tensor(cumulative, device=device, dtype=torch.int32)
     indexer = torch.tensor([0, *cumulative], device=device, dtype=torch.int32)
     sizes = torch.tensor(lengths, device=device, dtype=torch.int32)
-    meta = torch.ops.cann_ops_transformer.quant_lightning_indexer_metadata(
-        num_heads_q=INDEX, num_heads_k=1, head_dim=DIM, topk=TOP_K, quant_mode=3,
-        cu_seqlens_q=indexer, seqused_k=sizes, batch_size=len(lengths),
-        max_seqlen_q=-1, max_seqlen_k=-1, layout_q="TND", layout_k="PA_BBND", mask_mode=3, cmp_ratio=1,
-    )
+    meta = _index_metadata(indexer, sizes)
     return Step(table.to(device), sizes, ends, indexer, slots.to(device), meta, pages, tokens)
 
 
@@ -93,7 +98,13 @@ def prefill_step(device, rank, rows, *, owner=True):
     fragment = total // 4
     lengths = [(rank + 1) * fragment, (4 - rank) * fragment]
     slots = torch.arange(PAGE, PAGE + (total if owner else 0), dtype=torch.int64)
-    return _step(table, lengths, [fragment, total // 2], slots, blocks + 1, total // 2, device)
+    step = _step(table, lengths, [fragment, total // 2], slots, blocks + 1, total // 2, device)
+    # Rank 0 pairs the shortest and longest prefixes. Index the quarters
+    # independently once each has enough queries to fill a separate launch.
+    if rank == 0 and fragment >= 2 * TOP_K:
+        parts = tuple(_index_metadata(step.indexer[:2], n) for n in step.lengths.split(1))
+        return step._replace(index_parts=parts)
+    return step
 
 
 def write(cache, slots, values):
@@ -125,9 +136,13 @@ def gather_pages(pair, step, values, resident):
 
 def zigzag(pair, data, *, inverse=False):
     """Exchange segments 1 and 3, mapping [0,1] [2,3] to [0,3] [1,2]."""
-    first, last = data.chunk(2, dim=0)
-    if pair.rank == 0:
-        return torch.cat((first, pair.exchange(last)), dim=0)
-    if inverse:
-        return torch.cat((last, pair.exchange(first)), dim=0)
-    return torch.cat((pair.exchange(last), first), dim=0)
+    # Rank 1 reverses its two quarters before sending or after receiving.
+    # The transpose on rank 0 already has the desired order in both directions.
+    if pair.rank == 1 and not inverse:
+        first, last = data.chunk(2)
+        data = torch.cat((last, first))
+    result = pair.transpose(data.view(2, len(data) // 2, -1), 2).view_as(data)
+    if pair.rank == 1 and inverse:
+        first, last = result.chunk(2)
+        result = torch.cat((last, first))
+    return result

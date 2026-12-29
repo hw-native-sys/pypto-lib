@@ -16,9 +16,11 @@ import torch
 import torch.nn.functional as F
 
 from golden import validate_golden
-from models.Kimi.dsa.attention import BF, DSA, FP8, Weights, select
-from models.Kimi.dsa.cache import allocate, decode_step, prefill_step
-from models.Kimi.dsa.config import AUX, DIM, HEADS, INDEX, KV_RANK, LOCAL, PAGE, Q_RANK, STEPS, TOP_K, TP, WIDTH
+from models.Kimi.dsa.attention import BF, DSA, FP8, Weights, _latent, select, sparse_attention
+from models.Kimi.dsa.cache import allocate, decode_step, prefill_step, write, zigzag
+from models.Kimi.dsa.config import (
+    AUX, DIM, HEADS, INDEX, KV_RANK, LOCAL, MAX_REQUESTS, PAGE, Q_RANK, STEPS, TOP_K, TP, WIDTH,
+)
 from models.Kimi.tp.transport import run_pair
 
 
@@ -54,6 +56,62 @@ def _index_check(p):
     validate_golden({"topk": result}, {"topk": truth}, atol=0, rtol=0)
 
 
+def _prefill_check(layer):
+    # Use distinct rows for both halves and exercise a partially filled last page.
+    p = layer.pair
+    rows = TOP_K // (2 * TP) + 1
+    step = prefill_step(p.device, p.rank, rows)
+    tokens = step.tokens
+    order = torch.arange(2 * tokens, dtype=torch.int32).view(-1, 1).expand(-1, INDEX).contiguous()
+    local = order.chunk(2)[p.rank].to(p.device)
+    quarters = order.chunk(4)
+    target = torch.cat((quarters[p.rank], quarters[3 - p.rank]))
+    p.barrier()
+    moved = zigzag(p, local)
+    restored = zigzag(p, moved, inverse=True)
+    p.check()
+    validate_golden({"zigzag": moved.cpu()}, {"zigzag": target}, atol=0, rtol=0)
+    validate_golden({"restored": restored}, {"restored": local}, atol=0, rtol=0)
+
+    gen = torch.Generator().manual_seed(410)
+    pages = allocate(p.device, step.pages)
+    latent = torch.randn(2 * tokens, KV_RANK, generator=gen).bfloat16().to(p.device)
+    aux = torch.randn(2 * tokens, AUX, generator=gen).bfloat16().to(p.device)
+    pages.kv.view(torch.uint8).flatten(0, 2)[PAGE:PAGE + 2 * tokens].copy_(_latent(latent, aux))
+    query = torch.randn(tokens, LOCAL, KV_RANK + AUX, generator=gen).bfloat16().to(p.device)
+    # Randomize key order on both sides of the causal Top-K boundary.
+    indices = torch.full((tokens, 1, TOP_K), -1, dtype=torch.int32)
+    for i, pos in enumerate(target[:, 0].tolist()):
+        n = min(pos + 1, TOP_K)
+        indices[i, 0, :n] = torch.randperm(pos + 1, generator=gen)[:n]
+    ids = indices.to(p.device)
+    padded = F.pad(query, (0, 0, 0, 8 - LOCAL))
+    expected = sparse_attention(padded, pages, ids, step)[:, :LOCAL].contiguous()
+    actual = layer._prefill_sfa(query, pages, ids, step)
+    validate_golden({"prefill_sfa": actual}, {"prefill_sfa": expected}, atol=0, rtol=0)
+
+
+def _pack_check(layer):
+    # Cross reversed physical pages with more rows than vector workers.
+    device = layer.pair.device
+    requests = MAX_REQUESTS
+    table = torch.arange(2 * requests, 0, -1, dtype=torch.int32).view(requests, 2)
+    step = decode_step(device, [PAGE + 1 + i % STEPS for i in range(requests)], table)
+    gen = torch.Generator().manual_seed(406)
+    kva = torch.randn(step.tokens, KV_RANK + AUX, generator=gen).bfloat16()
+    kva[0, :KV_RANK] = 0
+    kva[1, :128] = 1.0e-32
+    kv, aux = kva.to(device).split([KV_RANK, AUX], dim=1)
+    keys = torch.randint(256, (step.tokens, DIM), dtype=torch.uint8, generator=gen).to(device)
+    scales = torch.randint(256, (step.tokens, DIM // 32), dtype=torch.uint8, generator=gen).to(device)
+    expected = allocate(device, step.pages)
+    actual = allocate(device, step.pages)
+    write(expected, step.slots, (_latent(kv, aux), keys, scales))
+    layer._write_decode(actual, step.slots, kv, aux, keys, scales)
+    for name, a, b in zip(actual._fields, actual, expected, strict=True):
+        validate_golden({name: a.view(torch.uint8)}, {name: b.view(torch.uint8)}, atol=0, rtol=0)
+
+
 def _gather(shards, rank):
     return torch.cat([*shards, *([shards[1 - rank]] * (TP - 2))])
 
@@ -79,6 +137,8 @@ def _values(x, w, fields, heads, start):
     # The short correctness case sees fewer than 2048 tokens. The sparse
     # softmax then has precisely the dense causal support on the used pages.
     kv, aux = fields
+    # The 950 SFA kernel casts descaled KV to the BF16 query dtype before QK and PV.
+    kv = kv.bfloat16().float()
     query = _linear(_norm(_linear(x, w.qa), w.q_gamma), w.qb[:heads * (DIM + AUX)])
     no_rope, extra = query.view(len(x), heads, DIM + AUX).split([DIM, AUX], -1)
     k, v = w.kvb.view(HEADS, 2 * DIM, KV_RANK)[:heads].chunk(2, dim=1)
@@ -115,12 +175,13 @@ def _run(p):
     w = example_weights()
     layer = DSA(p, w)
     _index_check(p)
+    _prefill_check(layer)
+    _pack_check(layer)
     gen = torch.Generator().manual_seed(6891)
     prompt = torch.randn((2, 4, WIDTH), generator=gen).bfloat16()
-    tokens = torch.randn((2, STEPS, WIDTH), generator=gen).bfloat16()
     pref = prefill_step(p.device, p.rank, 4)
-    step = decode_step(p.device, [PAGE + STEPS])
-    cache = allocate(p.device, step.pages)
+    table = torch.tensor([[1, 2]], dtype=torch.int32)
+    cache = allocate(p.device, 1 + table.numel())
     p.barrier()
     y = layer.prefill(prompt[p.rank].to(p.device), pref, cache)
     p.check()
@@ -130,10 +191,18 @@ def _run(p):
     partials = [_out(_values(a, w, fields, LOCAL, r * len(a)), a, w) for r, a in enumerate(full)]
     target = _scatter(partials, p.rank)
     _verify(y, target, "prefill")
+    # Shorten the live prefix between calls. Stale rows must stay invisible.
+    for start, label in ((PAGE, "verify"), (PAGE - STEPS // 2, "cross_page"), (0, "short")):
+        tokens = torch.randn((2, STEPS, WIDTH), generator=gen).bfloat16()
+        step = decode_step(p.device, [start + STEPS], table)
+        _verify_decode(p, layer, w, tokens, cache, step, start, label)
+
+
+def _verify_decode(p, layer, w, tokens, cache, step, start, label):
     p.barrier()
     y = layer.decode(tokens[p.rank].to(p.device), step, cache)
     p.check()
-    fields = _cache_fields(cache, _linear(tokens[p.rank], w.kva), PAGE)
+    fields = _cache_fields(cache, _linear(tokens[p.rank], w.kva), start)
     values = []
     for rank in range(2):
         if rank != p.rank:
@@ -142,10 +211,10 @@ def _run(p):
             kv = _norm(raw[:, :KV_RANK], w.kv_gamma).float().view(STEPS, -1, 128)
             scale = kv.abs().amax(-1, keepdim=True).clamp_min(1.0e-8) / 448
             kv = ((kv / scale).clamp(-448, 448).to(FP8).float() * scale).flatten(1)
-            history = torch.cat((fields[0][:PAGE], kv)), torch.cat((fields[1][:PAGE], raw[:, KV_RANK:].float()))
+            history = torch.cat((fields[0][:start], kv)), torch.cat((fields[1][:start], raw[:, KV_RANK:].float()))
         else:
             history = fields
-        value = _values(tokens[rank], w, history, HEADS, PAGE)
+        value = _values(tokens[rank], w, history, HEADS, start)
         values.append(value.view(STEPS, TP, -1).transpose(0, 1))
     partials = []
     for rank in range(2):
@@ -153,7 +222,7 @@ def _run(p):
         recv[rank] = values[rank][rank]
         recv[1 - rank] = values[1 - rank][rank]
         partials.append(_out(recv.flatten(0, 1), _gather(tokens, rank), w))
-    _verify(y, _scatter(partials, p.rank), "verify")
+    _verify(y, _scatter(partials, p.rank), label)
 
 
 def _verify(actual, expected, label):
