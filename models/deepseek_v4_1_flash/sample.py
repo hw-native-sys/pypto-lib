@@ -17,6 +17,7 @@ import sys
 
 import pypto.language as pl
 
+import config as model_config
 from config import DECODE_BATCH, DECODE_MAX_TOKENS, DECODE_SEQ, DSPARK_QUERY_WIDTH
 from config import FLASH as M
 
@@ -31,6 +32,8 @@ def _parse_int_argv(name, default=None):
 
 
 # model config
+# Shared callers with a different model configuration keep real verification.
+SYNTHETIC_K5 = getattr(model_config, "DSPARK_SYNTHETIC_K5", False)
 VOCAB = M.vocab_size
 SAMPLED_IDS_PAD = 8
 
@@ -948,7 +951,6 @@ def fused_sampling_aiv(
     selected_draft_lp: pl.InOut[pl.Tensor],
     verify_enabled: pl.constexpr,
     control_stride: pl.constexpr,
-    synthetic_k5: pl.constexpr = False,
 ):
     block = pl.tile.get_block_idx()
     rows = pl.tensor.dim(logits, 0)
@@ -1315,7 +1317,7 @@ def fused_sampling_aiv(
                 outside_mass = pl.cast(pl.simt.bitcast(outside_bits, pl.UINT32), pl.INT64)
                 q_total = pl.simt.bitcast(pl.simt.load(q_out, (row, COMPACT_TOPK - 1), l1cache="uncache"), pl.UINT32)
                 zq = pl.cast(q_total, pl.INT64) + outside_mass
-                if synthetic_k5:
+                if SYNTHETIC_K5:
                     # Benchmark only. Two guaranteed drafts plus a 51% third draft.
                     draft_offset = row % control_stride
                     accept = draft_offset < 2
@@ -1643,7 +1645,6 @@ def dspark_rejection_sample(
     sampled_ids: pl.Out[pl.Tensor[[COMPACT_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
     *,
     lm_head_logits: pl.constexpr,
-    synthetic_k5: pl.constexpr = False,
 ):
     """Produce raw target decisions; decode_accept owns prefix and cache commit."""
     read_rows = pl.create_tensor([COMPACT_ROWS], dtype=pl.INT32)
@@ -1671,7 +1672,7 @@ def dspark_rejection_sample(
     with pl.spmd(workers, name_hint="fused_sampling"):
         p_cdf, q_cdf, logprobs, selected, accepted, selected_draft_lp = fused_sampling_aiv(
             topk_values, temperatures, top_ps, local, aligned, identity, local, outside,
-            seeds, positions, is_verify, p_cdf, q_cdf, logprobs, selected, accepted, selected_draft_lp, True, DECODE_SEQ, synthetic_k5,
+            seeds, positions, is_verify, p_cdf, q_cdf, logprobs, selected, accepted, selected_draft_lp, True, DECODE_SEQ,
         )
     lookup_tiles = (COMPACT_ROWS + COMPACT_LOOKUP_THREADS - 1) // COMPACT_LOOKUP_THREADS
     with pl.spmd(pl.min(lookup_tiles, workers), name_hint="sample_lookup"):

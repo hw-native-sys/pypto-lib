@@ -26,7 +26,6 @@ from config import (
     C2A_STORAGE_ROWS,
     COMPRESSED_POOL_UNIT_ROWS,
     DECODE_SEQ,
-    DSPARK_SYNTHETIC_K5,
     DSPARK_DRAFT_LAYERS,
     DSPARK_QUERY_WIDTH,
     EP_SIZE,
@@ -281,7 +280,7 @@ def dspark_sample_target(
         sampling_seeds, local_sampling_positions, mtp_token_ids_pool,
         mtp_logprobs_index_pool, mtp_logprobs_pool, target_sampled_ids,
         # LM head expansion and zero padding both leave the low two bytes clear.
-        lm_head_logits=True, synthetic_k5=DSPARK_SYNTHETIC_K5,
+        lm_head_logits=True,
     )
 
 
