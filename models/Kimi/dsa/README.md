@@ -44,11 +44,24 @@ The indexer maintains separate key and scale pages.
   existing CPU block table for a persistent batch. Page zero is
   reserved. Live Verify destinations must not overlap. The caller
   controls speculative positions by supplying the updated lengths.
-  Prepare metadata outside the layer for every new batch.
+  Prepare metadata outside the layer for every new batch. A shorter
+  block table can reuse a larger resident allocation. All three cache
+  tensors must still cover the same physical pages.
 * Load the same CP head partition on both ranks, including its local
   gate and output projection. The pair folds the other TP streams
   onto one endpoint. It cannot validate independent weights for all
   remote head shards or full TP16 latency.
+
+## Decode compatibility
+
+The rounding boundaries follow the quantized Decode Prolog in
+[the Kimi K3.1 CANN recipe](https://github.com/hicann/cann-recipes-infer/blob/6884deab91ffffed341f5af67a5c2dd0d1106eec/models/kimi_k3_1/models/modeling_kimi_k3.py#L3931-L4020).
+Replacing separate matrix multiplies and BF16 KV normalization can
+change Indexer selections, cache bytes and downstream expert routing.
+Regenerate Decode reference outputs when switching implementations.
+Prefill still rounds normalized KV to BF16 before packing.
+
+## Build and validation
 
 Build with the same environment as the Kimi TP entry. The Prefill CCE
 kernel specializes the KV read stage in the CANN 9.3 arch35 QSFA
@@ -59,6 +72,11 @@ after changing the SDK because the template is internal to CANN.
 Make the CANN Python package `cann_ops_transformer` available for the quantized
 Lightning Indexer and its metadata operator. Use torch_npu with the
 950 KV quantized sparse attention and transpose batch matmul operators.
+For long prompts or large Verify batches, pass a sufficient byte
+capacity to `run_pair` for the TP16 gather. With BF16 inputs, reserve
+at least `max(prefill_rows, requests * STEPS) * WIDTH * 2 * (TP - 1)`,
+where `prefill_rows` counts local rows before the gather. The default
+32 MiB window is too small for 32 requests or a 102400-token prompt.
 For separate worktrees, include both checkout roots in `PYTHONPATH`
 and export a shared absolute `PYPTO_PROG_BUILD_DIR`.
 
@@ -82,9 +100,10 @@ inputs the check allows one FP32 ULP at the RMS root. All 656 bytes
 of a KV row must match the same root. The Indexer fields and unused
 rows still require exact matches.
 A dense reference checks a complete 128-token CP prompt and the
-resident pages. Eight-token Verify calls
-start at positions 128, 124 and 0 on the same page table. These cover
-a new page, a page crossing and an empty prefix with stale cache rows.
+resident pages. Eight-token Verify calls start at positions 128, 124
+and 0 on the same resident allocation. These cover a new page, a page
+crossing and an empty prefix with stale cache rows. The final call
+uses just the first page of the original table.
 The dense causal Torch reference dequantizes the paged KV bytes and
 independently checks their values and auxiliary channels. It rounds the
 descaled latent values to BF16 before QK and PV, as the 950 SFA does.

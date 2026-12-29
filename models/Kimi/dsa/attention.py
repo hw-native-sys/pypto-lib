@@ -77,7 +77,7 @@ def select(q, qs, scores, cache: Cache, step: Step):
             query=q[rows].view(FP8).contiguous(), key=cache.keys.view(FP8),
             weights=(scores[rows] * (DIM ** -0.5)).contiguous(),
             query_dequant_scale=qs[rows].view(torch.float8_e8m0fnu),
-            key_dequant_scale=cache.scales.view(step.pages, PAGE, 1, DIM // 64, 2).view(torch.float8_e8m0fnu),
+            key_dequant_scale=cache.scales.unflatten(-1, (DIM // 64, 2)).view(torch.float8_e8m0fnu),
             topk=TOP_K, quant_mode=3, cu_seqlens_q=ends, seqused_k=lengths,
             block_table=table, metadata=metadata, layout_q="TND", layout_k="PA_BBND",
             mask_mode=3, cmp_ratio=1, return_value=0,

@@ -44,7 +44,8 @@ def _index_check(p):
     # The expected set crosses page boundaries and excludes both ends.
     length = TOP_K + 256
     step = decode_step(p.device, [length])
-    cache = allocate(p.device, step.pages)
+    # The resident cache can outlive the page table for the current batch.
+    cache = allocate(p.device, step.pages + 1)
     codes = torch.tensor([-1.0, 1.0]).to(FP8).view(torch.uint8).tolist()
     cache.keys.fill_(codes[0])
     cache.keys.flatten(0, 2)[PAGE + 100:PAGE + 100 + TOP_K].fill_(codes[1])
@@ -247,10 +248,11 @@ def _run(p):
     partials = [_out(_values(a, w, fields, LOCAL, r * len(a)), a, w) for r, a in enumerate(full)]
     target = _scatter(partials, p.rank)
     _verify(y, target, "prefill")
-    # Shorten the live prefix between calls. Stale rows must stay invisible.
+    # Shrink the live prefix and then its page table without reallocating the cache.
     for start, label in ((PAGE, "verify"), (PAGE - STEPS // 2, "cross_page"), (0, "short")):
         tokens = torch.randn((2, STEPS, WIDTH), generator=gen).bfloat16()
-        step = decode_step(p.device, [start + STEPS], table)
+        active = table[:, :1] if start == 0 else table
+        step = decode_step(p.device, [start + STEPS], active)
         _verify_decode(p, layer, w, tokens, cache, step, start, label)
 
 
