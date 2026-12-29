@@ -247,5 +247,15 @@ __aicore__ inline void dense(Data x, Data xs, Data weight, Data ws, __gm__ BF *y
     else
         Project<K, N, false, MX>::run(x, xs, weight, ws, y, rows, {});
 }
+
+// Each FIX tile contributes one rounded BF16 value to a disjoint slice
+// of the shared result. All K accumulation stays in FP32 on Cube.
+template <int K, int N, bool MX = true>
+__aicore__ inline void add_projection(Data x, Data xs, Data weight, Data ws, __gm__ BF *out, int rows) {
+    set_atomic_bf16();
+    set_atomic_add();
+    dense<K, N, MX>(x, xs, weight, ws, out, rows);
+    set_atomic_none();
+}
 #endif
 } // namespace kimi_moe

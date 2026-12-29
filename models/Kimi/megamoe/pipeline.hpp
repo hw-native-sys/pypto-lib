@@ -14,6 +14,7 @@ namespace kimi_moe {
 // GMM1 hands its Gate/Up pair to AIV1 through UB. GMM2 AIV1s own both exchanges.
 constexpr int PipelineRows = Ranks == 2 ? 64 : Ranks == 4 ? 128 : 144;
 constexpr int DownWorkers = 11;
+constexpr int PrefetchRows = 320;
 constexpr int FFN = 3072;
 constexpr int TileCols = 128;
 constexpr int RowsPerTile = Panel<TileCols>::TileM;
@@ -33,7 +34,7 @@ constexpr int WordsPerLine = kimi_pair::Line / sizeof(uint32_t);
 constexpr int ProgressWords = ProgressLines * WordsPerLine;
 static_assert(MaxTiles <= (WordsPerLine - 2) * ProgressLines);
 static_assert(ProgressWords <= 4 * Histogram);
-static_assert(RingElements >= LocalRows * (Latent + Width));
+static_assert(2 * RingElements >= MaxLocalRows * (Latent + Latent / 32));
 // The one-tile FIX lag cannot hold up the next input or output slot.
 static_assert(RingSlots >= 2 && DownPanels >= DownWorkers);
 
@@ -203,7 +204,7 @@ __aicore__ inline void pipeline_experts(__gm__ uint64_t *ctx, Data x, Data xs, D
         expert_tiles<true>(x, xs, gate, gs, q, qs, scratch, counts, ready, core, producers, split);
 #ifdef __DAV_VEC__
         // The next input is packed already. Reuse the retired EP dispatch area until the next gather.
-        if (Shared && Ranks == 8 && next == LocalRows) {
+        if (Shared && Ranks == 8 && next >= PrefetchRows) {
             auto packet = reinterpret_cast<Data>(out + tokens * Width);
             int lane = 2 * core + get_subblockid();
             exchange<false, true>(ctx, packet, rank, next, lane, 2 * producers, 0, head, head);

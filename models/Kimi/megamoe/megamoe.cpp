@@ -12,7 +12,7 @@
 
 namespace kimi_moe {
 __aicore__ inline int block_rows(int remaining, int limit) {
-    return remaining > limit ? LocalRows : remaining;
+    return remaining > limit ? (Ranks == 8 ? limit : LocalRows) : remaining;
 }
 } // namespace kimi_moe
 
@@ -30,6 +30,10 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_megamoe(
     using namespace kimi_moe;
     constexpr int D = Latent, FF = FFN;
     constexpr int FirstGather = 160;
+    constexpr int PacketRow = (Ranks - 1) * (Top * 4 + Packet);
+    constexpr int GatherRow = TP * (Width + Width / 32);
+    static_assert(Ranks != 8 || 128 * GatherRow <= PrefetchRows * PacketRow);
+    int stride = Ranks == 8 ? limit : LocalRows;
     int core = get_block_idx(), cores = get_block_num();
 #ifdef __DAV_VEC__
     int lane = 2 * core + get_subblockid();
@@ -40,13 +44,15 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_megamoe(
         int next = block_rows(length - begin - tokens, limit);
         int slots = tokens * Top;
         int all = TP * tokens;
-        // Move the first part of the shared projection ahead of the
-        // second gather while keeping each part rich in independent rows.
-        int head = tokens >= 256 ? (Ranks == 8 && tokens >= 320 ? FirstGather : 128) : 0;
+        // A prefetched TP slice must fit the previous block's dispatch area.
+        // Use the common stride to choose the same slice at both ends of a short tail.
+        int head = tokens >= 256 ? 128 : 0;
+        if constexpr (Ranks == 8) {
+            if (tokens >= PrefetchRows && stride * PacketRow >= FirstGather * GatherRow)
+                head = FirstGather;
+        }
         bool projected = Ranks == 8 && begin;
-        bool prefetched = projected && tokens == LocalRows && cores > 1;
-        constexpr int PrefixBytes = FirstGather * TP * (Width + Width / 32);
-        static_assert(Ranks != 8 || PrefixBytes <= (Ranks - 1) * LocalRows * (Top * 4 + Packet));
+        bool prefetched = projected && tokens >= PrefetchRows && cores > 1;
         static_assert(TP * (2 * Shard) + D <= TP * Width);
         // All shared gate/up output rows precede this disjoint latent
         // slice. Dispatch consumes it before the shared down projection.
@@ -55,15 +61,11 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_megamoe(
         auto gathered = shared_window(ctx, rank, tokens);
 
         // Use the output slice as MX scratch until the TP reduction.
-        // The previous up projection and this block's dispatch packet
-        // are disjoint. Both are consumed before the first GMM.
         auto input = reinterpret_cast<Data>(out);
         auto hidden = reinterpret_cast<Data>(latent);
         auto q = reinterpret_cast<Data>(intermediate);
-        auto previous = intermediate + tokens * D;
         static_assert(D * 2 >= D + D / 32);
         static_assert(TP * Shard * 33 / 32 <= D * 2);
-        static_assert(D + Width <= Ranks * 16 * (FF * 2));
 
         // Share the grid on short inputs. Split it between both projections on larger ones.
         bool overlap = tokens >= PipelineRows && cores > 1;
@@ -84,7 +86,7 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_megamoe(
             if (router)
                 logits(x, router, scores, tokens, length);
 #else
-            pack_input(x, input, tokens, lane, workers);
+            pack_input<4>(x, input, tokens, lane, workers);
             if (gather_early) {
                 rendezvous(ctx, rank, Stage::Acquire);
                 exchange<false>(ctx, input, rank, tokens, lane, workers, 0, head ? head : tokens, head);
@@ -95,7 +97,8 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_megamoe(
         }
 #ifdef __DAV_CUBE__
         if (begin) {
-            dense<D, Width>(expanded, expanded + LocalRows * D, latent_up, us, previous, LocalRows);
+            // The preceding block is full. Finish its delta during this TP gather.
+            add_projection<D, Width>(expanded, expanded + stride * D, latent_up, us, out - stride * Width, stride);
         }
         if (!projected)
             dense<Width, D>(input, input + tokens * Width, latent_down, ds, latent_input, tokens);
@@ -106,7 +109,7 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_megamoe(
         if (!gather_early) {
             rendezvous(ctx, rank, Stage::Acquire);
             if (prefetched)
-                exchange<false>(ctx, input, rank, tokens, lane, workers, head, tokens - head, head);
+                exchange<false>(ctx, input, rank, tokens, lane, workers, head, tokens - head, head, true);
             else
                 exchange<false>(ctx, input, rank, tokens, lane, workers, 0, head ? head : tokens, head);
             rendezvous(ctx, rank, Stage::Dispatch);
@@ -135,20 +138,27 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_megamoe(
         dense<Width, Shard * 2>(gathered + issued * Width, gathered + all * Width + issued * (Width / 32),
                                 shared_gate, gs, shared + issued * (2 * Shard), all - issued);
 #else
-        // A single gather already acquired both window regions and left the second epoch free.
+        // A split gather may have used the second notification. Acquire a
+        // new epoch before dispatch so a lagging peer cannot miss the suffix.
         dispatch(ctx, latent_input, q, q + tokens * D, ids + begin * Top, rank, slots, !head);
         converge();
         reorder(ctx, q, q + tokens * D, ids + begin * Top, expanded, factors, origin,
                 histograms, counts, rank, slots);
+        pipe_barrier(PIPE_ALL);
+#endif
+        // The previous barrier published the first TP slice. Its activation
+        // can run during the second Gate/Up projection.
+        if (!activation_rows || activation_rows > issued)
+            barrier();
+#ifdef __DAV_VEC__
+        quantize<Shard, true, true>(shared, hidden, hidden + all * Shard,
+                                   activation_rows ? activation_rows : all, lane, workers);
 #endif
         barrier();
 #ifdef __DAV_VEC__
         if (overlap)
             reset_progress(histograms, lane, workers);
-        quantize<Shard, true, true>(shared, hidden, hidden + all * Shard,
-                                   activation_rows ? activation_rows : all, lane, workers);
 #endif
-        barrier();
         // Start the shared down projection on the first 128 local rows
         // while Vector activates the rest of the shared rows.
         int offset = activation_rows * Shard;
@@ -170,16 +180,10 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_megamoe(
                             partial + activation_rows * Width, all - activation_rows);
 #else
         // The gather slab is free after the last shared gate/up read.
-        // During the down projection the current, next and previous
-        // output slices have independent lifetimes.
         rendezvous(ctx, rank, Stage::Acquire);
         if (next) {
-            pack_input(x + (begin + tokens) * Width, reinterpret_cast<Data>(out + tokens * Width),
+            pack_input<4>(x + (begin + tokens) * Width, reinterpret_cast<Data>(out + tokens * Width),
                        next, lane, workers);
-            pipe_barrier(PIPE_ALL);
-        }
-        if (begin) {
-            merge(previous, out - LocalRows * Width, LocalRows, lane, workers);
             pipe_barrier(PIPE_ALL);
         }
 #endif
@@ -263,17 +267,10 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_megamoe(
         fold_norm(ctx, prob + begin * Top, gamma, expanded, rank, tokens, eps, lane, workers);
 #endif
         barrier();
-        // Earlier blocks finish their up projection during the next
-        // gather and merge during its shared down projection.
-        if (!next) {
 #ifdef __DAV_CUBE__
-            dense<D, Width>(expanded, expanded + tokens * D, latent_up, us, shared, tokens);
+        if (!next)
+            add_projection<D, Width>(expanded, expanded + tokens * D, latent_up, us, out, tokens);
 #endif
-            barrier();
-#ifdef __DAV_VEC__
-            merge(shared, out, tokens, lane, workers);
-#endif
-        }
         begin += tokens;
     }
     pipe_barrier(PIPE_ALL);
@@ -282,9 +279,10 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_megamoe(
 // BF16 elements for the largest live scratch layout, including a short final block.
 extern "C" int megamoe_workspace(int length, int cores, int limit) {
     using namespace kimi_moe;
+    int stride = Ranks == 8 ? limit : LocalRows;
     int elements = 0;
     for (int begin = 0; begin < length;) {
-        int rows = length - begin > limit ? LocalRows : length - begin;
+        int rows = length - begin > limit ? stride : length - begin;
         begin += rows;
         int size = rows >= PipelineRows && cores > 1 ? RingElements : Ranks * rows * Top * 2 * FFN;
         if (size > elements)
