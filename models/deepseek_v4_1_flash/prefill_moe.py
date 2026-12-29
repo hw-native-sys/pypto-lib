@@ -373,6 +373,7 @@ def l2_prefill_megamoe(
 ):
     correction_bias.bind_dynamic(0, BIAS_DYN)
     num_active = pl.read(num_tokens, [ep_rank])
+    pl.system.set_outer_calendar_hash(pl.cast(pl.tensor.dim(correction_bias, 0), pl.INT64) * 1315423911 + num_active)
     prefill_moe(
         previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
         hc_ffn_fn, hc_ffn_scale, hc_ffn_base, norm_weight,
