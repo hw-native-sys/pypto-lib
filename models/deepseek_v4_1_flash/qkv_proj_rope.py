@@ -21,7 +21,7 @@ import torch
 
 from prefill_cp_allgather import prefill_cp_gather_rows
 from rope_tables import rope_row_ids
-from config import CP_SIZE, COMPRESSED_CACHE_BYTES, DECODE_MAX_TOKENS, FLASH as M, T_DYN, WINDOW_CACHE_BYTES
+from config import CP_SIZE, COMPRESSED_CACHE_BYTES, FLASH as M, T_DYN, WINDOW_CACHE_BYTES
 from gemm import (
     MX_M_TILE, MX_K_TILE,
     golden_gemm_bf16_via_mxfp8_to_bf16_sequential, golden_mxfp8_linear_grouped_sum,
@@ -67,10 +67,6 @@ KV_N_TILE = 64
 KV_BALANCED_M_TILE = 96
 QKV_SCALE_TILE = MX_M_TILE * MX_K_TILE // 32
 PROJ_M_TILE = 80
-PROJ_WIDE_M_TILE = 128
-_DECODE_Q_ROWS_M80 = (DECODE_MAX_TOKENS + PROJ_M_TILE - 1) // PROJ_M_TILE * PROJ_M_TILE
-_DECODE_Q_ROWS_M128 = (DECODE_MAX_TOKENS + PROJ_WIDE_M_TILE - 1) // PROJ_WIDE_M_TILE * PROJ_WIDE_M_TILE
-DECODE_Q_M_TILE = PROJ_WIDE_M_TILE if _DECODE_Q_ROWS_M128 <= _DECODE_Q_ROWS_M80 else PROJ_M_TILE
 NATIVE_VALIDATION_WORKERS = 32
 Q_NORM_FOLD = 1024
 Q_NORM_SCALE_GROUP_TILE = ((Q_LORA // 64 + 7) // 8) * 8
@@ -2124,13 +2120,13 @@ def _qb_proj_wave(
                     sb0: pl.Tile[[K_TILE // 32, N_TILE], pl.FP8E8M0, pl.MemRef("qb_sb0"), pl.Mem.RightScale] = pl.tile.extract(
                         scale_b, 0, 0, [K_TILE // 32, N_TILE], target_memory=pl.Mem.RightScale,
                     )
+                    acc: pl.Tile[[M_TILE, N_TILE], pl.FP32, pl.MemRef("qb_acc", slots=2)[panel % 2], pl.Mem.Acc] = pl.matmul_mx(a_k0, sa_k0, b0, sb0)
                     b1: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("qb_b1"), pl.Mem.Right] = pl.tile.extract(
                         w, K_TILE, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right,
                     )
                     sb1: pl.Tile[[K_TILE // 32, N_TILE], pl.FP8E8M0, pl.MemRef("qb_sb1"), pl.Mem.RightScale] = pl.tile.extract(
                         scale_b, K_TILE // 32, 0, [K_TILE // 32, N_TILE], target_memory=pl.Mem.RightScale,
                     )
-                    acc: pl.Tile[[M_TILE, N_TILE], pl.FP32, pl.MemRef("qb_acc", slots=2)[panel % 2], pl.Mem.Acc] = pl.matmul_mx(a_k0, sa_k0, b0, sb0)
                     acc = pl.matmul_mx_acc(acc, a_k1, sa_k1, b1, sb1)
                     w4: pl.Tile[[2 * K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("qb_w", slots=4)[panel % 4], pl.Mem.Mat] = pl.load(
                         weight, [4 * (2 * K_TILE), col], [2 * K_TILE, N_TILE], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.DEFAULT,
@@ -2156,6 +2152,7 @@ def _qb_proj_wave(
                         sb0: pl.Tile[[K_TILE // 32, N_TILE], pl.FP8E8M0, pl.MemRef("qb_sb0"), pl.Mem.RightScale] = pl.tile.extract(
                             scale_b, (2 * pair + 0) * (K_TILE // 32), 0, [K_TILE // 32, N_TILE], target_memory=pl.Mem.RightScale,
                         )
+                        acc = pl.matmul_mx_acc(acc, a0, sa0, b0, sb0)
                         a1: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("qb_a2"), pl.Mem.Left] = pl.tile.extract(
                             activation, 0, (2 * pair + 1) * K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left,
                         )
@@ -2168,7 +2165,6 @@ def _qb_proj_wave(
                         sb1: pl.Tile[[K_TILE // 32, N_TILE], pl.FP8E8M0, pl.MemRef("qb_sb1"), pl.Mem.RightScale] = pl.tile.extract(
                             scale_b, (2 * pair + 1) * (K_TILE // 32), 0, [K_TILE // 32, N_TILE], target_memory=pl.Mem.RightScale,
                         )
-                        acc = pl.matmul_mx_acc(acc, a0, sa0, b0, sb0)
                         acc = pl.matmul_mx_acc(acc, a1, sa1, b1, sb1)
                         if panel + 1 < panels_per_wave:
                             if pair == 1:
