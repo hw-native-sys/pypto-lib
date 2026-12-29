@@ -39,8 +39,13 @@ The indexer maintains separate key and scale pages.
   heads per Cube. Four Vector cores gather the selected KV rows in
   Indexer order, including partial causal tiles. Both Cubes share
   three dequantized 128-row tiles in a temporary workspace.
-  The value projection packs the shards for transpose across the folded TP16 group.
-  The gate input uses a separate TP16 AllGather. The CCE gate rounds
+  Each layer uses a projection stream for two independent parts of
+  Decode. Q-B, key absorption and the Indexer input projections run
+  alongside the TP16 AllGather of the gate input. Cache writes and
+  selection wait for those projections. The value projection packs
+  the shards for the TP16 transpose, which runs alongside the gate
+  projection. All collectives stay on the transport stream. Both
+  branches rejoin it before their outputs are used. The CCE gate rounds
   sigmoid to BF16 before multiplication. The output projection in both
   phases ends with a TP16 ReduceScatter.
 * `decode_step` takes lengths including the new positions. Pass the
@@ -103,7 +108,10 @@ a zero group, per-row scales and BF16 auxiliary channels. The six-head
 Prefill check compares against padded CANN attention on a 2080-token
 prompt with shuffled sparse IDs, causal tails and a partial last page.
 A Decode check covers shuffled physical pages and every causal tail
-length in a 128-row tile. A constructed 2304-token context checks
+length in a 128-row tile. A nine-request Decode graph replays with a
+different input and then the original one. Both replays must exactly
+match eager outputs after clearing the cache.
+A constructed 2304-token context checks
 selection with exactly 2048 positive-scoring positions. Decode projections and
 Q-A normalization are compared with Torch at 8, 136 and 256 tokens.
 Two 32-request cases exercise reversed physical pages, zero groups,

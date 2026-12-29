@@ -114,6 +114,7 @@ class DSA:
         if not 0 <= shard < TP:
             raise ValueError("Invalid TP16 head shard")
         self.pair = pair
+        self.projections = torch.npu.Stream(device=pair.device)
         shapes = (
             (Q_RANK, WIDTH), (Q_RANK,), (HEADS * (DIM + AUX), Q_RANK), (KV_RANK + AUX, WIDTH),
             (KV_RANK,), (HEADS * 2 * DIM, KV_RANK), (INDEX * DIM, Q_RANK), (DIM, WIDTH), (INDEX, WIDTH),
@@ -243,7 +244,18 @@ class DSA:
         self.lib.run_pack_rms(ct.c_void_p(stream.npu_stream), *pointers, len(slots), capacity, grid)
 
     def _output(self, full, values):
-        gate = full @ self.gate
+        if values.ndim == 3:
+            # Decode packs one block per destination. Project the gate during the TP transpose.
+            self.projections.wait_stream(self.pair.stream)
+            try:
+                with torch.npu.stream(self.projections):
+                    gate = full @ self.gate
+                values = self.pair.transpose(values, TP)
+            finally:
+                self.pair.stream.wait_stream(self.projections)
+            gate.record_stream(self.pair.stream)
+        else:
+            gate = full @ self.gate
         gated = torch.empty_like(gate)
         size = gated.numel()
         grid = min(self.pair.vectors, (size + 8191) // 8192)
@@ -289,11 +301,21 @@ class DSA:
         self._check(x, step, cache, False)
         w = self.weights
         _, norm, kva = self._decode_front(x)
-        query = (norm @ self.qb).view(-1, HEADS, DIM + AUX)
-        content, extra = query.split([DIM, AUX], dim=-1)
-        absorbed = (content.transpose(0, 1) @ self.k).transpose(0, 1)
-        combined = torch.cat((absorbed, extra), dim=-1)
-        q, qs, scores, keys, scales = _index(x, norm, w, self.rotate, self.scores)
+        # Join even on transport errors before x and the Q-A rows can be reused.
+        self.projections.wait_stream(self.pair.stream)
+        try:
+            with torch.npu.stream(self.projections):
+                query = (norm @ self.qb).view(-1, HEADS, DIM + AUX)
+                content, extra = query.split([DIM, AUX], dim=-1)
+                absorbed = (content.transpose(0, 1) @ self.k).transpose(0, 1)
+                combined = torch.cat((absorbed, extra), dim=-1)
+                q, qs, scores, keys, scales = _index(x, norm, w, self.rotate, self.scores)
+            full = self.pair.gather(x, TP)
+        finally:
+            self.pair.stream.wait_stream(self.projections)
+        # Keep the projection buffers live through their consumers on the transport stream.
+        for tensor in (combined, q, qs, scores, keys, scales):
+            tensor.record_stream(self.pair.stream)
         self._write_decode(cache, step.slots, kva, keys, scales)
         indices = select(q, qs, scores, cache, step)
         latent = self._decode_sfa(combined, cache, indices, step)
@@ -301,6 +323,4 @@ class DSA:
             latent, self.v, bias=None, scale=None, perm_x1=(1, 0, 2), perm_x2=(0, 1, 2),
             perm_y=(1, 0, 2), batch_split_factor=TP,
         )
-        values = self.pair.transpose(packed.view(TP, step.tokens, LOCAL * DIM), TP)
-        full = self.pair.gather(x, TP)
-        return self._output(full, values)
+        return self._output(full, packed.view(TP, step.tokens, LOCAL * DIM))

@@ -269,6 +269,30 @@ def _out(value, x, w):
     return _linear(value * _linear(x, w.gate).float().sigmoid().bfloat16(), w.out)
 
 
+def _decode_replay_check(layer):
+    # Change the gate and Indexer inputs after capture, then replay the original batch.
+    p = layer.pair
+    step = decode_step(p.device, [STEPS] * 9)
+    cache = allocate(p.device, step.pages)
+    gen = torch.Generator().manual_seed(209 + p.rank)
+    a, b = torch.randn((2, step.tokens, WIDTH), generator=gen).bfloat16().to(p.device).unbind()
+    x = a.clone()
+    p.barrier()
+    first = layer.decode(a, step, cache)
+    second = layer.decode(b, step, cache)
+    p.check()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, stream=p.stream):
+        result = layer.decode(x, step, cache)
+    for signal, expected in ((b, second), (a, first)):
+        x.copy_(signal)
+        for field in cache:
+            field.view(torch.uint8).zero_()
+        graph.replay()
+        p.check()
+        validate_golden({"decode_replay": result}, {"decode_replay": expected}, atol=0, rtol=0)
+
+
 def _run(p):
     w = example_weights()
     layer = DSA(p, w)
@@ -276,6 +300,7 @@ def _run(p):
     _prefill_pack_check(p.device)
     _prefill_check(layer)
     _decode_sfa_check(layer)
+    _decode_replay_check(layer)
     _front_check(layer, w)
     _pack_check(layer, unit_energy=True)
     _pack_check(layer, unit_energy=False)
