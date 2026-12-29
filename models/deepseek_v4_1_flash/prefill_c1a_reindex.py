@@ -27,6 +27,7 @@ from prefill_indexer import (
 from flashmla import merge_prefill_indices, prefill_mla
 from input_pack import prefill_validation_bucket, standalone_window_writers
 from rope_tables import rope_row_ids
+from prefill_cp_allgather import REPLAY_MTE_ROWS
 from qkv_proj_rope import (
     KERNELS, NATIVE_CORES, prefill_projection_source,
     qa_kv_proj, prefill_q_norm, qb_proj, use_short_qb_tile,
@@ -540,6 +541,7 @@ def prefill_c1a_reindex_cp(
     prepare_candidates: pl.Scalar[pl.INT32],
     # CP communication and row restoration.
     cp_hidden_window: pld.DistributedTensor,
+    cp_short_window: pld.DistributedTensor[[REPLAY_MTE_ROWS, HEAD_DIM], pl.BF16],
     cp_hidden_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
     kv_restore_indices: pl.Tensor[[T_DYN], pl.INT32],
     cp_group_base: pl.Scalar[pl.INT32],
@@ -572,8 +574,8 @@ def prefill_c1a_reindex_cp(
     gathered = prefill_cp_window_kv(
         projected, q_token_count, q_capacity, wkv_norm, q_rope_cos, q_rope_sin,
         kv_write_slots, kv_token_count, history_slots, window_cache, kv_work,
-        cp_hidden_window, cp_hidden_arrived, cp_group_base, cp_rank, attention_epoch,
-        rope_positions=q_positions,
+        cp_hidden_window, cp_short_window, cp_hidden_arrived, cp_group_base, cp_rank, attention_epoch,
+        rope_positions=q_positions, replay=True,
     )
     window_ready[0] = gathered
 
@@ -675,6 +677,7 @@ def l2_prefill_c1a_reindex_cp(
     index_block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
     # CP communication and row restoration.
     cp_hidden_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, HEAD_DIM], pl.BF16],
+    cp_short_window: pld.DistributedTensor[[REPLAY_MTE_ROWS, HEAD_DIM], pl.BF16],
     cp_hidden_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
     kv_restore_indices: pl.Tensor[[T_DYN], pl.INT32],
     global_rank: pl.Scalar[pl.INT32],
@@ -737,7 +740,7 @@ def l2_prefill_c1a_reindex_cp(
         index_ks, index_ke, index_klen, q_pool_block_ids, q_tokenactive,
         kv_rope_cos, kv_rope_sin, kv_write_slots, kv_tokenactive, window_cache,
         index_kv, index_kv_sf, sparse_metadata, compact_lens, pl.const(1, pl.INT32),
-        cp_hidden_window, cp_hidden_arrived, kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
+        cp_hidden_window, cp_short_window, cp_hidden_arrived, kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
         output, q_topk_indices,
         mhc_payload=mhc_payload, mhc_scales=mhc_scales,
         pad_outputs=True,
@@ -812,9 +815,11 @@ def l3_prefill_c1a_reindex_cp(
     next_pre_mix: pl.Out[pl.Array[PREFILL_ATTN_RANKS, pl.Tensor[[LOCAL_T_DYN, HC_MULT, 1], pl.FP32]]],
     q_topk_indices: pl.Out[pl.Array[PREFILL_ATTN_RANKS, pl.Tensor[[LOCAL_T_DYN, INDEX_TOPK], pl.INT32]]],
 ):
+    cp_short_buffer = pld.alloc_window_buffer([REPLAY_MTE_ROWS, HEAD_DIM], dtype=pl.BF16)
     cp_hidden_buffer = pld.alloc_window_buffer([PREFILL_MAX_TOKENS, HEAD_DIM], dtype=pl.BF16)
     cp_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, 1], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
+        cp_short_window = pld.window(cp_short_buffer, [REPLAY_MTE_ROWS, HEAD_DIM], dtype=pl.BF16)
         cp_hidden_window = pld.window(cp_hidden_buffer, [PREFILL_MAX_TOKENS, HEAD_DIM], dtype=pl.BF16)
         cp_hidden_arrived = pld.window(cp_arrived_buffer, [CP_SIZE, 1], dtype=pl.INT32)
         rank_wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN] = wq_a_scale[rank]
@@ -838,7 +843,7 @@ def l3_prefill_c1a_reindex_cp(
             compressed_cache[rank],
             index_cache[rank], index_cache_scale[rank],
             index_block_table[rank],
-            cp_hidden_window, cp_hidden_arrived, kv_restore_indices[rank], rank, attention_epoch,
+            cp_hidden_window, cp_short_window, cp_hidden_arrived, kv_restore_indices[rank], rank, attention_epoch,
             window_cache[rank],
             kv_hidden[rank],
             output[rank], next_residual[rank], next_post_mix[rank], next_residual_mix[rank], next_pre_mix[rank],

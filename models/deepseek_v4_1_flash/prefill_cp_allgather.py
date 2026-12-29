@@ -25,6 +25,8 @@ HC_MULT = M.hc_mult
 HEAD_DIM = M.head_dim
 
 # Tiling.
+# A short Replay has at most 512 KiB in each BF16 KV segment.
+REPLAY_MTE_ROWS = 2 * CP_SIZE * ((512 * 1024) // (2 * HEAD_DIM))
 GATHER_ROW_TILE = 2 * STATE_CAPACITY
 CP_STATE_ROWS = CP_SIZE * GATHER_ROW_TILE
 CP_STATE_WIDTH = 4 * HEAD_DIM
@@ -51,19 +53,19 @@ def _cp_put_segments(
     if tail > 0:
         head_src = pl.tensor.view(local_hidden, [head, HEAD_DIM], offsets=[0, 0])
         head_dst = pl.tensor.view(input_window, [head, HEAD_DIM], offsets=[dst_head, 0])
-        pld.tile.put_async(
-            head_dst, peer, head_src, session,
+        session.set_config(
             cqe_policy=pld.UrmaCqePolicy.NoCqe, submit_mode=pld.AsyncSubmitMode.Defer,
         )
+        pld.tensor.put_async_event(head_dst, peer, head_src, session)
         last_src = src_tail
         last_dst = dst_tail
         last_rows = tail
     src = pl.tensor.view(local_hidden, [last_rows, HEAD_DIM], offsets=[last_src, 0])
     dst = pl.tensor.view(input_window, [last_rows, HEAD_DIM], offsets=[last_dst, 0])
-    _, event = pld.tile.put_async(
-        dst, peer, src, session,
+    session.set_config(
         cqe_policy=pld.UrmaCqePolicy.Final, submit_mode=pld.AsyncSubmitMode.DeferAndSubmit,
     )
+    _, event = pld.tensor.put_async_event(dst, peer, src, session)
     ok = pld.system.wait_event(event)
     return ok
 
@@ -77,18 +79,26 @@ def _cp_copy_segment(
     rows: pl.Scalar[pl.INDEX],
     worker: pl.Scalar[pl.INDEX],
     workers: pl.Scalar[pl.INDEX],
+    peer: pl.Scalar[pl.INT32],
+    remote: pl.constexpr,
 ):
-    """Distribute one local segment across the self-copy blocks."""
+    """Copy a live segment with MTE, including partial tiles."""
     tiles = (rows + GATHER_ROW_TILE - 1) // GATHER_ROW_TILE
     for tile in pl.range(worker, tiles, workers):
         offset = tile * GATHER_ROW_TILE
         if pl.tensor.dim(local_hidden, 0) >= GATHER_ROW_TILE and offset + GATHER_ROW_TILE <= rows:
             chunk = pl.load(local_hidden, [src + offset, 0], [GATHER_ROW_TILE, HEAD_DIM])
-            pl.store(chunk, [dst + offset, 0], input_window)
+            if remote:
+                pld.tile.remote_store(chunk, input_window, peer, [dst + offset, 0])
+            else:
+                pl.store(chunk, [dst + offset, 0], input_window)
         else:
             for row in pl.range(offset, rows):
                 value = pl.load(local_hidden, [src + row, 0], [1, HEAD_DIM])
-                pl.store(value, [dst + row, 0], input_window)
+                if remote:
+                    pld.tile.remote_store(value, input_window, peer, [dst + row, 0])
+                else:
+                    pl.store(value, [dst + row, 0], input_window)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -118,6 +128,7 @@ def prefill_cp_gather_rows(
     attention_epoch: pl.Scalar[pl.INT32],
     group_size: pl.constexpr,
     pooled: pl.constexpr,
+    mte: pl.constexpr,
 ):
     """Write the two CP chunks into their global slots. Release after the last local read."""
     width = pl.cast((num_tokens + 2 * group_size - 1) // (2 * group_size), pl.INDEX)
@@ -148,7 +159,18 @@ def prefill_cp_gather_rows(
             if job < remote:
                 peer = (cp_rank + 1 + job) % group_size
                 ready = head == 0
-                if not ready:
+                # The mirrored tail never exceeds the head. One block owns both writes to this peer.
+                if mte:
+                    first = pl.cast(0, pl.INDEX)
+                    step = pl.cast(1, pl.INDEX)
+                    _cp_copy_segment(
+                        local_hidden, input_window, first, dst_head, head, first, step, group_base + peer, True,
+                    )
+                    _cp_copy_segment(
+                        local_hidden, input_window, src_tail, dst_tail, tail, first, step, group_base + peer, True,
+                    )
+                    ready = pl.const(True, pl.BOOL)
+                elif not ready:
                     ready = _cp_put_segments(
                         local_hidden, input_window, group_base + peer, head, tail, src_tail, dst_head, dst_tail,
                     )
@@ -161,8 +183,12 @@ def prefill_cp_gather_rows(
                 local = pl.cast(job - remote, pl.INDEX)
                 _cp_copy_segment(
                     local_hidden, input_window, pl.cast(0, pl.INDEX), dst_head, head, local, local_workers,
+                    group_base + cp_rank, False,
                 )
-                _cp_copy_segment(local_hidden, input_window, src_tail, dst_tail, tail, local, local_workers)
+                _cp_copy_segment(
+                    local_hidden, input_window, src_tail, dst_tail, tail, local, local_workers,
+                    group_base + cp_rank, False,
+                )
                 if local == 0:
                     pld.system.notify(
                         input_arrived, peer=group_base + cp_rank, offsets=[cp_rank, 0],

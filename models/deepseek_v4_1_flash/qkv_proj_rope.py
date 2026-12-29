@@ -19,7 +19,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import torch
 
-from prefill_cp_allgather import prefill_cp_gather_rows, prefill_cp_release_rows
+from prefill_cp_allgather import REPLAY_MTE_ROWS, prefill_cp_gather_rows, prefill_cp_release_rows
 from rope_tables import rope_row_ids
 from config import CP_SIZE, COMPRESSED_CACHE_BYTES, FLASH as M, T_DYN, WINDOW_CACHE_BYTES
 from gemm import (
@@ -1196,28 +1196,17 @@ def prefill_q_norm(projected: pl.Tensor, weight: pl.Tensor, start: pl.Scalar[pl.
 
 
 @pl.jit.inline(auto_scope=False)
-def prefill_cp_window_kv(
-    projected: pl.Tensor, active: pl.Scalar[pl.INT32], capacity: pl.Scalar[pl.INDEX],
-    wkv_norm: pl.Tensor, local_rope_cos: pl.Tensor, local_rope_sin: pl.Tensor, kv_write_slots: pl.Tensor,
-    kv_active: pl.Scalar[pl.INT32], history_slots: pl.Tensor, window_cache: pl.Tensor, kv_work: pl.Tensor,
-    cp_window: pld.DistributedTensor, cp_arrived: pld.DistributedTensor,
-    group_base: pl.Scalar[pl.INT32], cp_rank: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32],
-    rope_positions: pl.Tensor,
+def _gather_window_kv(
+    local_kv: pl.Tensor, cp_window: pld.DistributedTensor, cp_arrived: pld.DistributedTensor,
+    group_base: pl.Scalar[pl.INT32], cp_rank: pl.Scalar[pl.INT32], kv_active: pl.Scalar[pl.INT32],
+    epoch: pl.Scalar[pl.INT32], history_rows: pl.Scalar[pl.INDEX], kv_work: pl.Tensor,
+    restored_kv: pl.Tensor, mte: pl.constexpr,
 ):
-    """Gather live KV in token order and publish the window cache."""
-    history_rows = pl.tensor.dim(history_slots, 0)
-    local_kv = pl.create_tensor([capacity, HEAD_DIM], dtype=pl.BF16)
-    _current = kv_norm_rope(
-        projected, wkv_norm, local_rope_cos, local_rope_sin,
-        local_kv, local_kv, 0, active, Q_LORA, pl.cast(pl.system.available_aiv_count(), pl.INDEX), False,
-        rope_positions=rope_positions,
-    )
     gathered = prefill_cp_gather_rows(
-        local_kv, cp_window, cp_arrived, group_base, cp_rank, kv_active, epoch, CP_SIZE, pooled=False,
+        local_kv, cp_window, cp_arrived, group_base, cp_rank, kv_active, epoch, CP_SIZE, pooled=False, mte=mte,
     )
     # Retain an independent source for the delayed cache write after the window is released.
     rows = pl.cast(kv_active, pl.INDEX)
-    restored_kv = pl.create_tensor([pl.max(1, rows), HEAD_DIM], dtype=pl.BF16)
     workers = pl.max(1, pl.min(rows, pl.system.available_aiv_count()))
     with pl.spmd(workers, name_hint="cp_consume_window_kv", deps=[gathered]) as copied:
         worker = pl.tile.get_block_idx()
@@ -1230,6 +1219,40 @@ def prefill_cp_window_kv(
     restored_kv, restored = prefill_cp_release_rows(
         restored_kv, cp_arrived, group_base, cp_rank, epoch, copied, CP_SIZE,
     )
+    return restored_kv, restored
+
+
+@pl.jit.inline(auto_scope=False)
+def prefill_cp_window_kv(
+    projected: pl.Tensor, active: pl.Scalar[pl.INT32], capacity: pl.Scalar[pl.INDEX],
+    wkv_norm: pl.Tensor, local_rope_cos: pl.Tensor, local_rope_sin: pl.Tensor, kv_write_slots: pl.Tensor,
+    kv_active: pl.Scalar[pl.INT32], history_slots: pl.Tensor, window_cache: pl.Tensor, kv_work: pl.Tensor,
+    cp_window: pld.DistributedTensor, cp_short_window: pld.DistributedTensor, cp_arrived: pld.DistributedTensor,
+    group_base: pl.Scalar[pl.INT32], cp_rank: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32],
+    rope_positions: pl.Tensor,
+    replay: pl.constexpr,
+):
+    """Gather live KV in token order and publish the window cache."""
+    history_rows = pl.tensor.dim(history_slots, 0)
+    local_kv = pl.create_tensor([capacity, HEAD_DIM], dtype=pl.BF16)
+    _current = kv_norm_rope(
+        projected, wkv_norm, local_rope_cos, local_rope_sin,
+        local_kv, local_kv, 0, active, Q_LORA, pl.cast(pl.system.available_aiv_count(), pl.INDEX), False,
+        rope_positions=rope_positions,
+    )
+    rows = pl.cast(kv_active, pl.INDEX)
+    restored_kv = pl.create_tensor([pl.max(1, rows), HEAD_DIM], dtype=pl.BF16)
+    # Use distinct communication buffers for MTE and URMA.
+    if replay and kv_active <= REPLAY_MTE_ROWS:
+        restored_kv, restored = _gather_window_kv(
+            local_kv, cp_short_window, cp_arrived, group_base, cp_rank, kv_active, epoch,
+            history_rows, kv_work, restored_kv, mte=True,
+        )
+    else:
+        restored_kv, restored = _gather_window_kv(
+            local_kv, cp_window, cp_arrived, group_base, cp_rank, kv_active, epoch,
+            history_rows, kv_work, restored_kv, mte=False,
+        )
     if kv_active > 0:
         history_loaded = load_kv_cache_page(window_cache, history_slots, kv_work, 0, history_rows, False)
         cache_rows = pl.tensor.dim(window_cache, 0) * pl.tensor.dim(window_cache, 1)

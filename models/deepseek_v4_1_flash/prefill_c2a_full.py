@@ -677,7 +677,7 @@ def _prefill_c2a_compressor_cp(
                     result, _rotated = c2a_pool_normalize(ck, cs, pl.reshape(pk, [HEAD_DIM]), pl.reshape(ps, [HEAD_DIM]), weight)
             pl.store(pl.reshape(result, [1, HEAD_DIM]), [pair, 0], local)
     gathered = prefill_cp_gather_rows(
-        local, window, arrived, base, rank, count, pooled_epoch, CP_SIZE, pooled=True,
+        local, window, arrived, base, rank, count, pooled_epoch, CP_SIZE, pooled=True, mte=False,
     )
     pair_pitch = (width + 1) // 2
     latent = pl.create_tensor([global_capacity, HEAD_DIM], dtype=pl.BF16)
@@ -863,8 +863,8 @@ def prefill_c2a_full_cp(
     gathered = prefill_cp_window_kv(
         projected, q_token_count, capacity, wkv_norm, q_rope_cos, q_rope_sin,
         kv_write_slots, kv_token_count, history_slots, window_cache, kv_work,
-        cp_hidden_window, cp_hidden_arrived, cp_group_base, cp_rank, window_epoch,
-        rope_positions=q_positions,
+        cp_hidden_window, cp_hidden_window, cp_hidden_arrived, cp_group_base, cp_rank, window_epoch,
+        rope_positions=q_positions, replay=False,
     )
     window_ready[0] = gathered
 

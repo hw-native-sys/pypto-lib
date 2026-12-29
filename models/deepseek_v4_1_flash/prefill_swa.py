@@ -332,8 +332,8 @@ def prefill_swa_cp(
     gathered = prefill_cp_window_kv(
         projected, q_token_count, q_capacity, wkv_norm, q_rope_cos, q_rope_sin,
         kv_write_slots, kv_token_count, history_slots, window_cache, kv_work,
-        cp_hidden_window, cp_hidden_arrived, cp_group_base, cp_rank, attention_epoch,
-        rope_positions=q_positions,
+        cp_hidden_window, cp_hidden_window, cp_hidden_arrived, cp_group_base, cp_rank, attention_epoch,
+        rope_positions=q_positions, replay=False,
     )
     window_ready[0] = gathered
 
