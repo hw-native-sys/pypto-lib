@@ -49,6 +49,29 @@ __aicore__ inline __attribute__((always_inline)) void commit_cycle(const __gm__ 
 #endif
 #if defined(__DAV_VEC__) || defined(ASC_K7_MARKOV_NATIVE)
 #include "asc_k7_tensor.hpp"
+#if defined(__DAV_VEC__) && !defined(ASC_K7_TAIL_COMMON_ONLY)
+#include <dsv41_k7/config.hpp>
+
+namespace pto {
+using TapShardShape = TileShape2D<bfloat16_t, dsv41_k7::kStepRows, dsv41_k7::kShardedHcCols>;
+using TapShardStride = BaseShape2D<bfloat16_t, DYNAMIC, DYNAMIC>;
+
+// The one-argument gather source is a packed BF16 rank shard. The gather
+// destination supplies its own pitch for the assembled hidden rows.
+template <>
+struct AscK7GlobalTensor<bfloat16_t, TapShardShape, TapShardStride>
+    : GlobalTensor<bfloat16_t, TapShardShape, TapShardStride> {
+    using Base = GlobalTensor<bfloat16_t, TapShardShape, TapShardStride>;
+
+    __aicore__ inline explicit AscK7GlobalTensor(Base::DType* data)
+        : Base(data, TapShardShape{dsv41_k7::kStepRows, dsv41_k7::kShardedHcCols},
+               TapShardStride{dsv41_k7::kStepRows, dsv41_k7::kShardedHcCols}) {}
+
+    __aicore__ inline AscK7GlobalTensor(Base::DType* data, const TapShardShape& shape, const TapShardStride& stride)
+        : Base(data, shape, stride) {}
+};
+} // namespace pto
+#endif
 #define GlobalTensor AscK7GlobalTensor
 #endif
 #include "resident_native_target.hpp"
