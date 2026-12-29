@@ -132,9 +132,17 @@ selects the experts while Cube starts the latent projection. The two
 shared experts have a combined TP8 shard width of 512. Both shared and
 routed branches compute SiLU(gate) times Up before rounding to BF16.
 
-* Short inputs use both Vector lanes to expand MXFP4 panels. At 152
-  local rows AIV1 can start sending the outputs of each group of nine
-  experts while AIV0 feeds the next Down tiles.
+* After dispatch, all cores refresh the cached row counts for the 72
+  local experts. Gate/Up and Down reuse the same counts. The kernel
+  rebuilds this table on every call, including graph replays with new
+  routes. Progress counters and peer notifications use direct loads.
+* Short inputs use both Vector lanes to expand MXFP4 panels. On a
+  32-Cube grid, four pairs reduce the shared TP output while the other
+  28 start Gate/Up. The four pairs join after two waves for up to 32
+  local rows. For larger inputs they skip one wave per eight rows,
+  rounded up. The split scales down with the available cores. At 152
+  rows AIV1 starts returning groups of nine experts while AIV0 feeds
+  the next Down tiles.
 * From 224 rows, when there are at least two Cube pairs, Gate/Up and
   Down use separate Cube groups. AIV0 expands FP4 into FP8. Gate/Up
   hands tiles directly from L0C to AIV1 in UB for activation and MX
@@ -153,6 +161,12 @@ routed branches compute SiLU(gate) times Up before rounding to BF16.
   the rounded latent projection to the shared result once per element.
 
 ## Build and validate
+
+Rebuild the four shared libraries with this version of the Python
+wrapper. Its C entry point accepts an optional expert placement
+pointer even when using the default layout. After loading shards or
+copying large outputs on the host, synchronize ranks outside capture
+before starting the next peer exchange.
 
 Use CANN with the A5 compiler, Simpler's onboard host runtime and a
 compatible TorchNPU. If #2371 is in a separate checkout, include it

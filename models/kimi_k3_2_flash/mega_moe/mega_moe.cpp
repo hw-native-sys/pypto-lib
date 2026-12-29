@@ -141,6 +141,12 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_flash_megamoe(
     quantize<Shard, true, true, SharedMX>(shared, q, q + all * Shard, prefix ? prefix : all, lane, workers);
 #endif
     barrier();
+    // Each core scans all 72 counts for both projections. Reorder has
+    // published this call's table, which stays read-only until return.
+    constexpr int CountsPerLine = 64 / sizeof(int64_t);
+    for (int i = 0; i < Experts; i += CountsPerLine)
+        dcci(counts + i, cache_line_t::SINGLE_CACHE_LINE);
+    dsb(DSB_DDR);
 #ifdef __DAV_VEC__
     if (pipeline)
         reset_progress(hist, lane, workers);
@@ -171,18 +177,17 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_flash_megamoe(
         pipeline_experts(ctx, expanded, factors, gate, gs, down, ds, scratch, out, origin, counts,
                          (__gm__ uint32_t *)hist, rank, tokens, head, 0, core, cores, 0);
     } else {
-        // A few pairs read the TP partials while the rest expand the
-        // first FP4 projection. All pairs rejoin for the second one.
-        int reserved = partition(cores, tokens <= 32 ? 1 : 2);
+        // Give the other producers a head start while the TP pairs
+        // reduce their slices, then stream weights on the complete grid.
+        int reserved = partition(cores, 4);
+        int waves = tokens <= 32 ? 2 : (tokens + 7) / 8;
+        int id = core < reserved ? core + cores - reserved : core - reserved;
 #ifdef __DAV_VEC__
         if (!reserved || core < reserved)
             pull_reduce(ctx, out, rank, tokens, lane, reserved ? 2 * reserved : workers, head);
-        if (core < reserved)
-            init_table(reinterpret_cast<Local>(Lut));
 #endif
-        if (core >= reserved)
-            grouped<Latent, 2 * FFN, false, 256>(expanded, factors, gate, gs, scratch, counts,
-                                                Experts, core - reserved, cores - reserved);
+        grouped<Latent, 2 * FFN, false, 256>(expanded, factors, gate, gs, scratch, counts,
+                                            Experts, id, cores, reserved, waves);
         barrier();
 #ifdef __DAV_VEC__
         int live = ld_dev((Words)(origin + Ranks * slots), 0);

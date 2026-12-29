@@ -69,7 +69,7 @@ __aicore__ inline void send_tiles(__gm__ uint64_t *ctx, Feature y, __gm__ int *o
     constexpr bool Stream = Flash || Ranks != 8;
     int row = 0, tile = 0, issued = 0;
     for (int expert = 0; expert < Experts; ++expert) {
-        int rows = ld_dev((__gm__ uint64_t *)(counts + expert), 0);
+        int rows = expert_rows(counts, expert);
         for (int first = 0; first < rows; first += RowsPerTile, ++tile) {
             int m = rows - first < RowsPerTile ? rows - first : RowsPerTile;
             auto data = reinterpret_cast<Data>(y + (tile % RingSlots) * RowsPerTile * Latent);
@@ -108,7 +108,7 @@ __aicore__ inline void expert_tiles(Data x, Data xs, Data w, Data ws, Data q, Da
     set_loop3_para(1);
 #endif
     for (int expert = 0; expert < Experts; ++expert) {
-        int rows = ld_dev((__gm__ uint64_t *)(counts + expert), 0);
+        int rows = expert_rows(counts, expert);
         for (int first = 0; first < rows; first += RowsPerTile, ++tile) {
             int m = rows - first > RowsPerTile ? RowsPerTile : rows - first;
             int ring = tile % RingSlots * RowsPerTile;

@@ -53,7 +53,7 @@ __aicore__ inline void return_experts(__gm__ uint64_t *ctx, Feature data, __gm__
         for (int e = 0; e < Experts; e = wave_end(e)) {
             int size = 0;
             for (int i = e; i < wave_end(e); ++i)
-                size += ld_dev((__gm__ uint64_t *)(counts + i), 0);
+                size += expert_rows(counts, i);
             wait_intra_block(PIPE_S, wave_flag(e));
             order<PIPE_S, PIPE_MTE2>();
             return_range<Ranks == 8>(ctx, (Data)(data + first * Latent), origin + first,

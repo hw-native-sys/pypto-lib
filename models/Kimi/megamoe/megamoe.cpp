@@ -70,10 +70,18 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_megamoe(
         // Share the grid on short inputs. Split it between both projections on larger ones.
         bool overlap = tokens >= PipelineRows && cores > 1;
         int activation_rows = overlap && tokens >= 224 ? TP * 128 : 0;
-        bool transfer = tokens >= ReturnThreshold || overlap;
+        // A full grid can start returning Down panels sooner. Fewer
+        // pairs need the second AIV for weight expansion longer.
+        constexpr int FullGridReturn = Ranks == 2 ? 24 : Ranks == 4 ? 56 : 80;
+        bool transfer = overlap || tokens >= (cores == 32 ? FullGridReturn : ReturnThreshold);
         bool wide = !transfer && tokens <= 64;
-        bool reserve = !overlap && (Ranks != 8 || tokens > 16);
-        int reserved = reserve ? partition(cores, tokens <= 32 ? 1 : 2) : 0;
+        // On EP8 each TP slot uses a distinct peer. With folded TP8 a
+        // short pull would send multiple requests to the same peer.
+        bool pull = overlap || Ranks == 8;
+        int tp_pairs = Ranks == 8 ? 4 : tokens <= 32 ? 1 : 2;
+        // One row needs only eight TP writes. On two ranks, let those
+        // lanes join Gate/Up immediately after their write.
+        int reserved = overlap || (Ranks == 2 && tokens == 1) ? 0 : partition(cores, tp_pairs);
         // The area after the shared Gate/Up output and the prefetched
         // latent input is free until the next shared down projection.
         constexpr int Headroom = TP * 2 * Shard + D;
@@ -173,9 +181,8 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_megamoe(
             barrier();
         }
 #ifdef __DAV_CUBE__
-        // Long inputs publish the Cube result directly. Vector
-        // readers can reduce remote rows without a staging copy.
-        auto partial = overlap ? reinterpret_cast<Feature>(gathered) : shared;
+        // Pull readers use the published Cube result without a staging copy.
+        auto partial = pull ? reinterpret_cast<Feature>(gathered) : shared;
         dense<Shard, Width>(hidden + offset, hidden + all * Shard + offset / 32, shared_down, ss,
                             partial + activation_rows * Width, all - activation_rows);
 #else
@@ -189,9 +196,11 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_megamoe(
 #endif
         barrier();
 #ifdef __DAV_VEC__
-        if (overlap) {
+        if (pull) {
             rendezvous(ctx, rank, Stage::Dispatch);
             converge();
+            if (!overlap && (!reserved || core < reserved))
+                pull_reduce(ctx, out, rank, tokens, lane, reserved ? 2 * reserved : workers, head);
         } else if (!reserved || core < reserved) {
             exchange<true>(ctx, (Data)shared, rank, tokens, lane, reserved ? 2 * reserved : workers, 0, tokens, head);
         }
@@ -200,19 +209,20 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_megamoe(
             pipeline_experts(ctx, expanded, factors, gate_up, scale_a, down, scale_b, intermediate, out, origin,
                              counts, (__gm__ uint32_t *)histograms, rank, tokens, head, split, core, cores, next);
         } else {
-            if (core < reserved) {
+            if (Ranks != 8 && core < reserved) {
 #ifdef __DAV_VEC__
-                // The reserved pairs rejoin GMM2 after sending the shared results.
+                // The scatter pairs rejoin at Down and need their own FP4 table.
                 if (get_subblockid() == 0 || !transfer)
                     init_table(reinterpret_cast<Local>(Lut));
 #endif
-            } else if (tokens <= (Ranks == 2 ? 40 : 128)) {
-                // GMM1 can use both Vector lanes even with concurrent GMM2 return.
-                grouped<D, FF * 2, false, 256>(expanded, factors, gate_up, scale_a, intermediate, counts, Experts,
-                                               core - reserved, cores - reserved);
             } else {
-                grouped<D, FF * 2, false>(expanded, factors, gate_up, scale_a, intermediate, counts, Experts,
-                                          core - reserved, cores - reserved);
+                // Short EP8 blocks give the free pairs a head start. TP
+                // readers then join Gate/Up at the end of the grid.
+                int deferred = Ranks == 8 ? reserved : 0;
+                int waves = tokens <= 32 ? 2 : tokens < FullGridReturn ? (tokens + 7) / 8 : 1 + (tokens + 15) / 16;
+                int id = core < reserved ? core + cores - reserved : core - reserved;
+                grouped<D, FF * 2, false, 256>(expanded, factors, gate_up, scale_a, intermediate, counts, Experts,
+                                               id, cores - reserved + deferred, deferred, deferred ? waves : 0);
             }
             barrier();
 #ifdef __DAV_VEC__
@@ -221,15 +231,21 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_megamoe(
                 quantize<FF, true, true>(intermediate, expanded, factors, live, lane, workers);
             else
                 quantize<FF, true, false>(intermediate, expanded, factors, live, lane, workers);
-            pipe_barrier(PIPE_ALL);
-            rendezvous(ctx, rank, Stage::Dispatch);
-            converge();
-            reduce_shared(gathered, out, tokens, lane, workers);
-            pipe_barrier(PIPE_ALL);
+            if constexpr (Ranks == 8) {
+                // The Gate/Up barrier released all TP readers.
+                rendezvous(ctx, rank, Stage::Acquire);
+            } else {
+                pipe_barrier(PIPE_ALL);
+                rendezvous(ctx, rank, Stage::Dispatch);
+                converge();
+                reduce_shared(gathered, out, tokens, lane, workers);
+                pipe_barrier(PIPE_ALL);
+            }
 #endif
             barrier();
 #ifdef __DAV_VEC__
-            rendezvous(ctx, rank, Stage::Acquire);
+            if constexpr (Ranks != 8)
+                rendezvous(ctx, rank, Stage::Acquire);
 #endif
             if (transfer)
                 grouped<FF, D, true, 128, ShortTail>(expanded, factors, down, scale_b, intermediate, counts,

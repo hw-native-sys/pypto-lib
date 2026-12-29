@@ -82,6 +82,9 @@ def execute(group, directory, output):
             op = MegaMoE(group, weights, eplb_mode="eplb" if name == "even" else "no_eplb")
             idx, prob, _ = data["expected"][name]
             for rows in sorted({4, len(idx)}) if name in ("mx", "bf") else (len(idx),):
+                # Loading shards and copying earlier outputs take different
+                # times on each host process. Align before using the peer windows.
+                group.barrier()
                 inputs = x[:rows]
                 if name == "hot":
                     ids, p = idx.to(device), prob.to(device)
@@ -98,6 +101,7 @@ def execute(group, directory, output):
     experts = load_experts(directory, (group.rank + 1) % WORLD, device)
     weights = load_weights(data, experts, True, False, device)
     op = MegaMoE(group, weights, expert_order=order)
+    group.barrier()
     y, ids, p = op.with_routes(x)
     fixed = op.from_routes(x, ids, p)
     group.check()
