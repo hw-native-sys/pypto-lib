@@ -63,27 +63,6 @@ __aicore__ inline void wait_ready(Progress ptr, int expected) {
 }
 
 #ifdef __DAV_VEC__
-// Two subblocks of rows, each with one 128-column Gate and Up panel.
-template <bool Split> __aicore__ inline void activate_pair(Data dst, Data scale, int rows) {
-    constexpr int Region = GateRows * TileCols;
-    constexpr int Bytes = Region * 4;
-    static_assert(2 * (Bytes + Region + Region / 32) <= 192 * 1024);
-    for (int off = 0; off < rows; off += GateRows) {
-        int bank = off / GateRows;
-        int size = rows - off < GateRows ? rows - off : GateRows;
-        auto gate = reinterpret_cast<__ubuf__ BF *>(bank * Bytes);
-        auto output = reinterpret_cast<Buffer>(2 * Bytes + bank * (Region + Region / 32));
-        auto factors = reinterpret_cast<__ubuf__ uint16_t *>(output + Region);
-        wait_intra_block(PIPE_V, bank);
-        kimi_activation::activate<Split, Region, 0>(gate, size);
-        pack<TileCols, true>(gate, output, factors, size);
-        sync<PIPE_V, PIPE_MTE3>(bank);
-        write_rows(dst + off * FFN, output, size, TileCols, FFN);
-        write_rows(scale + off * (FFN / 32), (Buffer)factors, size, TileCols / 32, FFN / 32);
-        set_intra_block(PIPE_MTE3, bank);
-    }
-}
-
 __aicore__ inline void send_tiles(__gm__ uint64_t *ctx, Feature y, __gm__ int *origin, __gm__ int64_t *counts,
                                   Progress ready, int rank, int slots, int lane, int workers) {
     constexpr bool Stream = Flash || Ranks != 8;
@@ -164,9 +143,9 @@ __aicore__ inline void expert_tiles(Data x, Data xs, Data w, Data ws, Data q, Da
                     auto data = q + ring * FFN + col * TileCols;
                     auto factors = qs + ring * (FFN / 32) + col * (TileCols / 32);
                     if (split)
-                        activate_pair<true>(data, factors, m);
+                        activate_pair<FFN, true>(data, factors, m);
                     else
-                        activate_pair<false>(data, factors, m);
+                        activate_pair<FFN, false>(data, factors, m);
                     order<PIPE_MTE3, PIPE_S>();
                     atomicAdd(ready + progress_index(tile), 1u);
                 }

@@ -29,14 +29,17 @@ def situ(x, *, split=True):
     return (g * u).bfloat16()
 
 
-def dense_partial(x, w: FeedForward):
-    gate_up = (x.float() @ w.gate_up.float().t()).bfloat16()
-    return (situ(gate_up).float() @ w.down.float().t()).bfloat16()
+def dense_partial(x, w: FeedForward, *, mx=False):
+    if mx:
+        # The CPU quantizer groups contiguous input channels in each output row.
+        return shared_mx(x, FeedForward(*(t.t().contiguous() for t in w)))
+    gate_up = (x.float() @ w.gate_up.float()).bfloat16()
+    return (situ(gate_up).float() @ w.down.float()).bfloat16()
 
 
-def dense_golden(x, local, peer):
-    partial = dense_partial(x, local).float()
-    other = dense_partial(x, peer).float()
+def dense_golden(x, local, peer, *, mx=False):
+    partial = dense_partial(x, local, mx=mx).float()
+    other = dense_partial(x, peer, mx=mx).float()
     for _ in range(7):
         partial += other
     return partial.bfloat16()
@@ -89,6 +92,13 @@ def quantize_mx(x):
     exponent = (peak.log2().floor() - 8).clamp(-127, 127)
     data = (groups / exponent.exp2()).clamp(-448, 448).to(torch.float8_e4m3fn)
     return data.view_as(x), (exponent.squeeze(-1) + 127).to(torch.uint8)
+
+
+def quantize_projection(weight):
+    """Convert a CPU reference weight to E4M3 [K, N] and E8M0 [K/64, N, 2]."""
+    data, scale = quantize_mx(weight)
+    pairs = scale.unflatten(-1, (-1, 2)).transpose(0, 1).contiguous()
+    return data.t().contiguous(), pairs
 
 
 def _mx(x):
