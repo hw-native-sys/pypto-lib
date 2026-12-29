@@ -108,8 +108,14 @@ def prefill_index_validation_cases(args, ratio, *, reindex=False):
         mixed.start_pos = [[0]]
         return [args, scored, single, mixed]
     # C1A Full must drop lower-scoring blocks while retaining the newest one.
-    scored.start_pos = [[M.candidate_topk_blocks * M.candidate_block_size + 128]]
-    return [args, scored]
+    pool_tokens = M.candidate_topk_blocks * M.candidate_block_size
+    scored.start_pos = [[pool_tokens + 128]]
+    # The first row of the second count group opens a new block at equal scores.
+    boundary = copy.copy(args)
+    boundary.query_lens = [[65]]
+    boundary.start_pos = [[pool_tokens - 64]]
+    boundary.tied_scores = True
+    return [args, scored, boundary]
 
 
 def prefill_batch_layout(args):
