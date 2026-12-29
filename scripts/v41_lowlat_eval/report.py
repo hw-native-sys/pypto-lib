@@ -17,7 +17,7 @@ from statistics import stdev
 
 from scripts.v41_dataset import dataset
 from scripts.v41_lowlat_eval.metrics import summarize
-from scripts.v41_lowlat_eval.scenario import CONTEXTS, RESULT, check_counts, check_scenario
+from scripts.v41_lowlat_eval.scenario import RESULT, SUPPORTED_CONTEXTS, check_counts, check_scenario
 
 
 _FIELDS = (
@@ -81,8 +81,8 @@ def _rows(record: dict, number: int) -> list[dict]:
         check_scenario(record)
         if record.get("routed_layout", "native") not in ("native", "nz"):
             raise ValueError("Unknown routed layout")
-        if record["prompt_tokens"] not in CONTEXTS or record["stage"] not in ("perf", "run"):
-            raise ValueError("Expected a 16K or 128K performance case")
+        if record["prompt_tokens"] not in SUPPORTED_CONTEXTS or record["stage"] not in ("perf", "run"):
+            raise ValueError("Expected a 16K, 128K or 256K performance case")
         check_counts(record["accepted_counts"], record["warmup"], record["rounds"], accept=record["fixed_accept"])
     warmup, rounds = record["warmup"], record["rounds"]
     counts, samples = record["accepted_counts"], record["samples"]

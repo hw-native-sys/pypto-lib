@@ -670,7 +670,7 @@ class DriverTest(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             for args in (["prepare", "--ep-mode", "8"], ["run", "--device", "0,0"],
                          ["prepare", "--tp", "2"], ["prepare", "--tp", "4"], ["prepare", "--smoke"],
-                         ["accuracy"], ["prepare", "--contexts", "1,1"], ["prepare", "--request", "1"],
+                         ["unknown"], ["prepare", "--contexts", "1,1"], ["prepare", "--request", "1"],
                          ["prepare", "--dataset-dir", "relative"], ["perf", "--dataset-dir", "relative"],
                          ["run", "--dataset-dir", "relative"], ["perf", "--archive"]):
                 with self.assertRaises(SystemExit):
@@ -707,6 +707,10 @@ class DriverTest(unittest.TestCase):
             args.contexts = (4096,)
             with self.assertRaises(ValueError):
                 eval._snapshots(args, root, identity)
+            args.contexts = (262144,)
+            with patch.object(dataset_kv, "verified_snapshot",
+                              side_effect=lambda d, c, n: (root / f"snap_{n}", {"prompt_tokens": n})):
+                self.assertEqual(eval._snapshots(args, root, identity), [root / "snap_262144"])
             args.contexts = (16384,)
             self.assertEqual(eval._snapshots(args, root, identity), paths[:1])
             args.snapshot_dir = [paths[1]]

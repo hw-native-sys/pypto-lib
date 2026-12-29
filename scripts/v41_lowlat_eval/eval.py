@@ -32,7 +32,7 @@ from scripts.v41_dspark_eval import versions
 from . import program
 from .metrics import summarize
 from .report import write_report
-from .scenario import CONTEXTS, PLAN, RESULT, TP, check_scenario, scenario_fields
+from .scenario import CONTEXTS, PLAN, RESULT, SUPPORTED_CONTEXTS, TP, check_scenario, scenario_fields
 
 
 def _integers(value):
@@ -64,7 +64,7 @@ def parser():
     common.add_argument("--rounds", type=int, help="Measured steps, default 100")
     prep = commands.add_parser("prepare", parents=[common], help="Convert inputs and prebuild on CPU")
     prep.add_argument("--tp", type=int, choices=(TP,), default=TP)
-    prep.add_argument("--contexts", type=_integers, help="16K and/or 128K in tokens (default 16384,131072)")
+    prep.add_argument("--contexts", type=_integers, help="16K, 128K and/or 256K in tokens (default 16384,131072)")
     prep.add_argument("--engram-storage", choices=("host", "device"), default="device", help="Full Engram placement")
     prep.add_argument("--weights-dir", type=Path, default=os.getenv("V41_LOWLAT_WEIGHTS"), help="Offline TP8 pack")
     prep.add_argument("--routed-layout", choices=("nz", "native"), help="Default nz in latest, native in fixed")
@@ -73,6 +73,16 @@ def parser():
     prep.add_argument("--rank", type=_integers, help="Source ranks, replayed separately. Default 0")
     prep.add_argument("--request", type=int, default=0, choices=(0,), help="One prompt per source rank")
     prep.add_argument("--warm-cache", action="store_true", help="Read weight files before device allocation")
+    prep.add_argument("--with-accuracy", action="store_true", help="Also prebuild the natural-accept A5 program for accuracy")
+    commands.add_parser("prepare-accuracy", parents=[common], help="Prebuild the natural-accept A5 program on CPU for an existing plan")
+    acc = commands.add_parser("accuracy", parents=[common], allow_abbrev=False,
+                              help="Run non-timed greedy natural-accept decode and save decoded text")
+    acc.add_argument("-d", "--device", type=_integers, default=os.environ.get("TASK_DEVICE"))
+    acc.add_argument("--cases", type=_integers, help="Run only these zero-based prepared case indices")
+    acc.add_argument("--min-tokens", type=int, default=64, help="Minimum accepted tokens to generate unless EOS arrives first")
+    acc.add_argument("--output-dir", type=Path, help="New result directory")
+    acc.add_argument("--log-file", type=Path, help=argparse.SUPPRESS)
+    acc.add_argument("--lang", choices=("zh", "en"), default="zh")
     for name in ("run", "perf"):
         run = commands.add_parser(name, parents=[common], allow_abbrev=False,
                                   help="Measure real TP8 decode with fixed acceptance (performance only)")
@@ -145,8 +155,8 @@ def _snapshots(args, work, identity):
     from scripts.v41_dspark_eval.dataset_kv import verified_snapshot
 
     contexts = args.contexts or CONTEXTS
-    if not set(contexts) <= set(CONTEXTS):
-        raise ValueError("Use 16384 and/or 131072 for --contexts")
+    if not set(contexts) <= set(SUPPORTED_CONTEXTS):
+        raise ValueError("Use 16384, 131072 and/or 262144 for --contexts")
     directory = _dataset_directory(args.dataset_dir)
     selected = [verified_snapshot(directory, identity, length)[0] for length in contexts]
     if args.snapshot_dir and (len(args.snapshot_dir) != len(selected) or set(args.snapshot_dir) != set(selected)):
@@ -222,8 +232,47 @@ def _prepare(args):
             compiled = program.open_program(compiled_dir, program.run_config(range(args.tp)), key, specs, storage)
         else:
             program.validate_abi(compiled, specs, storage)
+    if args.with_accuracy:
+        acc_key = program.build_key(args.tp, mode, storage, layout=layout, natural=True)
+        acc_dir = program.compile_model(work, model, acc_key, args.tp, natural=True)
+        for i, case in enumerate(plan["cases"]):
+            specs = model.build_tensor_specs(start_pos=case["anchor"], decode_steps=steps)
+            if i == 0:
+                acc_compiled = program.open_program(acc_dir, program.run_config(range(args.tp)), acc_key, specs, storage)
+            else:
+                program.validate_abi(acc_compiled, specs, storage)
+        plan["accuracy_build_id"] = acc_key
     _write(work / "plan.json", plan)
     print(f"Ready · {mode} TP{args.tp} · {len(plan['cases'])} cases · {work / 'plan.json'}")
+
+
+def _prepare_accuracy(args):
+    work = args.workdir.resolve()
+    plan = json.loads((work / "plan.json").read_text())
+    if plan["format"] != PLAN or not plan["cases"] or plan.get("routed_layout") not in ("native", "nz"):
+        raise ValueError("Expected a prepared lowlat evaluation")
+    check_scenario(plan)
+    selected = _configure(args)
+    if any(plan.get(k) != v for k, v in selected.items()):
+        raise ValueError("The selected component versions or mode changed. Rerun prepare.")
+    if plan.get("simpler_commit") != program.SIMPLER_COMMIT:
+        raise ValueError("The lowlat Simpler pin changed. Rerun prepare with the pinned A5 runtime.")
+    program.check_simpler()
+    tp, mode, storage = plan["tp"], plan["mode"], plan["engram_storage"]
+    layout = program.routed_layout(selected["version_mode"], plan["routed_layout"])
+    model = program.load_entry(tp, mode, storage, layout=layout)
+    acc_key = program.build_key(tp, mode, storage, layout=layout, natural=True)
+    acc_dir = program.compile_model(work, model, acc_key, tp, natural=True)
+    steps = plan["warmup"] + plan["rounds"]
+    for i, case in enumerate(plan["cases"]):
+        specs = model.build_tensor_specs(start_pos=case["anchor"], decode_steps=steps)
+        if i == 0:
+            acc_compiled = program.open_program(acc_dir, program.run_config(range(tp)), acc_key, specs, storage)
+        else:
+            program.validate_abi(acc_compiled, specs, storage)
+    plan["accuracy_build_id"] = acc_key
+    _write(work / "plan.json", plan)
+    print(f"Ready (accuracy) · {mode} TP{tp} · build {acc_key[:12]} · {work / 'plan.json'}")
 
 
 def _load_cases(args, work, plan, model):
@@ -247,7 +296,7 @@ def _load_cases(args, work, plan, model):
             raise ValueError("Prepared inputs have changed")
         data = torch.load(path, weights_only=True, map_location="cpu")
         meta = data["metadata"]
-        if meta.get("prompt_tokens") not in CONTEXTS or {**meta, "input_sha256": saved["input_sha256"]} != saved:
+        if meta.get("prompt_tokens") not in SUPPORTED_CONTEXTS or {**meta, "input_sha256": saved["input_sha256"]} != saved:
             raise ValueError("Input metadata disagrees with plan")
         if args.temperature is not None:
             if not math.isfinite(args.temperature) or args.temperature < 0:
@@ -274,7 +323,7 @@ def _check_dataset_plan(plan, directory=None):
     seen = set()
     for case in plan["cases"]:
         length, rank, request = case.get("prompt_tokens"), case.get("rank"), case.get("request")
-        if (type(length) is not int or length not in CONTEXTS or type(rank) is not int or not 0 <= rank < TP
+        if (type(length) is not int or length not in SUPPORTED_CONTEXTS or type(rank) is not int or not 0 <= rank < TP
                 or type(request) is not int or request != 0 or (length, rank) in seen):
             raise ValueError("Expected distinct TP8 dataset cases with one request per rank")
         seen.add((length, rank))
@@ -308,7 +357,7 @@ def _result_directory(args):
 
 def launch_cli(script: Path, argv: list[str]):
     """Keep logging in a separate process so worker forks have no log-draining thread."""
-    if not argv or argv[0] not in ("perf", "run"):
+    if not argv or argv[0] not in ("perf", "run", "accuracy"):
         return main(argv)
     from scripts.v41_dspark_eval.terminal import launch
 
@@ -320,6 +369,79 @@ def launch_cli(script: Path, argv: list[str]):
     if args.output_dir is None:
         argv = [*argv, "--output-dir", str(output)]
     return launch(script, [*argv, "--log-file", str(output / "display-lowlat.log")])
+
+
+def _accuracy(args):
+    work = args.workdir.resolve()
+    plan = json.loads((work / "plan.json").read_text())
+    if plan["format"] != PLAN or not plan["cases"] or plan.get("routed_layout") not in ("native", "nz"):
+        raise ValueError("Expected a prepared lowlat evaluation")
+    check_scenario(plan)
+    _check_dataset_plan(plan, getattr(args, "dataset_dir", None))
+    selected = _configure(args)
+    if any(plan.get(k) != v for k, v in selected.items()):
+        raise ValueError("The selected component versions or mode changed. Rerun prepare.")
+    if plan.get("simpler_commit") != program.SIMPLER_COMMIT:
+        raise ValueError("The lowlat Simpler pin changed. Rerun prepare with the pinned A5 runtime.")
+    program.check_simpler()
+    tp, mode, storage = plan["tp"], plan["mode"], plan["engram_storage"]
+    if not args.device or len(args.device) != tp:
+        raise ValueError(f"Pass {tp} allocated devices with -d or TASK_DEVICE")
+    if os.environ.get("TASK_DEVICE") and set(args.device) != set(_integers(os.environ["TASK_DEVICE"])):
+        raise ValueError("Requested devices differ from the allocation")
+    if args.min_tokens < 1:
+        raise ValueError("--min-tokens must be positive")
+    layout = program.routed_layout(selected["version_mode"], plan["routed_layout"])
+    model = program.load_entry(tp, mode, storage, layout=layout)
+    acc_key = program.build_key(tp, mode, storage, layout=layout, natural=True)
+    if plan.get("accuracy_build_id") != acc_key or not (work / "artifacts" / acc_key).is_dir():
+        raise ValueError(
+            "Missing prebuilt natural-accept accuracy program. "
+            "Run `prepare --with-accuracy` or `prepare-accuracy` on CPU first."
+        )
+    args.temperature, args.seed = None, None
+    cases = _load_cases(args, work, plan, model)
+    config = program.run_config(args.device)
+    compiled = program.open_program(work / "artifacts" / acc_key, config, acc_key, cases[0][1], storage)
+    for _, specs in cases[1:]:
+        program.validate_abi(compiled, specs, storage)
+    from scripts.v41_dspark_eval.data_io import checkpoint_identity
+    from .accuracy import ACCURACY_FORMAT, run_natural_accuracy, write_accuracy_report
+    from .weights import WeightPack
+
+    checkpoint = Path(plan["checkpoint"])
+    pack = WeightPack(Path(plan["weights_dir"]), checkpoint, cases[0][1], layout=layout)
+    if pack.identity != plan["weight_id"] or checkpoint_identity(checkpoint) != plan["checkpoint_identity"]:
+        raise ValueError("The checkpoint or TP weight pack changed after preparation")
+
+    from pypto.runtime import distributed_runner
+    from scripts.v41_dspark_eval.runtime import worker_capacity_at_init
+    from scripts.v41_runtime import registered_orchestration
+
+    output = _result_directory(args)
+    trace = output / "strace.log"
+    print(f"TP{tp} · {mode} · natural accuracy · A5 {args.device} · routed {layout} · trace {trace}", flush=True)
+    startup = getattr(distributed_runner, "_init_local_worker", None)
+    with ExitStack() as stack:
+        stack.enter_context(registered_orchestration())
+        if startup and "prewarm_config" in inspect.signature(startup).parameters:
+            stack.enter_context(worker_capacity_at_init())
+        records = run_natural_accuracy(
+            model, compiled, config, cases, pack, checkpoint, trace,
+            min_tokens=args.min_tokens, eos_token_id=plan.get("eos"),
+        )
+    digest = hashlib.sha256(trace.read_bytes()).hexdigest()
+    for row in records:
+        row.update(
+            format=ACCURACY_FORMAT, stage="accuracy", devices=list(args.device), trace=trace.name,
+            trace_sha256=digest, **selected, simpler_commit=plan["simpler_commit"],
+            build_id=acc_key, weight_id=plan.get("weight_id"), engram_storage=storage,
+            routed_layout=layout, tp=tp, mode=mode,
+        )
+    write_accuracy_report(output, records, args.lang)
+    print((output / "accuracy.md").read_text(encoding="utf-8"))
+    print(f"Accuracy report · {output / 'accuracy.md'}")
+    return int(any(not row["passed"] for row in records))
 
 
 def _run(args):
@@ -420,6 +542,11 @@ def main(argv=None):
     if args.command == "prepare":
         _prepare(args)
         return 0
+    if args.command == "prepare-accuracy":
+        _prepare_accuracy(args)
+        return 0
+    if args.command == "accuracy":
+        return _accuracy(args)
     if args.command == "report":
         records = []
         for path in args.results:

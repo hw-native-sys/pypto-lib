@@ -113,6 +113,11 @@ class ReportTest(unittest.TestCase):
             rows = list(csv.DictReader(source))
         self.assertEqual(rows[0]["accepted_tokens"], "12")
         self.assertEqual(rows[0]["fixed_accept"], "6")
+        archived_256k = {k: v for k, v in six.items()
+                         if k not in ("dataset_id", "prompt_sha256", "capture_pins", "serving_build")}
+        archived_256k.update(prompt_tokens=262144, anchor=262144, final_anchor=262157)
+        write_report(self.root, [archived_256k], "en", archive=True)
+        self.assertIn("| 262144 |", self.md.read_text())
         with self.assertRaises(ValueError):
             write_report(self.root, [dict(six, accepted_counts=[1, 5, 5], final_anchor=16396)])
         with self.assertRaises(ValueError):

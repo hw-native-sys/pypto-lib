@@ -18,7 +18,7 @@ import torch
 from scripts.v41_dspark_eval import data_io as capture
 from scripts.v41_dspark_eval.serving_dump import load_reference_trace
 
-from .scenario import CONTEXTS, WIDTH
+from .scenario import SUPPORTED_CONTEXTS, WIDTH
 
 
 def _load_pool(directory, manifest, name, rank, shape, dtype=torch.uint8):
@@ -232,8 +232,8 @@ def prepare_snapshot(snapshot_dir: Path, *, rank: int = 0, request: int = 0, ste
     if not 0 <= slot < state["state_meta"].shape[1]:
         raise ValueError("Invalid snapshot slot")
     header = state["state_meta"][rank, slot]
-    if g["prompt_tokens"] not in CONTEXTS:
-        raise ValueError("Only independent 16K and 128K serving captures are supported")
+    if g["prompt_tokens"] not in SUPPORTED_CONTEXTS:
+        raise ValueError("Only independent 16K, 128K and 256K serving captures are supported")
     anchor = int(header[capture.STATE_ANCHOR])
     generation = int(host["generations"][rank, request])
     if (header[capture.STATE_VALID] != 1 or header[capture.STATE_GENERATION] != generation

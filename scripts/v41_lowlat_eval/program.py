@@ -133,15 +133,19 @@ def _rank_entry(entry):
     return entry
 
 
-def build_key(tp: int, mode: str, storage="host", *, layout="native", fixed_accept=ACCEPT) -> str:
+def build_key(tp: int, mode: str, storage="host", *, layout="native", fixed_accept=ACCEPT, natural=False) -> str:
     from pypto.jit._toolchain import capture_toolchain
 
-    if type(fixed_accept) is not int or fixed_accept not in VALID_ACCEPTS:
-        raise ValueError(f"Unsupported fixed acceptance {fixed_accept!r}")
+    if natural:
+        variant = "natural-k7"
+    else:
+        if type(fixed_accept) is not int or fixed_accept not in VALID_ACCEPTS:
+            raise ValueError(f"Unsupported fixed acceptance {fixed_accept!r}")
+        variant = f"fixed-k7-accept{fixed_accept}"
     tools = capture_toolchain("a5", "host_build_graph")
     if not tools.usable:
         raise RuntimeError(f"Cannot identify A5 toolchain: {tools.failures}")
-    digest = hashlib.sha256(f"{MODEL}:fixed-k7-accept{fixed_accept}:{SIMPLER_COMMIT}:{tp}:{mode}:{tools.digest}".encode())
+    digest = hashlib.sha256(f"{MODEL}:{variant}:{SIMPLER_COMMIT}:{tp}:{mode}:{tools.digest}".encode())
     digest.update(f":routed={layout}".encode())
     if rank_arrays(storage):
         from scripts.v41_dspark_eval import resident_abi
@@ -190,15 +194,16 @@ def _group_host_entry(program: Path) -> None:
         print(f"Keeping original TP8 rank loop ({stats['reason']})", flush=True)
 
 
-def compile_model(workdir: Path, model, key: str, tp: int) -> Path:
-    """Compile once on CPU. Reuse one dynamic program across both context lengths."""
+def compile_model(workdir: Path, model, key: str, tp: int, *, natural: bool = False) -> Path:
+    """Compile once on CPU. Reuse one dynamic program across all context lengths."""
     from pypto.pypto_core import passes
     from pypto.runtime._prebuilt import BuildKind, prepare_prebuilt
 
     directory = workdir / "artifacts" / key
     if not directory.exists():
         directory.parent.mkdir(parents=True, exist_ok=True)
-        print(f"Compiling {MODEL} for TP{tp} on A5 (host_build_graph)", flush=True)
+        mode_tag = "natural" if natural else "latency_replay"
+        print(f"Compiling {MODEL} ({mode_tag}) for TP{tp} on A5 (host_build_graph)", flush=True)
         with tempfile.TemporaryDirectory(dir=directory.parent) as staging:
             program = Path(staging) / "compiled"
             program.mkdir()
@@ -215,7 +220,12 @@ def compile_model(workdir: Path, model, key: str, tp: int) -> Path:
                     entry = get_entry(model)
                 if rank_arrays(model.ENGRAM_STORAGE):
                     entry = _rank_entry(entry)
-                compile_kwargs = {"latency_replay": True} if has_latency_replay(entry) else {}
+                if natural:
+                    if not has_latency_replay(entry):
+                        raise ValueError("Natural-accept accuracy requires a model revision exposing latency_replay")
+                    compile_kwargs = {"latency_replay": False}
+                else:
+                    compile_kwargs = {"latency_replay": True} if has_latency_replay(entry) else {}
                 compiled = entry.compile(config=cfg, **compile_kwargs)
             if Path(compiled.output_dir).resolve() != program.resolve():
                 raise RuntimeError(f"Unexpected build location {compiled.output_dir}")
