@@ -112,7 +112,7 @@ if N_LOCAL_EXPERTS <= 0 or not config.FLASH.num_experts_per_tok <= _test_experts
 
 
 from config import FLASH as M, DSPARK_NUM_EXPERTS_PER_TOK, EP_SIZE, MOE_TOKENS, MOE_RECV_MAX, T_DYN
-from gate import GATE_NATIVE_DECODE_ROWS, GATE_NATIVE_SUPPORTED, MEGA_GATE_MAX_SPLITS, mega_gate, mega_gate_eplb
+from gate import GATE_NATIVE_SUPPORTED, MEGA_GATE_MAX_SPLITS, mega_gate, mega_gate_eplb
 from kernel_source import materialize_kernel_source
 from mega_moe import (
     MEGAMOE_INCLUDES, MEGAMOE_SOURCE,
@@ -138,11 +138,9 @@ MX_GROUP = M.weight_block_size[0]
 # No physical replicas. The fused FFN must never read the placeholder tables.
 FFN_NO_REPLICA_TABLE = -1
 BALANCED_ROUTING = "--balanced-routing" in sys.argv
-# The balanced gate uses the decode projection's accumulation order and
-# a vector quotient for up to eight peers. Keep the general map otherwise.
-EPLB_NATIVE_ROWS = min(GATE_NATIVE_DECODE_ROWS, 1024) if BALANCED_ROUTING else 512
+# The balanced gate uses a vector quotient for up to eight peers.
 NATIVE_EPLB_DECODE = (
-    GATE_NATIVE_SUPPORTED and EPLB_MAX_REPLICAS <= 8 and MOE_TOKENS <= EPLB_NATIVE_ROWS
+    GATE_NATIVE_SUPPORTED and EPLB_MAX_REPLICAS <= 8 and MOE_TOKENS <= 1024
     and (not BALANCED_ROUTING or EP_SIZE <= 8)
 )
 
