@@ -24,7 +24,7 @@ static_assert(Width + Scale <= Bank && Bank * 2 <= 192 * 1024);
 // Each worker owns 32 scales, so even the scale stores use full blocks.
 extern "C" __global__ __vector__ void kimi_mx_packet(__gm__ bfloat16_t *x, __gm__ uint8_t *packet, int rows) {
 #ifdef __DAV_VEC__
-    kimi_moe::pack_input(x, packet, rows, get_block_idx(), get_block_num());
+    kimi_moe::pack_input<4>(x, packet, rows, get_block_idx(), get_block_num());
 #endif
 }
 

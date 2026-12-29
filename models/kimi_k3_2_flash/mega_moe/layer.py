@@ -66,11 +66,40 @@ def window_bytes(rows):
     return ((dispatch + 511) & ~511) + rows * max(WORLD * WIDTH, TOP_K * LATENT) * 2
 
 
+def plan_expert_order(counts):
+    """Spread a layer's historical routing counts over equal-sized EP8 shards."""
+    if (not isinstance(counts, torch.Tensor) or counts.device.type != "cpu" or counts.shape != (ROUTED,)
+            or counts.dtype not in (torch.int32, torch.int64) or (counts < 0).any()):
+        raise ValueError("Expected a nonnegative CPU integer count for every routed expert")
+    # Alternate the rank order for successive groups of eight experts.
+    ranked = counts.argsort(descending=True, stable=True).view(LOCAL, WORLD)
+    ranked[1::2] = ranked[1::2].flip(1)
+    return ranked.t().contiguous().int()
+
+
+def _placement(order, device):
+    """Invert the packing order once. The public router always returns logical IDs."""
+    if order is None:
+        return None
+    if not isinstance(order, torch.Tensor) or order.device.type != "cpu":
+        raise ValueError("Expected a CPU expert order")
+    if tuple(order.shape) != (WORLD, LOCAL) or order.dtype not in (torch.int32, torch.int64):
+        raise ValueError("Expected integer logical IDs for every physical slot")
+    logical, physical = order.flatten().sort()
+    if not torch.equal(logical, torch.arange(ROUTED, device="cpu", dtype=logical.dtype)):
+        raise ValueError("Every logical expert must appear exactly once")
+    return physical.to(device=device, dtype=torch.int32)
+
+
 class MegaMoE:
-    """Bind immutable packed weights and the ordered EP8/TP8 stream before capture."""
+    """Bind the EP8/TP8 stream and immutable weights before graph capture.
+
+    expert_order[r, i] is the logical ID packed into slot i of rank r.
+    Supply the same CPU permutation on all ranks, or omit it for contiguous shards.
+    """
 
     def __init__(self, group, weights: Weights, *, norm_eps=1.0e-6, route_scale=1.0, eplb_mode="no_eplb",
-                 library=None):
+                 expert_order=None, library=None):
         if group.world != WORLD or not 0 <= group.rank < WORLD:
             raise ValueError("K3.2 Flash requires the same eight ranks for EP and TP")
         self.eps = ct.c_float(norm_eps)
@@ -79,6 +108,9 @@ class MegaMoE:
             raise ValueError("Expected finite routing scale and finite positive RMSNorm epsilon")
         if eplb_mode not in ("no_eplb", "eplb"):
             raise ValueError("Expected no_eplb or eplb")
+        if expert_order is not None and eplb_mode != "no_eplb":
+            raise ValueError("Synthetic slot assignment cannot be combined with static expert placement")
+        self.placement = _placement(expert_order, group.device)
         self.group = group
         self.weights = weights
         self.cores = min(group.cubes, group.workers // 2, 32)
@@ -103,7 +135,7 @@ class MegaMoE:
             build = Path(os.getenv("PYPTO_PROG_BUILD_DIR", root / "build_output"))
             library = build / "kimi_k3_2_flash" / f"mega_moe_{int(mx[0])}{int(mx[2])}.so"
         self.lib = ct.CDLL(str(library))
-        self.lib.run_flash.restype = None
+        self.lib.run_flash_placed.restype = None
         if self.lib.flash_mode() != (int(mx[0]) * 2 + int(mx[2])):
             raise ValueError("The shared library and packed projection dtypes disagree")
         self.balanced = int(eplb_mode == "eplb")
@@ -151,9 +183,10 @@ class MegaMoE:
         scratch = x.new_empty((self.lib.flash_scratch(rows, self.cores),))
         tensors = (*self.weights.experts, self.weights.norm, shared, latent, expanded, factors, origin, hist,
                    counts, scratch, out)
-        self.lib.run_flash(
+        self.lib.run_flash_placed(
             ct.c_void_p(p.stream.npu_stream), p.context, _ptr(x), _ptr(ids), _ptr(probability),
             *self.dense, *map(_ptr, tensors), p.rank, rows, self.cores, self.eps,
             router, bias, self.route_scale, self.balanced,
+            _ptr(self.placement) if self.placement is not None else None,
         )
         return out

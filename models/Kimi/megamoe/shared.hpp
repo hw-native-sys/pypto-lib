@@ -93,27 +93,38 @@ __aicore__ inline void activate_pair(Data dst, Data scale, int rows, int width =
     }
 }
 
+// First-layer Dense uses one tile per job.
+// MegaMoE can amortize transfers across adjacent tiles when the grid is full.
+template <int Max = 1>
 __aicore__ inline void pack_input(Feature x, Data q, int rows, int lane, int workers) {
-    constexpr int Channels = 1024;
-    // Four Flash rows contain exactly seventeen full channel tiles.
-    int count = Flash ? rows * Width / Channels : rows * (Width / Channels);
-    for (int job = lane; job < count; job += workers) {
+    constexpr int Unit = 1024;
+    static_assert(Max == 1 || Max == 4);
+    static_assert(Max * Width % Unit == 0 && Max * Unit * 3 + Max * Unit / 32 <= 16384);
+    // A single-row packet must contain whole tiles. Grouped packets can span rows.
+    int total = Max == 1 ? rows * (Width / Unit) : rows * Width / Unit;
+    int batch = 1;
+    if constexpr (Max > 1)
+        batch = total >= Max * workers ? Max : total >= 2 * workers ? 2 : 1;
+    int jobs = (total + batch - 1) / batch;
+    for (int job = lane; job < jobs; job += workers) {
+        int offset = job * batch;
+        int n = Max == 1 ? 1 : (total - offset < batch ? total - offset : batch);
         int side = (job / workers) & 1;
         auto event = static_cast<event_t>(side);
         auto src = reinterpret_cast<__ubuf__ BF *>(side * 16384);
-        auto data = reinterpret_cast<Buffer>(src + Channels);
-        auto codes = reinterpret_cast<__ubuf__ uint16_t *>(data + Channels);
+        auto data = reinterpret_cast<Buffer>(src + Unit * Max);
+        auto codes = reinterpret_cast<__ubuf__ uint16_t *>(data + Unit * Max);
         if (job >= 2 * workers)
             wait_flag(PIPE_MTE3, PIPE_MTE2, event);
-        read_rows((Buffer)src, (Bytes)(x + job * Channels), 1, Channels * 2, 0);
+        read_rows((Buffer)src, (Bytes)(x + offset * Unit), 1, n * Unit * 2, 0);
         set_flag(PIPE_MTE2, PIPE_V, event);
         wait_flag(PIPE_MTE2, PIPE_V, event);
-        pack<Channels>(src, data, codes);
+        pack<Unit>(src, data, codes, n);
         set_flag(PIPE_V, PIPE_MTE3, event);
         wait_flag(PIPE_V, PIPE_MTE3, event);
-        write_rows(q + job * Channels, data, 1, Channels, 0);
-        write_rows(q + rows * Width + job * (Channels / 32), (Buffer)codes, 1, Channels / 32, 0);
-        if (job + 2 * workers < count)
+        write_rows(q + offset * Unit, data, 1, n * Unit, 0);
+        write_rows(q + rows * Width + offset * (Unit / 32), (Buffer)codes, 1, n * Unit / 32, 0);
+        if (job + 2 * workers < jobs)
             set_flag(PIPE_MTE3, PIPE_MTE2, event);
     }
 }
@@ -122,15 +133,30 @@ __aicore__ inline void pack_input(Feature x, Data q, int rows, int lane, int wor
 // cyclically. Scatter reverses that permutation without mixing tokens.
 template <bool Scatter, bool Early = false, bool MX = true>
 __aicore__ inline void exchange(__gm__ uint64_t *ctx, Data x, int rank, int rows, int lane, int workers,
-                                int begin, int span, int first) {
+                                int begin, int span, int first, bool prefetch = false) {
     static_assert(!Early || !Scatter);
     constexpr int BytesPerRow = Scatter || !MX ? Width * 2 : Width;
     constexpr int ScaleBytes = Width / 32;
     int scale_base = TP * (Early ? first : rows) * Width;
     constexpr int Depth = 4;
-    static_assert(Depth * 16384 <= 192 * 1024);
-    for (int job = lane; job < TP * span; job += workers) {
-        int token = begin + job / TP;
+    constexpr int MaxBurst = Scatter || Early ? 1 : Flash ? 2 : 4;
+    constexpr int DataBytes = MaxBurst * BytesPerRow;
+    constexpr int Bank = (DataBytes + MaxBurst * ScaleBytes + 511) & ~511;
+    static_assert(Depth * Bank <= Lut);
+    // Scatter crosses slot boundaries. Keep it and both halves of an
+    // overlapped prefetch at one row per job to spread the traffic.
+    int batch = 1;
+    if constexpr (Flash) {
+        if (first)
+            batch = MaxBurst;
+    } else if (!Scatter && !Early && !prefetch && span >= 32) {
+        batch = span < 96 ? 2 : MaxBurst;
+    }
+    int jobs = ((span + batch - 1) / batch) * TP;
+    for (int job = lane; job < jobs; job += workers) {
+        int offset = job / TP * batch;
+        int token = begin + offset;
+        int count = span - offset < batch ? span - offset : batch;
         int slot = job % TP;
         int step = slot == 0 ? 0 : 1 + (slot - 1) % (Ranks - 1);
         int peer = (rank + (Scatter ? Ranks - step : step)) % Ranks;
@@ -142,18 +168,18 @@ __aicore__ inline void exchange(__gm__ uint64_t *ctx, Data x, int rank, int rows
         auto dest = Early ? payload(ctx, peer) : shared_window(ctx, peer, rows);
         int bank = (job / workers) & (Depth - 1);
         auto ev = static_cast<event_t>(bank);
-        auto tile = reinterpret_cast<Buffer>(bank * 16384);
+        auto tile = reinterpret_cast<Buffer>(bank * Bank);
         if (job >= Depth * workers)
             wait_flag(PIPE_MTE3, PIPE_MTE2, ev);
-        read_rows(tile, x + (Scatter ? packed : token) * BytesPerRow, 1, BytesPerRow, 0);
+        read_rows(tile, x + (Scatter ? packed : token) * BytesPerRow, 1, count * BytesPerRow, 0);
         if constexpr (!Scatter && MX)
-            read_rows(tile + Width, x + rows * Width + token * ScaleBytes, 1, ScaleBytes, 0);
+            read_rows(tile + DataBytes, x + rows * Width + token * ScaleBytes, 1, count * ScaleBytes, 0);
         set_flag(PIPE_MTE2, PIPE_MTE3, ev);
         wait_flag(PIPE_MTE2, PIPE_MTE3, ev);
-        write_rows(dest + (Scatter ? index : packed) * BytesPerRow, tile, 1, BytesPerRow, 0);
+        write_rows(dest + (Scatter ? index : packed) * BytesPerRow, tile, 1, count * BytesPerRow, 0);
         if constexpr (!Scatter && MX)
-            write_rows(dest + scale_base + packed * ScaleBytes, tile + Width, 1, ScaleBytes, 0);
-        if (job + Depth * workers < TP * span)
+            write_rows(dest + scale_base + packed * ScaleBytes, tile + DataBytes, 1, count * ScaleBytes, 0);
+        if (job + Depth * workers < jobs)
             set_flag(PIPE_MTE3, PIPE_MTE2, ev);
     }
     pipe_barrier(PIPE_ALL);
@@ -294,46 +320,6 @@ __aicore__ inline void rms(__ubuf__ BF *x, __ubuf__ Gamma *gamma, __ubuf__ BF *o
             vcvt(c, v, all, ROUND_R, RS_DISABLE, PART_EVEN);
             vsts(c, out, j * 64, PK_B32, all);
         }
-    }
-}
-
-__aicore__ inline void add(__ubuf__ BF *x, __ubuf__ BF *y) {
-    __VEC_SCOPE__ {
-        auto all = pset_b32(PAT_ALL);
-#pragma unroll 4
-        for (uint16_t j = 0; j < static_cast<uint16_t>(16); ++j) {
-            vector_bf16 a, b, c;
-            vector_f32 u, v;
-            vlds(a, x, j * 64, UNPK_B16);
-            vlds(b, y, j * 64, UNPK_B16);
-            vcvt(u, a, all, PART_EVEN);
-            vcvt(v, b, all, PART_EVEN);
-            vadd(u, u, v, all, MODE_ZEROING);
-            vcvt(c, u, all, ROUND_R, RS_DISABLE, PART_EVEN);
-            vsts(c, y, j * 64, PK_B32, all);
-        }
-    }
-}
-
-__aicore__ inline void merge(Feature x, Feature out, int rows, int lane, int workers) {
-    constexpr int Part = 1024;
-    int count = Flash ? rows * Width / Part : rows * (Width / Part);
-    for (int job = lane; job < count; job += workers) {
-        int side = (job / workers) & 1;
-        auto ev = static_cast<event_t>(side);
-        auto tile = reinterpret_cast<__ubuf__ BF *>(side * 8192);
-        if (job >= 2 * workers)
-            wait_flag(PIPE_MTE3, PIPE_MTE2, ev);
-        read_rows((Buffer)tile, (Bytes)(x + job * Part), 1, Part * 2, 0);
-        read_rows((Buffer)(tile + Part), (Bytes)(out + job * Part), 1, Part * 2, 0);
-        set_flag(PIPE_MTE2, PIPE_V, ev);
-        wait_flag(PIPE_MTE2, PIPE_V, ev);
-        add(tile, tile + Part);
-        set_flag(PIPE_V, PIPE_MTE3, ev);
-        wait_flag(PIPE_V, PIPE_MTE3, ev);
-        write_rows((Bytes)(out + job * Part), (Buffer)(tile + Part), 1, Part * 2, 0);
-        if (job + 2 * workers < count)
-            set_flag(PIPE_MTE3, PIPE_MTE2, ev);
     }
 }
 

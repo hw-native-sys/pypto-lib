@@ -43,15 +43,22 @@ The normalized weights use the original sigmoid values.
    storage uses 16-row alignment. Reads, GEMM sizes, Vector work,
    FIX writes and return messages use live row counts.
 5. Keep the combined BF16 row in UB for RMSNorm with the checkpoint
-   epsilon (default 1e-5). Quantize, project back to 7168 channels and
-   add the shared branch.
+   epsilon (default 1e-5). Quantize and project back to 7168 channels.
+   FIX adds each rounded BF16 tile directly to the shared result.
+   Each position receives one addition after the TP reduction.
 
-A single launch handles 1 to 3200 local rows. It reuses scratch across
-device-side blocks of 400 rows. With sufficient peer window space,
-the last full block absorbs a tail of up to 64 rows. A 401-row request
-then uses one block and a 3200-row prompt uses eight. Smaller windows
-that can fit 400 rows keep the tail separate when necessary. Keep the
-weights, process group and captured graph alive through replay.
+A single launch handles 1 to 3200 local rows and reuses scratch across
+blocks. On eight ranks the launcher chooses the fewest blocks under a
+464-row cap for one or two blocks and a 432-row cap for longer prompts.
+It distributes rows evenly with a shorter last block if needed. For
+example, 512 rows use two 256-row blocks, 1536 rows use four 384-row
+blocks and 3200 rows use eight 400-row blocks. If the selected block
+exceeds the peer window, the launcher uses a 400-row cap instead.
+
+Two and four ranks use 400-row blocks and merge a tail of up to 64
+rows into the last full block when the window permits. Keep the weights,
+process group and captured graph alive through replay. Inputs can change
+on replay. Capture a separate graph when the input shape changes.
 
 `prefill=True` selects fused routed SiTU arithmetic. Decode rounds
 both branches to BF16 before multiplication. The shared expert always
@@ -87,13 +94,21 @@ scale the split and keep both groups active.
   two or eight ranks and sixteen on four ranks. The host queries the
   compiled library for the largest scratch layout across all blocks,
   including the tail. The standalone routed call uses the same pipeline.
-* On blocks of at least 224 local rows, the shared down projection starts
-  on the first 128 rows per rank while Vector activates the remainder.
+* Each AIV batches up to four adjacent 1024-channel input tiles when
+  enough work is available. A regular TP gather groups up to four rows
+  per peer. Prefetch and scatter keep the one-row schedule.
+* Vector uses strided reads to process up to eight shared activations
+  per iteration. On blocks of at least 224 local rows the shared down
+  projection starts on the first 128 rows per rank while Vector activates
+  the remainder. From 256 rows, Vector can also activate the first slice
+  while Cube computes the remaining Gate/Up rows.
   Gate/Up Cubes can compute the next block's router scores while Down
   and the current EP return are still in progress.
 
-On eight ranks, workers that finish Gate/Up can gather the next full
-block's first TP slice into the retired dispatch region. Cube can start
+On eight ranks, workers that finish Gate/Up can gather the first TP
+slice of a following block with at least 320 rows into the retired
+dispatch region. The available space determines whether the slice
+uses 128 or 160 rows per rank. Cube can start
 the next latent down projection during EP return and finish the previous
 latent up projection during the next gather. The FP32 reduction order
 and the size of the symmetric window stay fixed.

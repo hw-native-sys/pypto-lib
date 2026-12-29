@@ -80,7 +80,8 @@ finally:
 `op.with_routes(x)` returns the delta, global int32 IDs and FP32
 weights from that same launch. `op.from_routes(x, ids, probability)`
 skips scoring and consumes the caller's contiguous [T, 16] tensors
-verbatim. IDs must be in [0, 576). Rank r owns [72r, 72r + 72).
+verbatim. IDs must be in [0, 576). By default rank r owns
+[72r, 72r + 72).
 The router uses the correction bias only for selection, normalizes the
 original sigmoid values and applies `route_scale`.
 
@@ -89,6 +90,40 @@ load balancing tests only, `"eplb"` preserves the slot weights and
 replaces IDs by `((token * 8 + rank) * 16 + slot) % 576`. This is the
 local deterministic choice of balanced assignment. It changes the FFN
 output. Use the same mode on all ranks.
+
+## Optional expert placement
+
+When a layer repeatedly routes more tokens to some ranks than others,
+load the routed weights in a different physical order. Keep one copy
+of every expert. Provide the **same** CPU int32 or int64 permutation
+`expert_order[8, 72]` to all ranks. Entry `[r, i]` is the logical expert
+whose weights and scales occupy local slot `i` on rank `r`.
+
+For example, collect counts across all ranks on a representative
+calibration batch. The helper sorts experts by decreasing count and
+alternates the rank order for consecutive groups of eight.
+
+```python
+import torch
+
+from models.kimi_k3_2_flash.mega_moe import plan_expert_order
+
+counts = torch.bincount(calibration_ids.cpu().long().reshape(-1), minlength=576)
+order = plan_expert_order(counts)
+local_ids = order[group.rank].long()
+tensors = (all_w1, all_w2, all_descale_w1, all_descale_w2)
+experts = pack_experts(*(t.index_select(0, local_ids).to(group.device) for t in tensors))
+op = MegaMoE(group, weights._replace(experts=experts), expert_order=order)
+```
+
+Here the four CPU tensors are indexed by logical ID. A sharded loader
+can read just the selected 72 experts in that order. Keep the router and
+its bias in logical order. The operator inverts the permutation once
+before capture. During each launch it translates only the dispatch IDs.
+Both entry points keep the original Top-16 order and probabilities.
+Do not combine an explicit permutation with synthetic `eplb` routing.
+The benefit depends on how well calibration represents the traffic.
+Use the default layout when a different order does not improve latency.
 
 ## Scheduling
 
@@ -109,8 +144,13 @@ routed branches compute SiLU(gate) times Up before rounding to BF16.
 * On a 32-Cube grid, Down uses 11 pairs below 304 rows, 12 up to 415
   and 13 thereafter. Starting at 320 rows, shared Down consumes the
   first 96 rows per peer while the remaining activations are prepared.
-  All schedules combine the original Top-16 slots in order and keep
-  the BF16 result in UB for RMSNorm.
+  Vector can start activating these rows during the second Gate/Up
+  projection. Local dispatch packets stay outside the activation buffer.
+* The split TP gather sends two adjacent rows at a time. Vector batches
+  up to eight shared activations per worker and handles partial batches
+  with their live row count. All schedules combine the original Top-16
+  slots in order and keep the BF16 result in UB for RMSNorm. FIX adds
+  the rounded latent projection to the shared result once per element.
 
 ## Build and validate
 
@@ -153,8 +193,10 @@ For MX latent Down it aligns groups of 16 products and accumulates
 pairs in FP32 before BF16 rounding. This models the A5 reduction at the
 point where rounding can change the next MX packet for all 16 experts.
 Validation covers the minimum and requested row counts, both projection
-dtypes in each branch, balanced slots, routing to one owner, and the
-fixed-route entry. The selected expert set must agree exactly and the
+dtypes in each branch, balanced slots, routing to one owner and the
+fixed-route entry. A second run moves every expert shard to its previous
+rank. Both entry points must reproduce the original outputs, IDs and
+probabilities bit for bit. The selected expert set must agree exactly and the
 probability tolerance is 2e-6 absolute. The fixed-route delta must be
 bitwise identical. Relative L2 error against the full Torch FFN must
 be below 1% on each rank in every case.

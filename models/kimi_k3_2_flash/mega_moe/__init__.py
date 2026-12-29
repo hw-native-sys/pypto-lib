@@ -8,7 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """Public Kimi K3.2 Flash MegaMoE entry point and checkpoint packers."""
 
-from .layer import MegaMoE, Projection, Weights, pack_experts, pack_projection, window_bytes
+from .layer import MegaMoE, Projection, Weights, pack_experts, pack_projection, plan_expert_order, window_bytes
 
 
-__all__ = ["MegaMoE", "Projection", "Weights", "pack_experts", "pack_projection", "window_bytes"]
+__all__ = ["MegaMoE", "Projection", "Weights", "pack_experts", "pack_projection", "plan_expert_order", "window_bytes"]

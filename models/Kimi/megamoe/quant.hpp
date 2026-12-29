@@ -70,39 +70,46 @@ __aicore__ inline void quantize(__gm__ BF *src, Bytes dst, Bytes scales, int row
     constexpr int Region = 81920;
     constexpr int Gap = kimi_activation::TileSlots;
     static_assert(K % 128 == 0);
-    for (int row = worker; row < rows; row += step) {
-        int bank = (row / step) & 1;
+    // Strided reads gather contiguous Gate and Up planes for each AIV.
+    // Both planes and the BF16 activation fit even on the last partial tile.
+    constexpr int PerTile = Gap / K < 8 ? Gap / K : 8;
+    static_assert(PerTile > 0 && 3 * Gap * sizeof(BF) + PerTile * (K + K / 32) <= Region);
+    int row = rows * worker / step;
+    int end = rows * (worker + 1) / step;
+    for (int iter = 0; row < end; row += PerTile, ++iter) {
+        int active = end - row < PerTile ? end - row : PerTile;
+        int bank = iter & 1;
         auto ev = static_cast<event_t>(bank);
         auto input = reinterpret_cast<__ubuf__ BF *>(bank * Region);
         auto output = reinterpret_cast<Buffer>(bank * Region + 49152);
-        auto codes = reinterpret_cast<__ubuf__ uint16_t *>(output + K);
-        if (row >= 2 * step)
+        auto codes = reinterpret_cast<__ubuf__ uint16_t *>(output + PerTile * K);
+        if (iter >= 2)
             wait_flag(PIPE_MTE3, PIPE_MTE2, ev);
         if constexpr (Activate) {
-            read_rows((Buffer)input, (Bytes)(src + row * 2 * K), 1, 2 * K, 0);
-            read_rows((Buffer)(input + Gap), (Bytes)(src + row * 2 * K + K), 1, 2 * K, 0);
+            read_rows((Buffer)input, (Bytes)(src + row * 2 * K), active, 2 * K, 4 * K);
+            read_rows((Buffer)(input + Gap), (Bytes)(src + row * 2 * K + K), active, 2 * K, 4 * K);
         } else {
-            read_rows((Buffer)input, (Bytes)(src + row * K), 1, 2 * K, 0);
+            read_rows((Buffer)input, (Bytes)(src + row * K), 1, active * 2 * K, 0);
         }
         set_flag(PIPE_MTE2, PIPE_V, ev);
         wait_flag(PIPE_MTE2, PIPE_V, ev);
         if constexpr (Activate) {
-            kimi_activation::activate<Split>(input, K / 128);
+            kimi_activation::activate<Split>(input, active * (K / 128));
             if constexpr (MX)
-                pack<K, true>(input + 2 * Gap, output, codes);
+                pack<K, true>(input + 2 * Gap, output, codes, active);
         } else {
-            pack<K>(input, output, codes);
+            pack<K>(input, output, codes, active);
         }
         set_flag(PIPE_V, PIPE_MTE3, ev);
         wait_flag(PIPE_V, PIPE_MTE3, ev);
         if constexpr (MX) {
-            write_rows(dst + row * K, output, 1, K, 0);
-            write_rows(scales + row * K / 32, (Buffer)codes, 1, K / 32, 0);
+            write_rows(dst + row * K, output, 1, active * K, 0);
+            write_rows(scales + row * K / 32, (Buffer)codes, 1, active * K / 32, 0);
         } else {
             static_assert(Activate);
-            write_rows(dst + row * K * 2, (Buffer)(input + 2 * Gap), 1, K * 2, 0);
+            write_rows(dst + row * K * 2, (Buffer)(input + 2 * Gap), 1, active * K * 2, 0);
         }
-        if (row + 2 * step < rows)
+        if (row + 2 * PerTile < end)
             set_flag(PIPE_MTE3, PIPE_MTE2, ev);
     }
 }

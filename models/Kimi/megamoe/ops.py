@@ -61,9 +61,19 @@ def window_bytes(tokens, world):
 
 
 def block_rows(rows, world, capacity):
-    """Merge up to 64 tail rows into the last full block if the window permits it."""
+    """Return the largest block for this prompt and the available peer window."""
     if rows <= CHUNK:
         return rows
+    if world == 8:
+        # Share the tail across all blocks. More than two large blocks
+        # tend to split hot experts across extra 288-row weight tiles.
+        bound = MAX_BLOCK if rows <= 2 * MAX_BLOCK else 432
+        blocks = (rows + bound - 1) // bound
+        stride = (rows + blocks - 1) // blocks
+        if window_bytes(stride, world) > capacity:
+            blocks = (rows + CHUNK - 1) // CHUNK
+            stride = (rows + blocks - 1) // blocks
+        return stride
     last = CHUNK + rows % CHUNK
     if last <= MAX_BLOCK and window_bytes(last, world) <= capacity:
         return last

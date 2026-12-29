@@ -19,7 +19,7 @@ import torch.distributed as dist
 
 from golden import validate_golden
 from models.Kimi.megamoe.packing import ExpertMatrices
-from models.kimi_k3_2_flash.mega_moe.config import WORLD
+from models.kimi_k3_2_flash.mega_moe.config import LOCAL, ROUTED, WORLD
 from models.kimi_k3_2_flash.mega_moe.layer import MegaMoE, Projection, Weights
 from models.kimi_k3_2_flash.mega_moe.reference import prepare
 
@@ -91,6 +91,17 @@ def execute(group, directory, output):
                 fixed = op.from_routes(inputs, ids, p)
                 group.check()
                 results[name, shared_mx, rows] = (ids.cpu(), p.cpu(), y.cpu(), fixed.cpu())
+
+    # Move every shard to its previous rank. The checkpoint and reference stay in logical order.
+    del op, weights, experts
+    order = torch.arange(ROUTED, dtype=torch.int32, device="cpu").view(WORLD, LOCAL).roll(-1, dims=0)
+    experts = load_experts(directory, (group.rank + 1) % WORLD, device)
+    weights = load_weights(data, experts, True, False, device)
+    op = MegaMoE(group, weights, expert_order=order)
+    y, ids, p = op.with_routes(x)
+    fixed = op.from_routes(x, ids, p)
+    group.check()
+    results["placed", False, len(x)] = (ids.cpu(), p.cpu(), y.cpu(), fixed.cpu())
     torch.save(results, output / f"rank-{group.rank}.pt")
 
 
@@ -137,11 +148,18 @@ def main():
             outputs = torch.load(args.output / f"rank-{rank}.pt", weights_only=True)
             cases = {(n, m, t) for n in ("mx", "bf") for m in (False, True) for t in (4, len(data["x"]))}
             cases.update((n, False, len(data["expected"][n][0])) for n in ("even", "hot"))
+            cases.add(("placed", False, len(data["x"])))
             if set(outputs) != cases:
                 raise AssertionError(f"Missing or unexpected cases on rank {rank}")
             for (name, mx, rows), result in outputs.items():
                 if result[2].size(0) != rows:
                     raise AssertionError("Wrong number of local tokens")
+                if name == "placed":
+                    original = outputs["mx", mx, rows]
+                    for actual, reference in zip(result, original, strict=True):
+                        if not torch.equal(actual.view(torch.uint8), reference.view(torch.uint8)):
+                            raise AssertionError("Physical expert order changed a logical result")
+                    name = "mx"
                 errors.append(check(data, name, mx, result))
         print(f"Validated {len(errors)} rank outputs, worst relative L2 {max(errors):.6g}")
         return
