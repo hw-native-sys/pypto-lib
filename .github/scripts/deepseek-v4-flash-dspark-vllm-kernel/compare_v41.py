@@ -34,6 +34,7 @@ def _measure(request):
 
 def compare(runs):
     from smoke_v41 import _check
+    from v41_state import ROWS
 
     if len(runs) < 2 or not runs[0]["results"]:
         raise ValueError("Expected at least two nonempty capture reports")
@@ -45,6 +46,8 @@ def compare(runs):
         for field in ("checkpoint", "sha256", "kv_bytes", "versions", "allow_requantize"):
             if run[field] != first[field]:
                 raise ValueError(f"Cannot compare different {field}")
+        if run.get("draft_tokens", 3) != ROWS - 1:
+            raise ValueError("Run DSpark width does not match the selected configuration")
         if run.get("kv_conversion") != first.get("kv_conversion"):
             raise ValueError("Cannot compare different KV conversion policies")
         if run["mode"] != "capture" or not run["sha256"]:

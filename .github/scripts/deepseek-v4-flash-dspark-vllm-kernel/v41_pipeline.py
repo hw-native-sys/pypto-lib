@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Record before prefill and retire one bounded K3 result on its own CPU group."""
+"""Record before prefill and retire one bounded DSpark result on its own CPU group."""
 
 from concurrent.futures import Future, ThreadPoolExecutor
 

@@ -22,6 +22,8 @@ done
 | `v41_async_worker.AsyncWorker` | Engine initialization | One outstanding result |
 
 Start with `native.json` and `sync.json` from the synchronous example.
+Use the same `PYPTO_V41_DSPARK_K` for compilation, all runs and comparison.
+Reports without a draft count are interpreted as K=3.
 Use an identical `args` array for all runs. Inside each eight-device
 allocation, run one of the following commands with the same `pin`.
 
