@@ -146,13 +146,21 @@ class DSA:
         self.lib.run_gate.restype = None
         self.lib.run_pack_rms.restype = None
         self.lib.run_sfa.restype = None
+        self.lib.run_decode_sfa.restype = None
         self.lib.run_front.restype = None
         if any(torch_npu.get_npu_format(t) != 29 for t in (self.qa, self.kva)):
             raise ValueError("Decode requires FRACTAL_NZ Q-A and KV-A weights")
 
     def _check(self, x, step, cache, prefill):
         if not prefill:
+            requests = step.tokens // STEPS
+            if not 1 <= requests <= MAX_REQUESTS or step.tokens != requests * STEPS:
+                raise ValueError("Expected eight tokens per active Verify request")
             _validate(step.slots, (step.tokens,), torch.int64)
+            _validate(step.lengths, (requests,), torch.int32)
+            _validate(step.cumulative, (requests,), torch.int32)
+            _validate(step.indexer, (requests + 1,), torch.int32)
+            _validate(step.table, (requests, step.table.size(-1)), torch.int32)
         rows = step.tokens // TP if prefill else step.tokens
         _validate(x, (rows, WIDTH), BF)
         if prefill:
@@ -189,6 +197,25 @@ class DSA:
         grid = min(self.pair.cubes, self.pair.vectors // 2, step.tokens)
         scale = ct.c_float((DIM + AUX) ** -0.5)
         self.lib.run_sfa(ct.c_void_p(stream.npu_stream), *pointers, step.tokens, scale, grid)
+        return out
+
+    def _decode_sfa(self, query, cache, indices, step):
+        _validate(query, (step.tokens, HEADS, KV_RANK + AUX), BF)
+        _validate(indices, (step.tokens, 1, TOP_K), torch.int32)
+        stream = torch.npu.current_stream(self.pair.device)
+        if stream != self.pair.stream:
+            raise ValueError("Decode attention must run on the transport stream")
+        pairs = min(self.pair.cubes // 2, self.pair.vectors // 4, step.tokens)
+        if not pairs:
+            raise ValueError("Decode attention requires two Cube and four Vector cores")
+        # Each Cube pair shares three dequantized KV tiles in the SDK pipeline.
+        scratch = query.new_empty((pairs, 3, PAGE, KV_RANK + AUX))
+        out = query.new_empty((step.tokens, HEADS, KV_RANK))
+        tensors = (query, cache.kv, indices, step.table, step.cumulative, step.lengths, out, scratch)
+        pointers = (ct.c_void_p(t.data_ptr()) for t in tensors)
+        scale = ct.c_float((DIM + AUX) ** -0.5)
+        self.lib.run_decode_sfa(ct.c_void_p(stream.npu_stream), *pointers, step.tokens, step.table.size(1),
+                                scale, 2 * pairs)
         return out
 
     def _decode_front(self, x):
@@ -269,7 +296,7 @@ class DSA:
         q, qs, scores, keys, scales = _index(x, norm, w, self.rotate, self.scores)
         self._write_decode(cache, step.slots, kva, keys, scales)
         indices = select(q, qs, scores, cache, step)
-        latent = sparse_attention(combined, cache, indices, step)
+        latent = self._decode_sfa(combined, cache, indices, step)
         packed = torch_npu.npu_transpose_batchmatmul(
             latent, self.v, bias=None, scale=None, perm_x1=(1, 0, 2), perm_x2=(0, 1, 2),
             perm_y=(1, 0, 2), batch_split_factor=TP,

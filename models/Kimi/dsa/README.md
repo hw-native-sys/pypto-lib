@@ -35,7 +35,10 @@ The indexer maintains separate key and scale pages.
   the larger of the absolute maximum and 1e-4, divided by 448. It stores
   the four FP32 descales, the untouched BF16 auxiliary channels and
   both Indexer fields with the same slot mapping. Sparse attention
-  keeps all 96 heads without padding.
+  keeps all 96 heads without padding. Each Cube pair processes 48
+  heads per Cube. Four Vector cores gather the selected KV rows in
+  Indexer order, including partial causal tiles. Both Cubes share
+  three dequantized 128-row tiles in a temporary workspace.
   The value projection packs the shards for transpose across the folded TP16 group.
   The gate input uses a separate TP16 AllGather. The CCE gate rounds
   sigmoid to BF16 before multiplication. The output projection in both
@@ -70,9 +73,9 @@ Regenerate Decode reference outputs when switching implementations.
 
 ## Build and validation
 
-Build with the same environment as the Kimi TP entry. The Prefill CCE
-kernel specializes the KV read stage in the CANN 9.3 arch35 QSFA
-template. It requires the operator headers under
+Rebuild `dsa.so` with the same environment as the Kimi TP entry.
+Both CCE attention kernels specialize the KV read stage in the CANN
+9.3 arch35 QSFA template. They require the operator headers under
 `$ASCEND_HOME_PATH/opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc`.
 The tested version is weekly-20261223.01. Rebuild `dsa.so` and validate
 after changing the SDK because the template is internal to CANN.
@@ -99,8 +102,9 @@ token rows. A byte-level Prefill check covers E4M3 ties, signed zero,
 a zero group, per-row scales and BF16 auxiliary channels. The six-head
 Prefill check compares against padded CANN attention on a 2080-token
 prompt with shuffled sparse IDs, causal tails and a partial last page.
-A constructed 2304-token context checks selection
-with exactly 2048 positive-scoring positions. Decode projections and
+A Decode check covers shuffled physical pages and every causal tail
+length in a 128-row tile. A constructed 2304-token context checks
+selection with exactly 2048 positive-scoring positions. Decode projections and
 Q-A normalization are compared with Torch at 8, 136 and 256 tokens.
 Two 32-request cases exercise reversed physical pages, zero groups,
 small values and signed normalization weights. One requires exact

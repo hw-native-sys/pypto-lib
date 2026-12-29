@@ -120,6 +120,32 @@ def _decode_kv(kva, gamma, rms=None):
     return data, aux.bfloat16().contiguous(), scale
 
 
+def _decode_sfa_check(layer):
+    # Exercise every tail length with physical pages in a different order on each rank.
+    pair = layer.pair
+    gen = torch.Generator().manual_seed(854 + pair.rank)
+    lengths = [TOP_K - PAGE + n for n in range(STEPS, PAGE + 1, STEPS)]
+    lengths.extend([STEPS, PAGE + 1, TOP_K + STEPS])
+    stride = TOP_K // PAGE + 1
+    blocks = len(lengths) * stride
+    table = torch.randperm(blocks, generator=gen).int().view(len(lengths), stride) + 1
+    step = decode_step(pair.device, lengths, table)
+    pages = allocate(pair.device, step.pages)
+    latent = torch.randn(blocks * PAGE, KV_RANK, generator=gen).bfloat16()
+    aux = torch.randn(blocks * PAGE, AUX, generator=gen).bfloat16()
+    fields = _latent(latent.to(pair.device), aux.to(pair.device))
+    pages.kv.view(torch.uint8)[1:].flatten(0, 2).copy_(fields)
+    query = torch.randn(step.tokens, HEADS, KV_RANK + AUX, generator=gen).bfloat16().to(pair.device)
+    ids = torch.full((step.tokens, 1, TOP_K), -1, dtype=torch.int32)
+    for row in range(step.tokens):
+        visible = lengths[row // STEPS] - STEPS + row % STEPS + 1
+        ids[row, 0, :min(visible, TOP_K)] = torch.randperm(visible, generator=gen)[:TOP_K]
+    indices = ids.to(pair.device)
+    expected = sparse_attention(query, pages, indices, step)
+    actual = layer._decode_sfa(query, pages, indices, step)
+    validate_golden({"decode_sfa": actual}, {"decode_sfa": expected}, atol=0, rtol=0)
+
+
 def _front_check(layer, w):
     gen = torch.Generator().manual_seed(407)
     for rows in (STEPS, 17 * STEPS, MAX_REQUESTS * STEPS):
@@ -249,6 +275,7 @@ def _run(p):
     _index_check(p)
     _prefill_pack_check(p.device)
     _prefill_check(layer)
+    _decode_sfa_check(layer)
     _front_check(layer, w)
     _pack_check(layer, unit_energy=True)
     _pack_check(layer, unit_energy=False)
