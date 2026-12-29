@@ -948,6 +948,7 @@ def fused_sampling_aiv(
     selected_draft_lp: pl.InOut[pl.Tensor],
     verify_enabled: pl.constexpr,
     control_stride: pl.constexpr,
+    synthetic_k5: pl.constexpr = False,
 ):
     block = pl.tile.get_block_idx()
     rows = pl.tensor.dim(logits, 0)
@@ -1314,97 +1315,180 @@ def fused_sampling_aiv(
                 outside_mass = pl.cast(pl.simt.bitcast(outside_bits, pl.UINT32), pl.INT64)
                 q_total = pl.simt.bitcast(pl.simt.load(q_out, (row, COMPACT_TOPK - 1), l1cache="uncache"), pl.UINT32)
                 zq = pl.cast(q_total, pl.INT64) + outside_mass
-                px = pl.const(0, pl.INT64)
-                qx = zp * outside_mass
-                pp = pl.const(0, pl.INT64)
-                qp = pl.const(0, pl.INT64)
-                qx_end = pl.const(0, pl.INT64)
-                if resid >= 0:
-                    if resid > 0:
-                        pp = pl.cast(pl.simt.bitcast(pl.simt.load(p_out, (row, resid - 1), l1cache="uncache"), pl.UINT32), pl.INT64)
-                        qp = pl.cast(pl.simt.bitcast(pl.simt.load(q_out, (row, resid - 1), l1cache="uncache"), pl.UINT32), pl.INT64)
-                    px_end = pl.cast(pl.simt.bitcast(pl.simt.load(p_out, (row, resid), l1cache="uncache"), pl.UINT32), pl.INT64)
-                    qx_end = pl.cast(pl.simt.bitcast(pl.simt.load(q_out, (row, resid), l1cache="uncache"), pl.UINT32), pl.INT64)
-                    px = zq * (px_end - pp)
-                    qx = zp * (qx_end - qp)
-                random_value = pl.const(0, pl.INT64)
-                if px < qx:
-                    r64_sequence = sequence + pl.const(2, pl.UINT64)
-                    r64_limit = pl.cast(qx, pl.UINT64)
-                    r64_cutoff = (~pl.const(0, pl.UINT64)) // r64_limit * r64_limit
-                    r64_sample = r64_cutoff
-                    r64_counter = pl.const(0, pl.UINT64)
-                    while r64_sample >= r64_cutoff:
-                        r64_key0 = pl.cast(seed, pl.UINT32)
-                        r64_key1 = pl.cast(seed >> 32, pl.UINT32)
-                        r64_c0 = pl.cast(r64_counter, pl.UINT32)
-                        r64_c1 = pl.cast(r64_counter >> 32, pl.UINT32)
-                        r64_c2 = pl.cast(r64_sequence, pl.UINT32)
-                        r64_c3 = pl.cast(r64_sequence >> 32, pl.UINT32)
-                        for r64_round in pl.unroll(10):
-                            r64_m0 = pl.cast(r64_c0, pl.UINT64) * pl.const(0xD2511F53, pl.UINT64)
-                            r64_m1 = pl.cast(r64_c2, pl.UINT64) * pl.const(0xCD9E8D57, pl.UINT64)
-                            r64_c0 = pl.cast(r64_m1 >> 32, pl.UINT32) ^ r64_c1 ^ r64_key0
-                            r64_c1 = pl.cast(r64_m1, pl.UINT32)
-                            r64_c2 = pl.cast(r64_m0 >> 32, pl.UINT32) ^ r64_c3 ^ r64_key1
-                            r64_c3 = pl.cast(r64_m0, pl.UINT32)
-                            if r64_round < 9:
-                                r64_key0 = r64_key0 + pl.const(0x9E3779B9, pl.UINT32)
-                                r64_key1 = r64_key1 + pl.const(0xBB67AE85, pl.UINT32)
-                        r64_sample = (pl.cast(r64_c0, pl.UINT64) << 32) | pl.cast(r64_c1, pl.UINT64)
-                        if r64_sample >= r64_cutoff:
-                            r64_sample = (pl.cast(r64_c2, pl.UINT64) << 32) | pl.cast(r64_c3, pl.UINT64)
-                        r64_counter = r64_counter + pl.const(1, pl.UINT64)
-                    random_u64 = r64_sample % r64_limit
-                    random_value = pl.cast(random_u64, pl.INT64)
-                if random_value < px:
-                    sample_id = resid
+                if synthetic_k5:
+                    # Benchmark only. Two guaranteed drafts plus a 51% third draft.
+                    draft_offset = row % control_stride
+                    accept = draft_offset < 2
+                    if draft_offset == 2:
+                        gate_counter = pl.const(0, pl.UINT64)
+                        gate_sequence = sequence + pl.const(1, pl.UINT64)
+                        gate_key0 = pl.cast(seed, pl.UINT32)
+                        gate_key1 = pl.cast(seed >> 32, pl.UINT32)
+                        gate_c0 = pl.cast(gate_counter, pl.UINT32)
+                        gate_c1 = pl.cast(gate_counter >> 32, pl.UINT32)
+                        gate_c2 = pl.cast(gate_sequence, pl.UINT32)
+                        gate_c3 = pl.cast(gate_sequence >> 32, pl.UINT32)
+                        for gate_round in pl.unroll(10):
+                            gate_m0 = pl.cast(gate_c0, pl.UINT64) * pl.const(0xD2511F53, pl.UINT64)
+                            gate_m1 = pl.cast(gate_c2, pl.UINT64) * pl.const(0xCD9E8D57, pl.UINT64)
+                            gate_c0 = pl.cast(gate_m1 >> 32, pl.UINT32) ^ gate_c1 ^ gate_key0
+                            gate_c1 = pl.cast(gate_m1, pl.UINT32)
+                            gate_c2 = pl.cast(gate_m0 >> 32, pl.UINT32) ^ gate_c3 ^ gate_key1
+                            gate_c3 = pl.cast(gate_m0, pl.UINT32)
+                            if gate_round < 9:
+                                gate_key0 = gate_key0 + pl.const(0x9E3779B9, pl.UINT32)
+                                gate_key1 = gate_key1 + pl.const(0xBB67AE85, pl.UINT32)
+                        accept = gate_c0 < pl.const(2190433321, pl.UINT32)
+                    sample_id = pl.const(0, pl.INT32)
+                    if accept:
+                        if resid >= 0:
+                            sample_id = resid
+                    else:
+                        # Recover from normalized positive P-Q. Keep all probability mass in int64.
+                        mass_total = pl.const(0, pl.INT64)
+                        prev_p_tot = pl.const(0, pl.INT64)
+                        prev_q_tot = pl.const(0, pl.INT64)
+                        for idx_tot in pl.range(COMPACT_TOPK):
+                            cdf_p_tot = pl.cast(pl.simt.bitcast(pl.simt.load(p_out, (row, idx_tot), l1cache="uncache"), pl.UINT32), pl.INT64)
+                            cdf_q_tot = pl.cast(pl.simt.bitcast(pl.simt.load(q_out, (row, idx_tot), l1cache="uncache"), pl.UINT32), pl.INT64)
+                            mass_tot = zq * (cdf_p_tot - prev_p_tot) - zp * (cdf_q_tot - prev_q_tot)
+                            prev_p_tot = cdf_p_tot
+                            prev_q_tot = cdf_q_tot
+                            if mass_tot > 0:
+                                mass_total = mass_total + mass_tot
+                        if mass_total > 0:
+                            r64_sequence = sequence + pl.const(2, pl.UINT64)
+                            r64_limit = pl.cast(mass_total, pl.UINT64)
+                            r64_cutoff = (~pl.const(0, pl.UINT64)) // r64_limit * r64_limit
+                            r64_sample = r64_cutoff
+                            r64_counter = pl.const(0, pl.UINT64)
+                            while r64_sample >= r64_cutoff:
+                                r64_key0 = pl.cast(seed, pl.UINT32)
+                                r64_key1 = pl.cast(seed >> 32, pl.UINT32)
+                                r64_c0 = pl.cast(r64_counter, pl.UINT32)
+                                r64_c1 = pl.cast(r64_counter >> 32, pl.UINT32)
+                                r64_c2 = pl.cast(r64_sequence, pl.UINT32)
+                                r64_c3 = pl.cast(r64_sequence >> 32, pl.UINT32)
+                                for r64_round in pl.unroll(10):
+                                    r64_m0 = pl.cast(r64_c0, pl.UINT64) * pl.const(0xD2511F53, pl.UINT64)
+                                    r64_m1 = pl.cast(r64_c2, pl.UINT64) * pl.const(0xCD9E8D57, pl.UINT64)
+                                    r64_c0 = pl.cast(r64_m1 >> 32, pl.UINT32) ^ r64_c1 ^ r64_key0
+                                    r64_c1 = pl.cast(r64_m1, pl.UINT32)
+                                    r64_c2 = pl.cast(r64_m0 >> 32, pl.UINT32) ^ r64_c3 ^ r64_key1
+                                    r64_c3 = pl.cast(r64_m0, pl.UINT32)
+                                    if r64_round < 9:
+                                        r64_key0 = r64_key0 + pl.const(0x9E3779B9, pl.UINT32)
+                                        r64_key1 = r64_key1 + pl.const(0xBB67AE85, pl.UINT32)
+                                r64_sample = (pl.cast(r64_c0, pl.UINT64) << 32) | pl.cast(r64_c1, pl.UINT64)
+                                if r64_sample >= r64_cutoff:
+                                    r64_sample = (pl.cast(r64_c2, pl.UINT64) << 32) | pl.cast(r64_c3, pl.UINT64)
+                                r64_counter = r64_counter + pl.const(1, pl.UINT64)
+                            random_u64 = r64_sample % r64_limit
+                            random_value = pl.cast(random_u64, pl.INT64)
+                            prev_p_pick = pl.const(0, pl.INT64)
+                            prev_q_pick = pl.const(0, pl.INT64)
+                            for idx_pick in pl.range(COMPACT_TOPK):
+                                cdf_p_pick = pl.cast(pl.simt.bitcast(pl.simt.load(p_out, (row, idx_pick), l1cache="uncache"), pl.UINT32), pl.INT64)
+                                cdf_q_pick = pl.cast(pl.simt.bitcast(pl.simt.load(q_out, (row, idx_pick), l1cache="uncache"), pl.UINT32), pl.INT64)
+                                mass_pick = zq * (cdf_p_pick - prev_p_pick) - zp * (cdf_q_pick - prev_q_pick)
+                                prev_p_pick = cdf_p_pick
+                                prev_q_pick = cdf_q_pick
+                                if mass_pick > 0 and random_value >= 0:
+                                    if random_value < mass_pick:
+                                        sample_id = pl.cast(idx_pick, pl.INT32)
+                                    random_value = random_value - mass_pick
                 else:
-                    h = random_value
-                    group_lo = pl.cast(0, pl.INT32)
-                    group_hi = pl.cast(COMPACT_TOPK, pl.INT32)
+                    px = pl.const(0, pl.INT64)
+                    qx = zp * outside_mass
+                    pp = pl.const(0, pl.INT64)
+                    qp = pl.const(0, pl.INT64)
+                    qx_end = pl.const(0, pl.INT64)
                     if resid >= 0:
-                        h = zq * pp - (zp * qx_end - random_value)
-                        group_lo = pl.cast(-1, pl.INT32)
-                        for level in pl.unroll(10):
-                            if group_lo < 0:
-                                width = pl.cast(1 << level, pl.INT32)
-                                twice_width = pl.cast(2 * width, pl.INT32)
-                                left = pl.cast(resid // twice_width * twice_width, pl.INT32)
-                                if resid & width == 0:
-                                    endpoint_hi_bound = left + twice_width
-                                    endpoint_hi = pl.const(0, pl.INT64)
-                                    if endpoint_hi_bound > 0:
-                                        endpoint_hi_p = pl.simt.bitcast(pl.simt.load(p_out, (row, endpoint_hi_bound - 1), l1cache="uncache"), pl.UINT32)
-                                        endpoint_hi_q = pl.simt.bitcast(pl.simt.load(q_out, (row, endpoint_hi_bound - 1), l1cache="uncache"), pl.UINT32)
-                                        endpoint_hi = zq * pl.cast(endpoint_hi_p, pl.INT64) - zp * pl.cast(endpoint_hi_q, pl.INT64)
-                                    if endpoint_hi > h:
-                                        group_lo = left + width
-                                        group_hi = left + twice_width
-                                else:
-                                    endpoint_lo_bound = left
-                                    endpoint_lo = pl.const(0, pl.INT64)
-                                    if endpoint_lo_bound > 0:
-                                        endpoint_lo_p = pl.simt.bitcast(pl.simt.load(p_out, (row, endpoint_lo_bound - 1), l1cache="uncache"), pl.UINT32)
-                                        endpoint_lo_q = pl.simt.bitcast(pl.simt.load(q_out, (row, endpoint_lo_bound - 1), l1cache="uncache"), pl.UINT32)
-                                        endpoint_lo = zq * pl.cast(endpoint_lo_p, pl.INT64) - zp * pl.cast(endpoint_lo_q, pl.INT64)
-                                    if endpoint_lo <= h:
-                                        group_lo = left
-                                        group_hi = left + width
-                    while group_hi - group_lo > 1:
-                        mid = pl.cast((group_lo + group_hi) // 2, pl.INT32)
-                        mid_height_bound = mid
-                        mid_height = pl.const(0, pl.INT64)
-                        if mid_height_bound > 0:
-                            mid_height_p = pl.simt.bitcast(pl.simt.load(p_out, (row, mid_height_bound - 1), l1cache="uncache"), pl.UINT32)
-                            mid_height_q = pl.simt.bitcast(pl.simt.load(q_out, (row, mid_height_bound - 1), l1cache="uncache"), pl.UINT32)
-                            mid_height = zq * pl.cast(mid_height_p, pl.INT64) - zp * pl.cast(mid_height_q, pl.INT64)
-                        if mid_height > h:
-                            group_hi = mid
-                        else:
-                            group_lo = mid
-                    sample_id = group_lo
-                    accept = False
+                        if resid > 0:
+                            pp = pl.cast(pl.simt.bitcast(pl.simt.load(p_out, (row, resid - 1), l1cache="uncache"), pl.UINT32), pl.INT64)
+                            qp = pl.cast(pl.simt.bitcast(pl.simt.load(q_out, (row, resid - 1), l1cache="uncache"), pl.UINT32), pl.INT64)
+                        px_end = pl.cast(pl.simt.bitcast(pl.simt.load(p_out, (row, resid), l1cache="uncache"), pl.UINT32), pl.INT64)
+                        qx_end = pl.cast(pl.simt.bitcast(pl.simt.load(q_out, (row, resid), l1cache="uncache"), pl.UINT32), pl.INT64)
+                        px = zq * (px_end - pp)
+                        qx = zp * (qx_end - qp)
+                    random_value = pl.const(0, pl.INT64)
+                    if px < qx:
+                        r64_sequence = sequence + pl.const(2, pl.UINT64)
+                        r64_limit = pl.cast(qx, pl.UINT64)
+                        r64_cutoff = (~pl.const(0, pl.UINT64)) // r64_limit * r64_limit
+                        r64_sample = r64_cutoff
+                        r64_counter = pl.const(0, pl.UINT64)
+                        while r64_sample >= r64_cutoff:
+                            r64_key0 = pl.cast(seed, pl.UINT32)
+                            r64_key1 = pl.cast(seed >> 32, pl.UINT32)
+                            r64_c0 = pl.cast(r64_counter, pl.UINT32)
+                            r64_c1 = pl.cast(r64_counter >> 32, pl.UINT32)
+                            r64_c2 = pl.cast(r64_sequence, pl.UINT32)
+                            r64_c3 = pl.cast(r64_sequence >> 32, pl.UINT32)
+                            for r64_round in pl.unroll(10):
+                                r64_m0 = pl.cast(r64_c0, pl.UINT64) * pl.const(0xD2511F53, pl.UINT64)
+                                r64_m1 = pl.cast(r64_c2, pl.UINT64) * pl.const(0xCD9E8D57, pl.UINT64)
+                                r64_c0 = pl.cast(r64_m1 >> 32, pl.UINT32) ^ r64_c1 ^ r64_key0
+                                r64_c1 = pl.cast(r64_m1, pl.UINT32)
+                                r64_c2 = pl.cast(r64_m0 >> 32, pl.UINT32) ^ r64_c3 ^ r64_key1
+                                r64_c3 = pl.cast(r64_m0, pl.UINT32)
+                                if r64_round < 9:
+                                    r64_key0 = r64_key0 + pl.const(0x9E3779B9, pl.UINT32)
+                                    r64_key1 = r64_key1 + pl.const(0xBB67AE85, pl.UINT32)
+                            r64_sample = (pl.cast(r64_c0, pl.UINT64) << 32) | pl.cast(r64_c1, pl.UINT64)
+                            if r64_sample >= r64_cutoff:
+                                r64_sample = (pl.cast(r64_c2, pl.UINT64) << 32) | pl.cast(r64_c3, pl.UINT64)
+                            r64_counter = r64_counter + pl.const(1, pl.UINT64)
+                        random_u64 = r64_sample % r64_limit
+                        random_value = pl.cast(random_u64, pl.INT64)
+                    if random_value < px:
+                        sample_id = resid
+                    else:
+                        h = random_value
+                        group_lo = pl.cast(0, pl.INT32)
+                        group_hi = pl.cast(COMPACT_TOPK, pl.INT32)
+                        if resid >= 0:
+                            h = zq * pp - (zp * qx_end - random_value)
+                            group_lo = pl.cast(-1, pl.INT32)
+                            for level in pl.unroll(10):
+                                if group_lo < 0:
+                                    width = pl.cast(1 << level, pl.INT32)
+                                    twice_width = pl.cast(2 * width, pl.INT32)
+                                    left = pl.cast(resid // twice_width * twice_width, pl.INT32)
+                                    if resid & width == 0:
+                                        endpoint_hi_bound = left + twice_width
+                                        endpoint_hi = pl.const(0, pl.INT64)
+                                        if endpoint_hi_bound > 0:
+                                            endpoint_hi_p = pl.simt.bitcast(pl.simt.load(p_out, (row, endpoint_hi_bound - 1), l1cache="uncache"), pl.UINT32)
+                                            endpoint_hi_q = pl.simt.bitcast(pl.simt.load(q_out, (row, endpoint_hi_bound - 1), l1cache="uncache"), pl.UINT32)
+                                            endpoint_hi = zq * pl.cast(endpoint_hi_p, pl.INT64) - zp * pl.cast(endpoint_hi_q, pl.INT64)
+                                        if endpoint_hi > h:
+                                            group_lo = left + width
+                                            group_hi = left + twice_width
+                                    else:
+                                        endpoint_lo_bound = left
+                                        endpoint_lo = pl.const(0, pl.INT64)
+                                        if endpoint_lo_bound > 0:
+                                            endpoint_lo_p = pl.simt.bitcast(pl.simt.load(p_out, (row, endpoint_lo_bound - 1), l1cache="uncache"), pl.UINT32)
+                                            endpoint_lo_q = pl.simt.bitcast(pl.simt.load(q_out, (row, endpoint_lo_bound - 1), l1cache="uncache"), pl.UINT32)
+                                            endpoint_lo = zq * pl.cast(endpoint_lo_p, pl.INT64) - zp * pl.cast(endpoint_lo_q, pl.INT64)
+                                        if endpoint_lo <= h:
+                                            group_lo = left
+                                            group_hi = left + width
+                        while group_hi - group_lo > 1:
+                            mid = pl.cast((group_lo + group_hi) // 2, pl.INT32)
+                            mid_height_bound = mid
+                            mid_height = pl.const(0, pl.INT64)
+                            if mid_height_bound > 0:
+                                mid_height_p = pl.simt.bitcast(pl.simt.load(p_out, (row, mid_height_bound - 1), l1cache="uncache"), pl.UINT32)
+                                mid_height_q = pl.simt.bitcast(pl.simt.load(q_out, (row, mid_height_bound - 1), l1cache="uncache"), pl.UINT32)
+                                mid_height = zq * pl.cast(mid_height_p, pl.INT64) - zp * pl.cast(mid_height_q, pl.INT64)
+                            if mid_height > h:
+                                group_hi = mid
+                            else:
+                                group_lo = mid
+                        sample_id = group_lo
+                        accept = False
             else:
                 r32_sequence = sequence
                 r32_limit = total
@@ -1559,6 +1643,7 @@ def dspark_rejection_sample(
     sampled_ids: pl.Out[pl.Tensor[[COMPACT_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
     *,
     lm_head_logits: pl.constexpr,
+    synthetic_k5: pl.constexpr = False,
 ):
     """Produce raw target decisions; decode_accept owns prefix and cache commit."""
     read_rows = pl.create_tensor([COMPACT_ROWS], dtype=pl.INT32)
@@ -1586,7 +1671,7 @@ def dspark_rejection_sample(
     with pl.spmd(workers, name_hint="fused_sampling"):
         p_cdf, q_cdf, logprobs, selected, accepted, selected_draft_lp = fused_sampling_aiv(
             topk_values, temperatures, top_ps, local, aligned, identity, local, outside,
-            seeds, positions, is_verify, p_cdf, q_cdf, logprobs, selected, accepted, selected_draft_lp, True, DECODE_SEQ,
+            seeds, positions, is_verify, p_cdf, q_cdf, logprobs, selected, accepted, selected_draft_lp, True, DECODE_SEQ, synthetic_k5,
         )
     lookup_tiles = (COMPACT_ROWS + COMPACT_LOOKUP_THREADS - 1) // COMPACT_LOOKUP_THREADS
     with pl.spmd(pl.min(lookup_tiles, workers), name_hint="sample_lookup"):

@@ -276,6 +276,11 @@ _requested_seq = _decode_seq_override()
 if _requested_seq is not None:
     DECODE_SEQ = _requested_seq
 DSPARK_SPEC_TOKENS = DECODE_SEQ - 1
+# Opt in only when compiling a separate performance graph.
+_benchmark_al = os.environ.get("PYPTO_V41_BENCHMARK_ACCEPTANCE_LENGTH")
+if _benchmark_al is not None and (_benchmark_al != "3.51" or DSPARK_SPEC_TOKENS != 5):
+    raise ValueError("PYPTO_V41_BENCHMARK_ACCEPTANCE_LENGTH requires 3.51 and K=5")
+DSPARK_SYNTHETIC_K5 = _benchmark_al is not None
 BLOCK_SIZE = 128
 C2A_STORAGE_ROWS = 64
 C1A_STORAGE_ROWS = 128

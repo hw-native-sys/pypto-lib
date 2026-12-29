@@ -267,3 +267,16 @@ The [vision encoder](../../../models/deepseek_v4_1_flash/vision.py) is a BF16 Vi
 with 32 blocks, width 1,024, 16 attention heads, and 14×14 RGB patches. Its
 aligner groups 3×3 patch neighborhoods and projects them into the text
 backbone's 5,120-channel embedding space.
+
+
+## Synthetic acceptance for K5 benchmarks
+
+For performance measurements only, set `PYPTO_V41_DSPARK_K=5` and
+`PYPTO_V41_BENCHMARK_ACCEPTANCE_LENGTH=3.51` before importing the model
+and compiling the DSpark decode graph. Use a separate graph directory.
+Unset the benchmark variable and rebuild for normal rejection sampling.
+
+Each full verification step accepts two draft tokens and a third with
+probability 0.51. Including the target token, the expected length is 3.51.
+Request boundaries can truncate a step. Do not use these outputs to
+evaluate accuracy or serve real requests.

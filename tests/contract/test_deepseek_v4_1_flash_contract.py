@@ -21,6 +21,7 @@ CONFIG = Path(__file__).resolve().parents[2] / "models/deepseek_v4_1_flash/confi
 
 @pytest.fixture
 def read_config(monkeypatch):
+    monkeypatch.delenv("PYPTO_V41_BENCHMARK_ACCEPTANCE_LENGTH", raising=False)
     language = ModuleType("pypto.language")
     language.dynamic = str
     package = ModuleType("pypto")
@@ -90,3 +91,14 @@ def test_invalid_decode_sequence(read_config, seq):
 def test_reject_invalid_or_conflicting_profiles(read_config, k, seq, args):
     with pytest.raises(ValueError, match="Conflicting|--decode-seq"):
         read_config(k, 16, seq, args)
+
+
+def test_benchmark_acceptance_is_opt_in(read_config, monkeypatch):
+    assert not read_config("5", 8)["DSPARK_SYNTHETIC_K5"]
+    monkeypatch.setenv("PYPTO_V41_BENCHMARK_ACCEPTANCE_LENGTH", "3.51")
+    assert read_config("5", 8)["DSPARK_SYNTHETIC_K5"]
+    with pytest.raises(ValueError, match="K=5"):
+        read_config("3", 8)
+    monkeypatch.setenv("PYPTO_V41_BENCHMARK_ACCEPTANCE_LENGTH", "3.5")
+    with pytest.raises(ValueError, match="3.51"):
+        read_config("5", 8)
