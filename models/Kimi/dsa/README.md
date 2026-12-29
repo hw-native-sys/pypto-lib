@@ -27,9 +27,15 @@ The indexer maintains separate key and scale pages.
   `index_parts` field holds the per-quarter Indexer metadata.
 * `DSA.decode` processes eight positions per live request. It performs
   projections and cache writes on the request owner with 96 heads.
-  One CCE launch quantizes the normalized KV rows, packs their auxiliary
-  channels and descales, and writes the KV, Indexer key and scale pages
-  at the same slots. Sparse attention keeps all 96 heads without padding.
+  A mixed CCE launch reduces each Q-A tile across the full input width,
+  stores BF16 and overlaps its RMSNorm with the KV-A projection. Both
+  weights must use FRACTAL_NZ. Q-B and the Indexer share the normalized
+  BF16 rows. A second CCE kernel normalizes the latent KV in FP32 and
+  quantizes each group of 128 channels directly to E4M3. The descale is
+  the larger of the absolute maximum and 1e-4, divided by 448. It stores
+  the four FP32 descales, the untouched BF16 auxiliary channels and
+  both Indexer fields with the same slot mapping. Sparse attention
+  keeps all 96 heads without padding.
   The value projection packs the shards for transpose across the folded TP16 group.
   The gate input uses a separate TP16 AllGather. The CCE gate rounds
   sigmoid to BF16 before multiplication. The output projection in both
@@ -67,9 +73,14 @@ The validation checks the CP2 permutation and its inverse on distinct
 token rows. It compares six-head Prefill to padded CANN attention with
 shuffled sparse IDs, causal tails and a partially filled last page on a
 2080-token prompt. A constructed 2304-token context checks selection
-with exactly 2048 positive-scoring positions. It compares all three Decode cache
-fields byte for byte against the Torch packing and scatter operations,
-including zero groups and reversed pages in a 32-request batch.
+with exactly 2048 positive-scoring positions. Decode projections and
+Q-A normalization are compared with Torch at 8, 136 and 256 tokens.
+Two 32-request cases exercise reversed physical pages, zero groups,
+small values and signed normalization weights. One requires exact
+byte matches to Torch for all three cache fields. For random dyadic
+inputs the check allows one FP32 ULP at the RMS root. All 656 bytes
+of a KV row must match the same root. The Indexer fields and unused
+rows still require exact matches.
 A dense reference checks a complete 128-token CP prompt and the
 resident pages. Eight-token Verify calls
 start at positions 128, 124 and 0 on the same page table. These cover

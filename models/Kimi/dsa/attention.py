@@ -18,7 +18,7 @@ import torch.nn.functional as F
 
 from models.Kimi.dsa.cache import Cache, Step, gather_pages, zigzag
 from models.Kimi.dsa.config import (
-    AUX, CACHE_BYTES, DIM, HEADS, INDEX, KV_RANK, LOCAL, MAX_PROMPT, PAGE, Q_RANK, TOP_K, TP, WIDTH,
+    AUX, CACHE_BYTES, DIM, HEADS, INDEX, KV_RANK, LOCAL, MAX_PROMPT, MAX_REQUESTS, PAGE, Q_RANK, STEPS, TOP_K, TP, WIDTH,
 )
 
 BF = torch.bfloat16
@@ -145,8 +145,11 @@ class DSA:
             library = Path(os.getenv("PYPTO_PROG_BUILD_DIR", root / "build_output")) / "Kimi/dsa.so"
         self.lib = ct.CDLL(str(library))
         self.lib.run_gate.restype = None
-        self.lib.run_pack.restype = None
+        self.lib.run_pack_rms.restype = None
         self.lib.run_sfa.restype = None
+        self.lib.run_front.restype = None
+        if any(torch_npu.get_npu_format(t) != 29 for t in (self.qa, self.kva)):
+            raise ValueError("Decode requires FRACTAL_NZ Q-A and KV-A weights")
 
     def _check(self, x, step, cache, prefill):
         if not prefill:
@@ -189,16 +192,29 @@ class DSA:
         self.lib.run_sfa(ct.c_void_p(stream.npu_stream), *pointers, step.tokens, scale, grid)
         return out
 
-    def _write_decode(self, cache, slots, kv, aux, keys, scales):
-        # Keep aux as a view into the BF16 KVA projection. The kernel reads its original row stride.
+    def _decode_front(self, x):
+        # Keep the BF16 projection as the rounding boundary between Cube and Vector.
         stream = torch.npu.current_stream(self.pair.device)
-        if stream != self.pair.stream or aux.stride() != (KV_RANK + AUX, 1):
-            raise ValueError("Expected the KVA split view on the transport stream")
-        inputs = (kv.contiguous(), aux, keys.contiguous(), scales.contiguous(), slots)
+        if stream != self.pair.stream or not 0 < len(x) <= MAX_REQUESTS * STEPS:
+            raise ValueError("Expected one Verify batch on the transport stream")
+        raw = x.new_empty((len(x), Q_RANK))
+        norm = torch.empty_like(raw)
+        kva = x.new_empty((len(x), KV_RANK + AUX))
+        tensors = (x, self.qa, self.weights.q_gamma, raw, norm, self.kva, kva)
+        grid = min(32, self.pair.cubes, self.pair.vectors // 2)
+        pointers = (ct.c_void_p(t.data_ptr()) for t in tensors)
+        self.lib.run_front(ct.c_void_p(stream.npu_stream), *pointers, len(x), grid)
+        return raw, norm, kva
+
+    def _write_decode(self, cache, slots, kva, keys, scales):
+        stream = torch.npu.current_stream(self.pair.device)
+        if stream != self.pair.stream:
+            raise ValueError("Expected Decode on the transport stream")
+        inputs = (kva.contiguous(), self.weights.kv_gamma, keys.contiguous(), scales.contiguous(), slots)
         pointers = (ct.c_void_p(t.data_ptr()) for t in (*inputs, *cache))
         grid = min(self.pair.vectors, len(slots))
         capacity = ct.c_uint64(cache.kv.size(0) * PAGE)
-        self.lib.run_pack(ct.c_void_p(stream.npu_stream), *pointers, len(slots), capacity, grid)
+        self.lib.run_pack_rms(ct.c_void_p(stream.npu_stream), *pointers, len(slots), capacity, grid)
 
     def _output(self, full, values):
         gate = full @ self.gate
@@ -246,15 +262,13 @@ class DSA:
 
         self._check(x, step, cache, False)
         w = self.weights
-        norm, _ = torch_npu.npu_rms_norm(x @ self.qa, w.q_gamma, 1.0e-6)
+        _, norm, kva = self._decode_front(x)
         query = (norm @ self.qb).view(-1, HEADS, DIM + AUX)
         content, extra = query.split([DIM, AUX], dim=-1)
         absorbed = (content.transpose(0, 1) @ self.k).transpose(0, 1)
         combined = torch.cat((absorbed, extra), dim=-1)
-        kv, aux = (x @ self.kva).split([KV_RANK, AUX], dim=1)
-        kv, _ = torch_npu.npu_rms_norm(kv, w.kv_gamma, 1.0e-6)
         q, qs, scores, keys, scales = _index(x, norm, w, self.rotate, self.scores)
-        self._write_decode(cache, step.slots, kv, aux, keys, scales)
+        self._write_decode(cache, step.slots, kva, keys, scales)
         indices = select(q, qs, scores, cache, step)
         latent = sparse_attention(combined, cache, indices, step)
         packed = torch_npu.npu_transpose_batchmatmul(

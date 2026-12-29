@@ -11,6 +11,7 @@
 # ci: devices=2
 
 import argparse
+from copy import copy
 
 import torch
 import torch.nn.functional as F
@@ -91,25 +92,78 @@ def _prefill_check(layer):
     validate_golden({"prefill_sfa": actual}, {"prefill_sfa": expected}, atol=0, rtol=0)
 
 
-def _pack_check(layer):
+def _decode_kv(kva, gamma, rms=None):
+    latent, aux = kva.float().split([KV_RANK, AUX], dim=1)
+    if rms is None:
+        rms = (latent.square().mean(-1, keepdim=True) + 1.0e-6).sqrt()
+    groups = (latent / rms * gamma.float()).view(len(kva), -1, 128)
+    scale = groups.abs().amax(-1, keepdim=True).clamp_min(1.0e-4) / 448
+    data = (groups / scale).clamp(-448, 448).to(FP8)
+    return data, aux.bfloat16().contiguous(), scale
+
+
+def _front_check(layer, w):
+    gen = torch.Generator().manual_seed(407)
+    for rows in (STEPS, 17 * STEPS, MAX_REQUESTS * STEPS):
+        x = torch.randn(rows, WIDTH, generator=gen).bfloat16()
+        x[0].zero_()
+        raw, norm, kva = layer._decode_front(x.to(layer.pair.device))
+        expected = _linear(x, w.qa)
+        for name, actual, target in (
+            ("qa", raw, expected), ("query_norm", norm, _norm(expected, w.q_gamma)),
+            ("kva", kva, _linear(x, w.kva)),
+        ):
+            validate_golden({name: actual}, {name: target}, rtol=0.01, atol=0.001)
+
+
+def _pack_check(layer, unit_energy):
     # Cross reversed physical pages with more rows than vector workers.
     device = layer.pair.device
     requests = MAX_REQUESTS
     table = torch.arange(2 * requests, 0, -1, dtype=torch.int32).view(requests, 2)
     step = decode_step(device, [PAGE + 1 + i % STEPS for i in range(requests)], table)
     gen = torch.Generator().manual_seed(406)
-    kva = torch.randn(step.tokens, KV_RANK + AUX, generator=gen).bfloat16()
+    # Dyadic inputs keep the reduction exact across CPU and Vector summation orders.
+    kva = torch.randint(-64, 65, (step.tokens, KV_RANK + AUX), generator=gen).bfloat16() / 32
+    if unit_energy:
+        kva[:, :KV_RANK] = torch.where(kva[:, :KV_RANK] > 0, 1., -1.)
+    if layer.pair.rank:
+        # Include negative gamma on all-zero rows without changing the layer used for Decode.
+        layer = copy(layer)
+        gamma = torch.linspace(-1.3, 1.3, KV_RANK).bfloat16().to(device)
+        layer.weights = layer.weights._replace(kv_gamma=gamma)
     kva[0, :KV_RANK] = 0
     kva[1, :128] = 1.0e-32
-    kv, aux = kva.to(device).split([KV_RANK, AUX], dim=1)
+    gamma = layer.weights.kv_gamma.cpu()
+    root = (kva[:, :KV_RANK].float().square().mean(1, keepdim=True) + 1.e-6).sqrt()
+
+    def pack(rms):
+        fields = _decode_kv(kva, gamma, rms)
+        return torch.cat([v.contiguous().view(torch.uint8).flatten(1) for v in fields], dim=1)
+
+    packed = pack(root)
     keys = torch.randint(256, (step.tokens, DIM), dtype=torch.uint8, generator=gen).to(device)
     scales = torch.randint(256, (step.tokens, DIM // 32), dtype=torch.uint8, generator=gen).to(device)
     expected = allocate(device, step.pages)
     actual = allocate(device, step.pages)
-    write(expected, step.slots, (_latent(kv, aux), keys, scales))
-    layer._write_decode(actual, step.slots, kv, aux, keys, scales)
+    write(expected, step.slots, (packed.to(device), keys, scales))
+    layer._write_decode(actual, step.slots, kva.to(device), keys, scales)
+
+    def compare_kv(a, b, **kwargs):
+        # For dyadic rows allow one FP32 ULP at the RMS root between CPU and Vector.
+        # All 656 bytes must agree for the same root. Unused rows must stay untouched.
+        correct = (a == b).flatten(0, 2).all(dim=1)
+        slots = step.slots.cpu()
+        live = a.flatten(0, 2)[slots]
+        for bound in (torch.zeros_like(root), torch.full_like(root, torch.inf)):
+            alternate = pack(torch.nextafter(root, bound))
+            correct[slots] |= (live == alternate).all(dim=1)
+        return bool(correct.all()), f"Invalid cache rows: {(~correct).sum().item()}"
+
+    comparisons = {} if unit_energy else {"kv": compare_kv}
     for name, a, b in zip(actual._fields, actual, expected, strict=True):
-        validate_golden({name: a.view(torch.uint8)}, {name: b.view(torch.uint8)}, atol=0, rtol=0)
+        validate_golden({name: a.view(torch.uint8)}, {name: b.view(torch.uint8)},
+                        compare_fn=comparisons, atol=0, rtol=0)
 
 
 def _gather(shards, rank):
@@ -176,7 +230,9 @@ def _run(p):
     layer = DSA(p, w)
     _index_check(p)
     _prefill_check(layer)
-    _pack_check(layer)
+    _front_check(layer, w)
+    _pack_check(layer, unit_energy=True)
+    _pack_check(layer, unit_energy=False)
     gen = torch.Generator().manual_seed(6891)
     prompt = torch.randn((2, 4, WIDTH), generator=gen).bfloat16()
     pref = prefill_step(p.device, p.rank, 4)
@@ -208,9 +264,8 @@ def _verify_decode(p, layer, w, tokens, cache, step, start, label):
         if rank != p.rank:
             # Reconstruct the other owner's eight new KV rows independently.
             raw = _linear(tokens[rank], w.kva)
-            kv = _norm(raw[:, :KV_RANK], w.kv_gamma).float().view(STEPS, -1, 128)
-            scale = kv.abs().amax(-1, keepdim=True).clamp_min(1.0e-8) / 448
-            kv = ((kv / scale).clamp(-448, 448).to(FP8).float() * scale).flatten(1)
+            data, _, scale = _decode_kv(raw, w.kv_gamma)
+            kv = (data.float() * scale).flatten(1)
             history = torch.cat((fields[0][:start], kv)), torch.cat((fields[1][:start], raw[:, KV_RANK:].float()))
         else:
             history = fields
