@@ -63,6 +63,7 @@ C.set_moe_tokens((LOCAL_CAPACITY + 15) // 16 * 16)
 from utils import make_prefill_plan, prefill_head_tail_rows, prefill_store_tail
 from lightning_indexer import LI_INCLUDES, indexer_source
 from config import (
+    CP_SIGNAL_STRIDE,
     HIST_DYN, MAIN_DYN, MAP_DYN,
     FLASH as M,
     BLOCK_SIZE, B_DYN, CACHE_ROWS_DYN, CMP_BLOCKS_DYN, INDEX_BLOCKS_DYN, INDEX_POOL_BLOCKS_DYN, ORI_BLOCKS_DYN,
@@ -259,7 +260,7 @@ def prefill_attention(
     output_window: pld.DistributedTensor[[CAPACITY, HEAD_DIM], pl.BF16],
     output_short_window: pld.DistributedTensor[[REPLAY_MTE_ROWS, HEAD_DIM], pl.BF16],
     output_state_window: pld.DistributedTensor[[CP_STATE_ROWS, CP_STATE_WIDTH], pl.BF16],
-    output_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
+    output_arrived: pld.DistributedTensor[[CP_SIZE, CP_SIGNAL_STRIDE], pl.INT32],
     output: pl.Tensor[[LOCAL_CAPACITY, D], pl.BF16],
     local_tokens: pl.Scalar[pl.INT32],
     cp_group_base: pl.Scalar[pl.INT32],
@@ -410,7 +411,7 @@ def prefill_attention_cp(
     output_window: pld.DistributedTensor[[CAPACITY, HEAD_DIM], pl.BF16],
     output_short_window: pld.DistributedTensor[[REPLAY_MTE_ROWS, HEAD_DIM], pl.BF16],
     output_state_window: pld.DistributedTensor[[CP_STATE_ROWS, CP_STATE_WIDTH], pl.BF16],
-    output_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
+    output_arrived: pld.DistributedTensor[[CP_SIZE, CP_SIGNAL_STRIDE], pl.INT32],
     output: pl.Tensor[[LOCAL_CAPACITY, D], pl.BF16],
     local_tokens: pl.Scalar[pl.INT32],
     cp_group_base: pl.Scalar[pl.INT32],
@@ -790,11 +791,11 @@ def prefill_fwd(
     attention_window: pld.DistributedTensor[[CAPACITY, HEAD_DIM], pl.BF16],
     attention_short_window: pld.DistributedTensor[[REPLAY_MTE_ROWS, HEAD_DIM], pl.BF16],
     attention_state_window: pld.DistributedTensor[[CP_STATE_ROWS, CP_STATE_WIDTH], pl.BF16],
-    attention_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
+    attention_arrived: pld.DistributedTensor[[CP_SIZE, CP_SIGNAL_STRIDE], pl.INT32],
     replay_window: pld.DistributedTensor[[REPLAY_WINDOW_ROWS, REPLAY_WINDOW_WIDTH], pl.INT8],
-    replay_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
+    replay_arrived: pld.DistributedTensor[[CP_SIZE, CP_SIGNAL_STRIDE], pl.INT32],
     head_cp_window: pld.DistributedTensor[[CP_SIZE + PREFILL_LOGIT_ROWS, D], pl.BF16],
-    head_cp_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
+    head_cp_arrived: pld.DistributedTensor[[CP_SIZE, CP_SIGNAL_STRIDE], pl.INT32],
     head_hidden: pld.DistributedTensor[[LM_HEAD_TP_SIZE * PREFILL_LOGIT_ROWS, D], pl.BF16],
     head_hidden_done: pld.DistributedTensor[[C.LM_HEAD_TP_SIZE, 1], pl.INT32],
     head_logits: pld.DistributedTensor[[PREFILL_LOGIT_ROWS, VOCAB], pl.BF16],
@@ -1359,11 +1360,11 @@ def l2_prefill_fwd(
     attention_window: pld.DistributedTensor[[CAPACITY, HEAD_DIM], pl.BF16],
     attention_short_window: pld.DistributedTensor[[REPLAY_MTE_ROWS, HEAD_DIM], pl.BF16],
     attention_state_window: pld.DistributedTensor[[CP_STATE_ROWS, CP_STATE_WIDTH], pl.BF16],
-    attention_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
+    attention_arrived: pld.DistributedTensor[[CP_SIZE, CP_SIGNAL_STRIDE], pl.INT32],
     replay_window: pld.DistributedTensor[[REPLAY_WINDOW_ROWS, REPLAY_WINDOW_WIDTH], pl.INT8],
-    replay_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
+    replay_arrived: pld.DistributedTensor[[CP_SIZE, CP_SIGNAL_STRIDE], pl.INT32],
     head_cp_window: pld.DistributedTensor[[CP_SIZE + PREFILL_LOGIT_ROWS, D], pl.BF16],
-    head_cp_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
+    head_cp_arrived: pld.DistributedTensor[[CP_SIZE, CP_SIGNAL_STRIDE], pl.INT32],
     head_hidden: pld.DistributedTensor[[LM_HEAD_TP_SIZE * PREFILL_LOGIT_ROWS, D], pl.BF16],
     head_hidden_done: pld.DistributedTensor[[C.LM_HEAD_TP_SIZE, 1], pl.INT32],
     head_logits: pld.DistributedTensor[[PREFILL_LOGIT_ROWS, VOCAB], pl.BF16],
@@ -1532,11 +1533,11 @@ def l3_prefill_fwd(
     attention_window_buffer = pld.alloc_window_buffer([CAPACITY, HEAD_DIM], dtype=pl.BF16)
     attention_short_buffer = pld.alloc_window_buffer([REPLAY_MTE_ROWS, HEAD_DIM], dtype=pl.BF16)
     attention_state_buffer = pld.alloc_window_buffer([CP_STATE_ROWS, CP_STATE_WIDTH], dtype=pl.BF16)
-    attention_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, 1], dtype=pl.INT32)
+    attention_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, CP_SIGNAL_STRIDE], dtype=pl.INT32)
     replay_buffer = pld.alloc_window_buffer([REPLAY_WINDOW_ROWS, REPLAY_WINDOW_WIDTH], dtype=pl.INT8)
-    replay_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, 1], dtype=pl.INT32)
+    replay_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, CP_SIGNAL_STRIDE], dtype=pl.INT32)
     head_cp_buffer = pld.alloc_window_buffer([CP_SIZE + PREFILL_LOGIT_ROWS, D], dtype=pl.BF16)
-    head_cp_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, 1], dtype=pl.INT32)
+    head_cp_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, CP_SIGNAL_STRIDE], dtype=pl.INT32)
     head_hidden_buffer = pld.alloc_window_buffer([LM_HEAD_TP_SIZE * PREFILL_LOGIT_ROWS, D], dtype=pl.BF16)
     head_hidden_done_buffer = pld.alloc_window_buffer([LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
     head_logits_buffer = pld.alloc_window_buffer([PREFILL_LOGIT_ROWS, VOCAB], dtype=pl.BF16)
@@ -1546,11 +1547,11 @@ def l3_prefill_fwd(
         attention_window = pld.window(attention_window_buffer, [CAPACITY, HEAD_DIM], dtype=pl.BF16)
         attention_short_window = pld.window(attention_short_buffer, [REPLAY_MTE_ROWS, HEAD_DIM], dtype=pl.BF16)
         attention_state_window = pld.window(attention_state_buffer, [CP_STATE_ROWS, CP_STATE_WIDTH], dtype=pl.BF16)
-        attention_arrived = pld.window(attention_arrived_buffer, [CP_SIZE, 1], dtype=pl.INT32)
+        attention_arrived = pld.window(attention_arrived_buffer, [CP_SIZE, CP_SIGNAL_STRIDE], dtype=pl.INT32)
         replay_window = pld.window(replay_buffer, [REPLAY_WINDOW_ROWS, REPLAY_WINDOW_WIDTH], dtype=pl.INT8)
-        replay_arrived = pld.window(replay_arrived_buffer, [CP_SIZE, 1], dtype=pl.INT32)
+        replay_arrived = pld.window(replay_arrived_buffer, [CP_SIZE, CP_SIGNAL_STRIDE], dtype=pl.INT32)
         head_cp_window = pld.window(head_cp_buffer, [CP_SIZE + PREFILL_LOGIT_ROWS, D], dtype=pl.BF16)
-        head_cp_arrived = pld.window(head_cp_arrived_buffer, [CP_SIZE, 1], dtype=pl.INT32)
+        head_cp_arrived = pld.window(head_cp_arrived_buffer, [CP_SIZE, CP_SIGNAL_STRIDE], dtype=pl.INT32)
         head_hidden = pld.window(head_hidden_buffer, [LM_HEAD_TP_SIZE * PREFILL_LOGIT_ROWS, D], dtype=pl.BF16)
         head_hidden_done = pld.window(head_hidden_done_buffer, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
         head_logits = pld.window(head_logits_buffer, [PREFILL_LOGIT_ROWS, VOCAB], dtype=pl.BF16)
@@ -1747,11 +1748,11 @@ def l2_prefill_fwd_dspark(
     attention_window: pld.DistributedTensor[[CAPACITY, HEAD_DIM], pl.BF16],
     attention_short_window: pld.DistributedTensor[[REPLAY_MTE_ROWS, HEAD_DIM], pl.BF16],
     attention_state_window: pld.DistributedTensor[[CP_STATE_ROWS, CP_STATE_WIDTH], pl.BF16],
-    attention_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
+    attention_arrived: pld.DistributedTensor[[CP_SIZE, CP_SIGNAL_STRIDE], pl.INT32],
     replay_window: pld.DistributedTensor[[REPLAY_WINDOW_ROWS, REPLAY_WINDOW_WIDTH], pl.INT8],
-    replay_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
+    replay_arrived: pld.DistributedTensor[[CP_SIZE, CP_SIGNAL_STRIDE], pl.INT32],
     head_cp_window: pld.DistributedTensor[[CP_SIZE + PREFILL_LOGIT_ROWS, D], pl.BF16],
-    head_cp_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
+    head_cp_arrived: pld.DistributedTensor[[CP_SIZE, CP_SIGNAL_STRIDE], pl.INT32],
     head_hidden: pld.DistributedTensor[[LM_HEAD_TP_SIZE * PREFILL_LOGIT_ROWS, D], pl.BF16],
     head_hidden_done: pld.DistributedTensor[[C.LM_HEAD_TP_SIZE, 1], pl.INT32],
     head_logits: pld.DistributedTensor[[PREFILL_LOGIT_ROWS, VOCAB], pl.BF16],
@@ -1760,7 +1761,7 @@ def l2_prefill_fwd_dspark(
     draft_main_proj_scale: pl.Tensor[[DSPARK_MAIN_IN // MX_GROUP, D], pl.FP8E8M0],
     draft_main_norm_weight: pl.Tensor[[D], pl.BF16],
     draft_window: pld.DistributedTensor[[DRAFT_WINDOW_ROWS, DRAFT_CACHE_STRIDE], pl.UINT8],
-    draft_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
+    draft_arrived: pld.DistributedTensor[[CP_SIZE, CP_SIGNAL_STRIDE], pl.INT32],
     draft_num_tokens: pl.Tensor[[1], pl.INT32],
     draft_context_slots: pl.Tensor[[DSPARK_DRAFT_LAYERS, CAPACITY], pl.INT64],
     draft_context_rope_cos: pl.Tensor[[CAPACITY, ROPE_DIM // 2], pl.FP32],
@@ -1956,33 +1957,33 @@ def l3_prefill_fwd_dspark(
     attention_window_buffer = pld.alloc_window_buffer([CAPACITY, HEAD_DIM], dtype=pl.BF16)
     attention_short_buffer = pld.alloc_window_buffer([REPLAY_MTE_ROWS, HEAD_DIM], dtype=pl.BF16)
     attention_state_buffer = pld.alloc_window_buffer([CP_STATE_ROWS, CP_STATE_WIDTH], dtype=pl.BF16)
-    attention_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, 1], dtype=pl.INT32)
+    attention_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, CP_SIGNAL_STRIDE], dtype=pl.INT32)
     replay_buffer = pld.alloc_window_buffer([REPLAY_WINDOW_ROWS, REPLAY_WINDOW_WIDTH], dtype=pl.INT8)
-    replay_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, 1], dtype=pl.INT32)
+    replay_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, CP_SIGNAL_STRIDE], dtype=pl.INT32)
     head_cp_buffer = pld.alloc_window_buffer([CP_SIZE + PREFILL_LOGIT_ROWS, D], dtype=pl.BF16)
-    head_cp_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, 1], dtype=pl.INT32)
+    head_cp_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, CP_SIGNAL_STRIDE], dtype=pl.INT32)
     head_hidden_buffer = pld.alloc_window_buffer([LM_HEAD_TP_SIZE * PREFILL_LOGIT_ROWS, D], dtype=pl.BF16)
     head_hidden_done_buffer = pld.alloc_window_buffer([LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
     head_logits_buffer = pld.alloc_window_buffer([PREFILL_LOGIT_ROWS, VOCAB], dtype=pl.BF16)
     head_logits_done_buffer = pld.alloc_window_buffer([LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
     draft_buffer = pld.alloc_window_buffer([DRAFT_WINDOW_ROWS, DRAFT_CACHE_STRIDE], dtype=pl.UINT8)
-    draft_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, 1], dtype=pl.INT32)
+    draft_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, CP_SIGNAL_STRIDE], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
         moe_workspace = pld.window(moe_workspace_buffer, [MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
         attention_window = pld.window(attention_window_buffer, [CAPACITY, HEAD_DIM], dtype=pl.BF16)
         attention_short_window = pld.window(attention_short_buffer, [REPLAY_MTE_ROWS, HEAD_DIM], dtype=pl.BF16)
         attention_state_window = pld.window(attention_state_buffer, [CP_STATE_ROWS, CP_STATE_WIDTH], dtype=pl.BF16)
-        attention_arrived = pld.window(attention_arrived_buffer, [CP_SIZE, 1], dtype=pl.INT32)
+        attention_arrived = pld.window(attention_arrived_buffer, [CP_SIZE, CP_SIGNAL_STRIDE], dtype=pl.INT32)
         replay_window = pld.window(replay_buffer, [REPLAY_WINDOW_ROWS, REPLAY_WINDOW_WIDTH], dtype=pl.INT8)
-        replay_arrived = pld.window(replay_arrived_buffer, [CP_SIZE, 1], dtype=pl.INT32)
+        replay_arrived = pld.window(replay_arrived_buffer, [CP_SIZE, CP_SIGNAL_STRIDE], dtype=pl.INT32)
         head_cp_window = pld.window(head_cp_buffer, [CP_SIZE + PREFILL_LOGIT_ROWS, D], dtype=pl.BF16)
-        head_cp_arrived = pld.window(head_cp_arrived_buffer, [CP_SIZE, 1], dtype=pl.INT32)
+        head_cp_arrived = pld.window(head_cp_arrived_buffer, [CP_SIZE, CP_SIGNAL_STRIDE], dtype=pl.INT32)
         head_hidden = pld.window(head_hidden_buffer, [LM_HEAD_TP_SIZE * PREFILL_LOGIT_ROWS, D], dtype=pl.BF16)
         head_hidden_done = pld.window(head_hidden_done_buffer, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
         head_logits = pld.window(head_logits_buffer, [PREFILL_LOGIT_ROWS, VOCAB], dtype=pl.BF16)
         head_logits_done = pld.window(head_logits_done_buffer, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
         draft_window = pld.window(draft_buffer, [DRAFT_WINDOW_ROWS, DRAFT_CACHE_STRIDE], dtype=pl.UINT8)
-        draft_arrived = pld.window(draft_arrived_buffer, [CP_SIZE, 1], dtype=pl.INT32)
+        draft_arrived = pld.window(draft_arrived_buffer, [CP_SIZE, CP_SIGNAL_STRIDE], dtype=pl.INT32)
         l2_prefill_fwd_dspark(
             embedding_weight[rank],
             engram_ids[rank], engram_payload,

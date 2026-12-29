@@ -323,6 +323,8 @@ INDEX_POOL_POSITIONS_DYN = pl.dynamic("INDEX_POOL_POSITIONS_DYN")
 
 # Parallel configuration
 SUPPORTED_LM_HEAD_TP_SIZES = (1, 2, 4, 8)
+# Give each CP sender a separate 64-byte cache line for its INT32 arrival counter.
+CP_SIGNAL_STRIDE = 64 // 4
 SUPPORTED_CP_SIZES = (1, 2, 4, 8)
 SUPPORTED_EP_SIZES = (2, 4, 8)
 

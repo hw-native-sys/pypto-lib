@@ -1254,7 +1254,8 @@ def prefill_cp_window_kv(
             history_rows, kv_work, restored_kv, mte=False,
         )
     if kv_active > 0:
-        history_loaded = load_kv_cache_page(window_cache, history_slots, kv_work, 0, history_rows, False)
+        # Complete CP acknowledgements before attention can advance to the next EP collective.
+        history_loaded = load_kv_cache_page(window_cache, history_slots, kv_work, 0, history_rows, False, restored)
         cache_rows = pl.tensor.dim(window_cache, 0) * pl.tensor.dim(window_cache, 1)
         flat = pl.reshape(window_cache, [cache_rows, WINDOW_CACHE_BYTES])
         cache_bytes = pl.reshape(window_cache, [1, cache_rows * WINDOW_CACHE_BYTES])
@@ -1866,7 +1867,7 @@ def _read_main_tiles(
 
 @pl.jit.inline(auto_scope=False)
 def load_kv_cache_page(pool: pl.Tensor, slots: pl.Tensor, kv: pl.Tensor, offset: pl.Scalar[pl.INDEX],
-                       count: pl.Scalar[pl.INDEX], fp4: pl.constexpr):
+                       count: pl.Scalar[pl.INDEX], fp4: pl.constexpr, ready: pl.Scalar[pl.TASK_ID]):
     """Slots are ordered physical source rows for this segment, not per-query top-k."""
     flat = pl.reshape(pool, [pl.tensor.dim(pool, 0) * pl.tensor.dim(pool, 1), pl.tensor.dim(pool, 3)])
     cores = pl.system.available_aiv_count()
@@ -1881,7 +1882,7 @@ def load_kv_cache_page(pool: pl.Tensor, slots: pl.Tensor, kv: pl.Tensor, offset:
         # A partial final batch still gives every AIV work.
         if (count + MAIN_BATCH_ROWS - 1) // MAIN_BATCH_ROWS >= cores:
             grouped = batched // MAIN_BATCH_ROWS * MAIN_BATCH_ROWS
-    with pl.spmd(workers, name_hint="load_kv_cache_page") as loaded:
+    with pl.spmd(workers, name_hint="load_kv_cache_page", deps=[ready]) as loaded:
         lane = pl.tile.get_block_idx()
         if fp4:
             for start in pl.range(lane * MAIN_BATCH_ROWS, grouped, workers * MAIN_BATCH_ROWS):
@@ -1958,7 +1959,7 @@ def prefill_window_kv(
     rope_positions: pl.Tensor,
 ):
     """Snapshot history and stage current rows before overwriting overlapping ring slots."""
-    history_loaded = load_kv_cache_page(window, history_slots, kv, 0, history_count, False)
+    history_loaded = load_kv_cache_page(window, history_slots, kv, 0, history_count, False, pl.system.task_invalid())
     # Cache publication can outlive attention's use of the shared workspace.
     current_kv = pl.create_tensor([pl.max(1, current_count), HEAD_DIM], dtype=pl.BF16)
     current_ready = kv_norm_rope(
@@ -1978,7 +1979,7 @@ def prefill_window_kv(
 def prepare_prefill_main(compressed: pl.Tensor, slots: pl.Tensor, count: pl.Scalar[pl.INDEX],
                          kv: pl.Tensor, main_offset: pl.Scalar[pl.INDEX]):
     """Called by a KV source after publication. Consumers keep this slice until the next source."""
-    _loaded = load_kv_cache_page(compressed, slots, kv, main_offset, count, True)
+    _loaded = load_kv_cache_page(compressed, slots, kv, main_offset, count, True, pl.system.task_invalid())
     return kv
 
 

@@ -14,6 +14,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 
 from config import (
+    CP_SIGNAL_STRIDE,
     CACHE_ROWS_DYN, HIST_DYN, MAIN_DYN,
     FLASH as M, RANKS_DYN, LOCAL_T_DYN, T_DYN, ORI_BLOCKS_DYN,
     CP_SIZE, PREFILL_ATTN_RANKS, PREFILL_MAX_TOKENS, WINDOW_CACHE_BYTES, CMP_BLOCKS_DYN, COMPRESSED_CACHE_BYTES,
@@ -359,7 +360,7 @@ def prefill_c1a_reuse_cp(
     # CP communication and row restoration.
     cp_hidden_window: pld.DistributedTensor,
     cp_short_window: pld.DistributedTensor[[REPLAY_MTE_ROWS, HEAD_DIM], pl.BF16],
-    cp_hidden_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
+    cp_hidden_arrived: pld.DistributedTensor[[CP_SIZE, CP_SIGNAL_STRIDE], pl.INT32],
     kv_restore_indices: pl.Tensor[[T_DYN], pl.INT32],
     cp_group_base: pl.Scalar[pl.INT32],
     cp_rank: pl.Scalar[pl.INT32],
@@ -472,7 +473,7 @@ def l2_prefill_c1a_reuse_cp(
     # CP communication and row restoration.
     cp_hidden_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, HEAD_DIM], pl.BF16],
     cp_short_window: pld.DistributedTensor[[REPLAY_MTE_ROWS, HEAD_DIM], pl.BF16],
-    cp_hidden_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
+    cp_hidden_arrived: pld.DistributedTensor[[CP_SIZE, CP_SIGNAL_STRIDE], pl.INT32],
     kv_restore_indices: pl.Tensor[[T_DYN], pl.INT32],
     global_rank: pl.Scalar[pl.INT32],
     attention_epoch: pl.Scalar[pl.INT32],
@@ -589,11 +590,11 @@ def l3_prefill_c1a_reuse_cp(
 ):
     cp_short_buffer = pld.alloc_window_buffer([REPLAY_MTE_ROWS, HEAD_DIM], dtype=pl.BF16)
     cp_hidden_buffer = pld.alloc_window_buffer([PREFILL_MAX_TOKENS, HEAD_DIM], dtype=pl.BF16)
-    cp_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, 1], dtype=pl.INT32)
+    cp_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, CP_SIGNAL_STRIDE], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
         cp_short_window = pld.window(cp_short_buffer, [REPLAY_MTE_ROWS, HEAD_DIM], dtype=pl.BF16)
         cp_hidden_window = pld.window(cp_hidden_buffer, [PREFILL_MAX_TOKENS, HEAD_DIM], dtype=pl.BF16)
-        cp_hidden_arrived = pld.window(cp_arrived_buffer, [CP_SIZE, 1], dtype=pl.INT32)
+        cp_hidden_arrived = pld.window(cp_arrived_buffer, [CP_SIZE, CP_SIGNAL_STRIDE], dtype=pl.INT32)
         rank_wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN] = wq_a_scale[rank]
         rank_wq_b_scale: pl.Tensor[[Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wq_b_scale[rank]
         rank_wkv_scale: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wkv_scale[rank]
