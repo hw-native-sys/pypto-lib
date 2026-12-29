@@ -154,7 +154,7 @@ __aicore__ void run_layer(const __gm__ TargetInputs& inputs, const __gm__ LayerD
     const auto& layer = layers[lid];
     const bool primed = h1_primes_target_layer(lid);
     TargetTrace trace{};
-    trace.hc_base = asc_k7_load(&carry->hc_base);
+    trace.hc_base = carry->hc_base;
 
 #if defined(ASC_K7_TARGET_SOURCE)
     if (layer.engram_pkt) {
@@ -197,9 +197,9 @@ __aicore__ void run_layer(const __gm__ TargetInputs& inputs, const __gm__ LayerD
     const bool owner = cluster == 0 && Role == GlobalTopology::vector_role_v0;
     if (h0_fault & kHcFailedEpoch) {
         if (owner) {
-            __builtin_cce_st_dev(asc_k7_load(&carry->faults) | h0_fault, &carry->faults, 0);
-            __builtin_cce_st_dev(1u, &carry->hc_failed, 0);
-            dsb(DSB_DDR);
+            carry->faults |= h0_fault;
+            carry->hc_failed = 1;
+            asc_k7_flush_carry(carry);
         }
         return;
     }
@@ -245,17 +245,13 @@ __aicore__ void run_layer(const __gm__ TargetInputs& inputs, const __gm__ LayerD
     }
 #endif
     if (owner) {
-        uint32_t faults = asc_k7_load(&carry->faults) | h0_fault | h1_fault;
-        if (active_u == 0 || active_u > kStepRows * kTargetTopK) faults |= kBadRouteCount;
-        __builtin_cce_st_dev(asc_k7_load(&carry->active_u_sum) + active_u, &carry->active_u_sum, 0);
-        __builtin_cce_st_dev(faults, &carry->faults, 0);
-        const uint32_t fused_hits = asc_k7_load(&carry->hc_fused_hits) + (h0_fault == 0) + (h1_fault == 0);
-        __builtin_cce_st_dev(fused_hits, &carry->hc_fused_hits, 0);
-        __builtin_cce_st_dev(static_cast<uint32_t>((h1_fault & kHcFailedEpoch) != 0), &carry->hc_failed, 0);
-        if (tail && h1_fault == 0) {
-            __builtin_cce_st_dev(static_cast<uint64_t>(draft_hc80_overlap(tail)), &carry->target_norm_ready, 0);
-        }
-        dsb(DSB_DDR);
+        carry->active_u_sum += active_u;
+        carry->faults |= h0_fault | h1_fault;
+        if (active_u == 0 || active_u > kStepRows * kTargetTopK) carry->faults |= kBadRouteCount;
+        carry->hc_fused_hits += (h0_fault == 0) + (h1_fault == 0);
+        carry->hc_failed = (h1_fault & kHcFailedEpoch) != 0;
+        if (tail && h1_fault == 0) carry->target_norm_ready = draft_hc80_overlap(tail);
+        asc_k7_flush_carry(carry);
     }
 }
 }  // namespace
@@ -276,8 +272,8 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
 
     const auto handles = asc_k7_handles(args);
     auto* carry = asc_k7_carry(args);
-    if (!asc_k7_load(&carry->hc_failed)) {
-        const int lid = static_cast<int>(asc_k7_load(args + 2));
+    if (!carry->hc_failed) {
+        const int lid = static_cast<int>(args[2]);
         if (!accepts_layer(lid)) {
             asc_k7_exit_fence();
             trap();

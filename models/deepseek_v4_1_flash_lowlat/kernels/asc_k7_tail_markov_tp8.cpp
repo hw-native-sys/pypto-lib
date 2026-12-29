@@ -55,9 +55,9 @@ __aicore__ inline void failed_receipt(__gm__ StepReceipt& receipt, __gm__ AscK7S
     if (!w.owner())
         return;
     __builtin_cce_st_dev(0u, reinterpret_cast<__gm__ uint32_t*>(&receipt.live), 0);
-    __builtin_cce_st_dev(asc_k7_load(&carry->active_u_sum), &receipt.active_u_sum, 0);
-    __builtin_cce_st_dev(asc_k7_load(&carry->rows), &receipt.active_rows, 0);
-    __builtin_cce_st_dev(asc_k7_load(&carry->faults) | extra_fault, &receipt.comm_fault_mask, 0);
+    __builtin_cce_st_dev(carry->active_u_sum, &receipt.active_u_sum, 0);
+    __builtin_cce_st_dev(carry->rows, &receipt.active_rows, 0);
+    __builtin_cce_st_dev(carry->faults | extra_fault, &receipt.comm_fault_mask, 0);
     __builtin_cce_st_dev(get_sys_cnt(), &receipt.device_end_tick, 0);
     dsb(DSB_DDR);
 }
@@ -67,8 +67,8 @@ __aicore__ inline void finish_receipt(__gm__ StepReceipt& receipt, const __gm__ 
     if (!w.owner())
         return;
     const uint32_t fault = packet.fault ? __builtin_cce_ld_dev(pointer<uint32_t>(packet.fault), 0) : kBadPacket;
-    const uint32_t all_faults = __builtin_cce_ld_dev(&carry->faults, 0) | fault;
-    if (!packet.commit || __builtin_cce_ld_dev(&carry->hc_failed, 0)) {
+    const uint32_t all_faults = carry->faults | fault;
+    if (!packet.commit || carry->hc_failed) {
         __builtin_cce_st_dev(0u, reinterpret_cast<__gm__ uint32_t*>(&receipt.live), 0);
     } else {
         const auto& commit = bind<CommitArgs>(packet.commit);
@@ -88,8 +88,8 @@ __aicore__ inline void finish_receipt(__gm__ StepReceipt& receipt, const __gm__ 
         for (int step = 0; step < kSpecDraftTokens; ++step)
             __builtin_cce_st_dev(__builtin_cce_ld_dev(pending + step * 16, 0), tokens + 1 + step, 0);
     }
-    __builtin_cce_st_dev(asc_k7_load(&carry->active_u_sum), &receipt.active_u_sum, 0);
-    __builtin_cce_st_dev(asc_k7_load(&carry->rows), &receipt.active_rows, 0);
+    __builtin_cce_st_dev(carry->active_u_sum, &receipt.active_u_sum, 0);
+    __builtin_cce_st_dev(carry->rows, &receipt.active_rows, 0);
     __builtin_cce_st_dev(all_faults, &receipt.comm_fault_mask, 0);
     __builtin_cce_st_dev(get_sys_cnt(), &receipt.device_end_tick, 0);
     dsb(DSB_DDR);
@@ -97,10 +97,10 @@ __aicore__ inline void finish_receipt(__gm__ StepReceipt& receipt, const __gm__ 
 
 __aicore__ inline void run_markov_tail(const __gm__ DraftTailPacket& packet, __gm__ AscK7StepCarry* carry,
                                        Worker w) {
-    if (asc_k7_load(&carry->hc_failed) || capture_fault(packet, carry, w))
+    if (carry->hc_failed || capture_fault(packet, carry, w))
         return;
     const EngineStages stages{packet.fault};
-    if (asc_k7_load(&carry->draft_mode) == kDraftPropose) {
+    if (carry->draft_mode == kDraftPropose) {
         const auto* layers = pointer<const DraftLayerPacket>(packet.draft_layers);
         const auto& h1 = bind<dsv41_k7::runtime::DraftCollectiveBinding>(layers[kDraftLayers - 1].moe_collective);
         const bool fused_head_norm = h1.layout.normalize != 0;
@@ -132,7 +132,7 @@ __aicore__ inline void run_markov_tail(const __gm__ DraftTailPacket& packet, __g
 #if defined(__DAV_CUBE__)
         // Disabled-mode promotion waits on ContextProjection. TailFront
         // already retired the real projection and drained its local credit.
-        if (asc_k7_load(&carry->draft_mode) == kDraftDisabled)
+        if (carry->draft_mode == kDraftDisabled)
             set_intra_block(PIPE_S, DraftTailContract::Intra::kContextProjection);
 #endif
         stages.promote_fallback(packet.accept, w.cluster, w.role);
@@ -150,10 +150,10 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
         auto* carry = asc_k7_carry(args);
         const auto& engine = dsv41_k7::draft::bind<EnginePacket>(handles[0]);
         const auto& run = dsv41_k7::draft::bind<EngineRun>(handles[1]);
-        const auto step = asc_k7_load(&carry->step_idx);
+        const auto step = carry->step_idx;
         if (engine.receipt_addr && step < run.step_limit) {
             auto& receipt = pointer<StepReceipt>(engine.receipt_addr)[step];
-            if (asc_k7_load(&carry->hc_failed)) {
+            if (carry->hc_failed) {
                 failed_receipt(receipt, carry, w);
             } else if (engine.draft_addr) {
                 const auto& packet = dsv41_k7::draft::bind<DraftTailPacket>(engine.draft_addr);

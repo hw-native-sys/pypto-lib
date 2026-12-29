@@ -30,7 +30,7 @@ using namespace asc_k7_tail;
 
 __aicore__ inline void run_layer(const __gm__ EnginePacket& engine, __gm__ AscK7StepCarry* carry,
                                  Worker w, int layer) {
-    if (asc_k7_load(&carry->hc_failed) || asc_k7_load(&carry->draft_mode) != kDraftPropose)
+    if (carry->hc_failed || carry->draft_mode != kDraftPropose)
         return;
     const auto& packet = bind<DraftTailPacket>(engine.draft_addr);
     if (capture_fault(packet, carry, w))
@@ -87,7 +87,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     if (asc_k7_tail::valid_grid(args, w)) {
         const auto handles = asc_k7_handles(args);
         auto* carry = asc_k7_carry(args);
-        const auto layer = asc_k7_load(args + 2);
+        const auto layer = args[2];
         if (layer >= 0 && layer < dsv41_k7::kDraftLayers)
             run_layer(dsv41_k7::draft::bind<dsv41_k7::EnginePacket>(handles[0]), carry, w, static_cast<int>(layer));
         else
