@@ -25,6 +25,21 @@ MODEL = ROOT / "models/deepseek_v4_1_flash_pd6"
 ADAPTER = ROOT / ".github/scripts/deepseek-v4-flash-pd6-vllm-kernel"
 
 
+def test_ep_chip_calendar_keys():
+    for module, entry, key in (
+        ("decode_moe", "l2_megamoe", "local_num_tokens"),
+        ("dspark_drafter", "_dspark_prefill_context_kv_rank", "active_tokens"),
+        ("mega_moe", "local_compute_test", "0"),
+    ):
+        tree = ast.parse((MODEL / f"{module}.py").read_text(encoding="utf-8"))
+        chip = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == entry)
+        calls = [
+            node.value for node in chip.body if isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Call) and ast.unparse(node.value.func) == "pl.system.set_outer_calendar_hash"
+        ]
+        assert [ast.unparse(call) for call in calls] == [f"pl.system.set_outer_calendar_hash({key})"], entry
+
+
 def test_pd6_serving_contract():
     # Other models also import top-level modules named config and decode_fwd.
     env = dict(os.environ, TORCH_DEVICE_BACKEND_AUTOLOAD="0", ASCEND_RT_VISIBLE_DEVICES="-1")

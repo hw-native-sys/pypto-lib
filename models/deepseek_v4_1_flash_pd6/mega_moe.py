@@ -251,6 +251,7 @@ def local_compute_test(
     rank: pl.Scalar[pl.INT32],
 ):
     """Validate expert rows through the production EP pipeline."""
+    pl.system.set_outer_calendar_hash(0)
     recv_x_flat = pl.reshape(normalized, [_TEST_EXPERTS * _TEST_ROWS, D])
     indices = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
     route_weights = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.FP32)

@@ -346,6 +346,7 @@ def l2_megamoe(
     """Apply the previous attention post and run the current FFN."""
     previous.bind_dynamic(0, T_DYN)
     local_num_tokens = pl.read(num_tokens, [ep_rank])
+    pl.system.set_outer_calendar_hash(local_num_tokens)
     mhc_rows = pl.tensor.dim(previous, 0)
     x_norm = pl.create_tensor([mhc_rows, D], dtype=pl.BF16)
     mega_mhc_moe(
