@@ -80,6 +80,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
         carry->hc_failed = rows != kStepRows;
         carry->draft_mode = 0;
         carry->step_idx = step;
+        carry->target_norm_ready = 0;
         asc_k7_flush_carry(carry);
     }
     asc_k7_exit_fence();

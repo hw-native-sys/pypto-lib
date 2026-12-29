@@ -60,6 +60,7 @@ __aicore__ inline __attribute__((always_inline)) void commit_cycle(const __gm__ 
 #include "ascend_kernels/draft/native_draft_bindings_context.hpp"
 } // namespace dsv41_k7::draft, opened by native_draft_bindings_front.hpp
 #endif
+#include "asc_k7_tail_ahead.hpp"
 #undef GlobalTensor
 #pragma clang section rodata=""
 
@@ -107,30 +108,6 @@ __aicore__ inline bool valid_head(const __gm__ HeadPacket& head, uint32_t rows, 
            head.norm && head.normalized && head.weights && head.logits;
 }
 
-__aicore__ inline void set_epochs(const __gm__ DraftTailPacket& packet, Worker w) {
-#if defined(__DAV_VEC__)
-    using namespace dsv41::aux;
-    if (w.owner()) {
-        const auto& commit = bind<CommitArgs>(packet.commit);
-        auto* state = pointer<uint32_t>(commit.state);
-        const auto generation = static_cast<uint32_t>(__builtin_cce_ld_dev(state + 2, 0)) + 1;
-        const auto& select = bind<DraftSelectBinding>(packet.target_select);
-        const auto& context = bind<DraftContextBinding>(packet.draft_context);
-        const auto& first = bind<DraftLayerPacket>(packet.draft_layers);
-        const auto& attention = bind<DraftAttentionBinding>(first.attention);
-        auto* head = pointer<LmHeadArgs>(select.native_head);
-        auto* markov = pointer<MarkovPacket<kSpecDraftTokens>>(packet.markov);
-        __builtin_cce_st_dev(generation, &head->mesh.epoch, 0);
-        __builtin_cce_st_dev(generation, &markov->mesh.epoch, 0);
-        __builtin_cce_st_dev(generation, &pointer<Mesh>(context.main_mesh)->epoch, 0);
-        const auto notice = static_cast<uint32_t>(__builtin_cce_ld_dev(pointer<uint32_t>(attention.hc_notice), 0));
-        __builtin_cce_st_dev(notice / resident::hc_overlap::CreditsPerEpoch + 1,
-                             pointer<uint32_t>(attention.hc_epoch), 0);
-    }
-#endif
-    dsv41_k7::runtime::join_dispatch();
-}
-
 __aicore__ inline void run_front(const __gm__ EnginePacket& engine, __gm__ AscK7StepCarry* carry, Worker w) {
     if (carry->hc_failed)
         return;
@@ -152,10 +129,18 @@ __aicore__ inline void run_front(const __gm__ EnginePacket& engine, __gm__ AscK7
         return;
     }
 
-    set_epochs(packet, w);
-    const EngineStages stages{packet.fault, false};
-    stages.target_norm(packet.target_head, w.cluster, w.role);
-    join();
+    const bool target_norm_ready = carry->target_norm_ready != 0;
+    if (target_norm_ready && w.cluster != get_block_idx()) {
+        trap();
+        return;
+    }
+    const EngineStages stages{packet.fault, target_norm_ready};
+    if (!target_norm_ready) {
+        if (w.owner()) publish_epochs(packet);
+        dsv41_k7::runtime::join_dispatch();
+        stages.target_norm(packet.target_head, w.cluster, w.role);
+        join();
+    }
     stages.target_project(packet.target_select, packet.target_head, packet.draft_context, w.cluster, w.role,
                           nullptr, packet.accept, packet.draft_layers);
     stages.target_select(packet.target_select, packet.target_head, packet.draft_context, w.cluster, w.role);

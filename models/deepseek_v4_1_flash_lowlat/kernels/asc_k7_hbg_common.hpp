@@ -20,10 +20,11 @@ struct alignas(64) AscK7StepCarry {
     uint32_t hc_failed;
     uint32_t draft_mode;
     uint32_t step_idx;
-    uint64_t reserved[12];
+    uint64_t target_norm_ready;
+    uint64_t reserved[11];
 };
 static_assert(sizeof(AscK7StepCarry) == 128);
-static_assert(alignof(AscK7StepCarry) == 64 && offsetof(AscK7StepCarry, reserved) == 32);
+static_assert(alignof(AscK7StepCarry) == 64 && offsetof(AscK7StepCarry, target_norm_ready) == 32);
 
 #if defined(__CCE_AICORE__)
 #include <pto/pto-inst.hpp>

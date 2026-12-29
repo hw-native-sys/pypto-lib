@@ -16,8 +16,6 @@
 #define DSV41_MOE_TARGET_LEAF
 #define run_markov_k7 __attribute__((internal_linkage)) run_markov_k7
 #define target_prepare __attribute__((internal_linkage)) target_prepare
-#define native_prime_after_w2 __attribute__((internal_linkage)) native_prime_after_w2
-#define prime_after_w2 native_prime_after_w2
 #define prepare_layer_lookup __attribute__((internal_linkage)) prepare_layer_lookup
 #define prepare_layer_projection __attribute__((internal_linkage)) prepare_layer_projection
 #define finish_layer __attribute__((internal_linkage)) finish_layer
@@ -31,34 +29,68 @@
 
 // Keep native read-only tables in the .text payload that Simpler uploads.
 #pragma clang section rodata=".text.asc_k7.rodata"
-#if defined(__DAV_VEC__) && (defined(ASC_K7_TARGET_SOURCE) || defined(ASC_K7_TARGET_SWA))
+#if defined(__DAV_VEC__)
 #include "asc_k7_tensor.hpp"
 #define GlobalTensor AscK7GlobalTensor
 #endif
 #include "runtime/native_k7_layers.cpp"
+#if !defined(ASC_K7_TARGET_SWA) && !defined(ASC_K7_TARGET_SOURCE)
+#include "asc_k7_tail_ahead.hpp"
+#endif
 #undef GlobalTensor
 #pragma clang section rodata=""
 
-#undef prime_after_w2
-#undef native_prime_after_w2
+#if defined(STREAM_HANDOFF) && STREAM_HANDOFF
+#error "The per-layer HBG path owns the Reuse entry and exit receipts."
+#endif
+
 #undef prepare_layer_lookup
 #undef prepare_layer_projection
 #undef finish_layer
 
-// These native extension points are guarded by zero arguments in this
-// wrapper. Reject any accidental activation without linking their hot paths.
 namespace dsv41_k7::runtime {
-#if defined(__DAV_CUBE__)
-__aicore__ inline void prime_after_w2(TargetTrace&, int, int) { trap(); }
+__aicore__ inline bool draft_hc80_overlap(uint64_t address) {
+#if !defined(ASC_K7_TARGET_SWA) && !defined(ASC_K7_TARGET_SOURCE)
+    using namespace dsv41::aux;
+    using namespace dsv41_k7::draft;
+    if (!address) return false;
+    const auto& packet = *pointer<const DraftTailPacket>(address);
+    if (packet.version != kDraftTailAbi || !packet.draft_layers || !packet.draft_context ||
+        !packet.target_head || !packet.commit) return false;
+    const auto& head = *pointer<const HeadPacket>(packet.target_head);
+    const auto& first = *pointer<const DraftLayerPacket>(packet.draft_layers);
+    return head.weight_layout == kHeadKPanels && head.weights && first.attention &&
+        pointer<const DraftAttentionBinding>(first.attention)->mla_v9;
+#else
+    return false;
 #endif
-__aicore__ inline bool draft_hc80_overlap(uint64_t) { trap(); return false; }
-__aicore__ inline void draft_target_norm_ahead(uint64_t, int, int, TargetTrace&) { trap(); }
 }
+
+__aicore__ inline void draft_target_norm_ahead(uint64_t address, int cluster, int role, TargetTrace&) {
+#if !defined(ASC_K7_TARGET_SWA) && !defined(ASC_K7_TARGET_SOURCE)
+    using namespace dsv41::aux;
+    using namespace dsv41_k7::draft;
+    const auto& packet = *pointer<const DraftTailPacket>(address);
+    const auto& head_packet = *pointer<const HeadPacket>(packet.target_head);
+#if defined(__DAV_VEC__)
+    if (role != GlobalTopology::vector_role_v0 || cluster >= kPaddedRows) return;
+    lm_rms::mk_aux_lm_rms(pointer<int64_t>(head_packet.norm));
+    if (cluster == 0) asc_k7_tail::publish_epochs(packet);
+    pto::PtoSetWaitFlag<PIPE_MTE3, PIPE_S>();
+    dsb(DSB_DDR);
+#else
+    head::preload_head_k256<head::Schedule::TargetWithTap>(head_packet, cluster);
+#endif
+#endif
+}
+} // namespace dsv41_k7::runtime
+
+#if defined(ASC_K7_TARGET_SOURCE)
 namespace dsv41_k7::engram {
 __aicore__ inline void reject_lookahead(const __gm__ LayerPacket&, int, int) { trap(); }
 }
-
 #define prepare_layer_lookup reject_lookahead
+#endif
 #include "runtime/engine_leaves.cpp"
 #undef prepare_layer_lookup
 
@@ -81,22 +113,18 @@ __aicore__ bool accepts_layer(int lid) {
 }
 
 template <int Role>
-__aicore__ void run_layer(const __gm__ TargetInputs& inputs, const __gm__ LayerDesc& layer,
-                          __gm__ AscK7StepCarry* carry, int lid, int cluster) {
+__aicore__ void run_layer(const __gm__ TargetInputs& inputs, const __gm__ LayerDesc* layers,
+                          __gm__ AscK7StepCarry* carry, uint64_t draft, int lid, int cluster) {
+    const auto& layer = layers[lid];
+    const bool primed = h1_primes_target_layer(lid);
     TargetTrace trace{};
     trace.hc_base = carry->hc_base;
 
 #if defined(ASC_K7_TARGET_SWA) || defined(ASC_K7_TARGET_SOURCE)
     if (layer.engram_pkt) {
-        // Keep the GM lookup, projection and exchange inside the Engram task.
-        const auto& packet = *reinterpret_cast<const __gm__ engram::LayerPacket*>(layer.engram_pkt);
-        if constexpr (Role != 0) engram::prepare_layer_lookup(packet, cluster, Role);
-        join_dispatch();
-        if constexpr (Role == 0) engram::prepare_layer_projection(packet);
-        join_dispatch();
-        engram::finish_layer(packet);
+        engram::finish_layer(*reinterpret_cast<const __gm__ engram::LayerPacket*>(layer.engram_pkt));
     }
-    if (!h1_primes_target_layer(lid)) {
+    if (!primed) {
         target_onehop_attention(layer.attn_hc_pkt, layer.h0_comm_pkt, lid, cluster, Role, trace);
     }
 #endif
@@ -104,7 +132,7 @@ __aicore__ void run_layer(const __gm__ TargetInputs& inputs, const __gm__ LayerD
 #if defined(__DAV_CUBE__)
     // Both Source fronts and Reuse consume exactly one Cube RMS receipt
     // when H1 produced the input in the previous task.
-    if (h1_primes_target_layer(lid)) {
+    if (primed) {
         ffts_cross_core_sync(PIPE_FIX, pto::getFFTSMsg(0, pto::SYNC_AIC_FLAG));
     }
 #endif
@@ -115,14 +143,14 @@ __aicore__ void run_layer(const __gm__ TargetInputs& inputs, const __gm__ LayerD
     if constexpr (Role == GlobalTopology::vector_role_v1) {
 #ifdef __DAV_VEC__
         target_attention_v1(layer.attn_pkt, inputs, lid, cluster, trace, h0.producer_ready,
-                            false, layer.h0_comm_pkt, hc.fresh);
+                            primed, layer.h0_comm_pkt, hc.fresh);
 #endif
     } else {
         target_attention(layer.attn_pkt, inputs, lid, cluster, Role, trace, h0.producer_ready,
-                         false, 0, layer.h0_comm_pkt, hc.fresh);
+                         primed, 0, layer.h0_comm_pkt, hc.fresh);
     }
 #else
-    target_reuse_attention(layer.attn_pkt, layer.h0_comm_pkt, lid, cluster, Role, trace, false);
+    target_reuse_attention(layer.attn_pkt, layer.h0_comm_pkt, lid, cluster, Role, trace, primed);
 #endif
 
 #if defined(__DAV_CUBE__)
@@ -140,20 +168,42 @@ __aicore__ void run_layer(const __gm__ TargetInputs& inputs, const __gm__ LayerD
         return;
     }
 
-    trace.prime_mla = 0;
+    const int next = lid + 1;
+#if defined(ASC_K7_TARGET_SOURCE)
+    constexpr uint64_t next_engram = 0;
+#elif defined(ASC_K7_TARGET_SWA)
+    const uint64_t next_engram = lid == 0 ? layers[next].engram_pkt : 0;
+#else
+    const uint64_t next_engram = lid == kEngramLayers[1] - 1 ? layers[next].engram_pkt : 0;
+#endif
+#if defined(__DAV_CUBE__)
+    // W2 queues the immutable L1 panels after its last extraction.
+    trace.prime_mla = h1_primes_target_layer(next) ? layers[next].attn_pkt : 0;
+#endif
     const auto epoch = target_hc_generation(trace.hc_base, lid, true);
     uint32_t active_u;
 #if defined(__DAV_VEC__)
     if constexpr (Role == GlobalTopology::vector_role_v1) {
-        active_u = run_target_moe_bound_v1(layer.moe_pkt, cluster, trace, 0, epoch, lid, layer.h1_comm_pkt, 0);
+        active_u = run_target_moe_bound_v1(layer.moe_pkt, cluster, trace, 0, epoch, lid, layer.h1_comm_pkt, next_engram);
     } else
 #endif
     {
         active_u = run_target_moe_bound(layer.moe_pkt, cluster, Role, trace, 0, epoch, 0, lid,
-                                        layer.h1_comm_pkt, 0);
+                                        layer.h1_comm_pkt, next_engram);
     }
 
-    const auto h1_fault = target_onehop(layer.h1_comm_pkt, lid, true, cluster, Role, trace, 0, 0, 0, 0);
+#if defined(ASC_K7_TARGET_SWA) || defined(ASC_K7_TARGET_SOURCE)
+    constexpr uint64_t tail = 0;
+#else
+    const uint64_t tail = next == kTargetLayers ? draft : 0;
+#endif
+#if defined(__DAV_CUBE__)
+    if (next_engram) {
+        engram::prepare_layer_projection(*reinterpret_cast<const __gm__ engram::LayerPacket*>(next_engram));
+    }
+    if (draft_hc80_overlap(tail)) draft_target_norm_ahead(tail, cluster, Role, trace);
+#endif
+    const auto h1_fault = target_onehop(layer.h1_comm_pkt, lid, true, cluster, Role, trace, 0, 0, 0, tail);
 #if defined(__DAV_CUBE__)
     const auto& h1 = *reinterpret_cast<const __gm__ TargetOneHop*>(layer.h1_comm_pkt);
     if (h1.carry_z && h1_fault == 0) {
@@ -166,6 +216,7 @@ __aicore__ void run_layer(const __gm__ TargetInputs& inputs, const __gm__ LayerD
         if (active_u == 0 || active_u > kStepRows * kTargetTopK) carry->faults |= kBadRouteCount;
         carry->hc_fused_hits += (h0_fault == 0) + (h1_fault == 0);
         carry->hc_failed = (h1_fault & kHcFailedEpoch) != 0;
+        if (tail && h1_fault == 0) carry->target_norm_ready = draft_hc80_overlap(tail);
         asc_k7_flush_carry(carry);
     }
 }
@@ -199,12 +250,12 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
         const auto* layers = reinterpret_cast<const __gm__ LayerDesc*>(engine->layers_addr);
 #if defined(__DAV_VEC__)
         if (role == GlobalTopology::vector_role_v1) {
-            run_layer<GlobalTopology::vector_role_v1>(*inputs, layers[lid], carry, lid, cluster);
+            run_layer<GlobalTopology::vector_role_v1>(*inputs, layers, carry, engine->draft_addr, lid, cluster);
         } else {
-            run_layer<GlobalTopology::vector_role_v0>(*inputs, layers[lid], carry, lid, cluster);
+            run_layer<GlobalTopology::vector_role_v0>(*inputs, layers, carry, engine->draft_addr, lid, cluster);
         }
 #else
-        run_layer<0>(*inputs, layers[lid], carry, lid, cluster);
+        run_layer<0>(*inputs, layers, carry, engine->draft_addr, lid, cluster);
 #endif
     }
     asc_k7_exit_fence();
