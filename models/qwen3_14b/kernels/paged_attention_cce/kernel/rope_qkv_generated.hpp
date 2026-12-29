@@ -8,10 +8,8 @@
 // the Q-RMSNorm tile row count; 128 is both HEAD_DIM and the item bound at the
 // padded batch). There is no safe local edit -- regenerate instead:
 //
-//     python models/qwen3_14b/rope_qkv_regen.py -p a2a3
-//
-// then re-wrap the emitted build_output/_jit_rope_qkv_regen_*/kernels/aiv/
-// rope_qkv.cpp with tools described in that module's docstring.
+// Call regenerate() as documented in models/qwen3_14b/rope_qkv_regen.py.
+// Merge the staged body and parameter table into this header.
 //
 // Machine-readable provenance. These banners live in the HAND-WRITTEN preamble,
 // not the generated body, so they survive regeneration (which renumbers every

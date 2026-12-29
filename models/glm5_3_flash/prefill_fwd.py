@@ -14,7 +14,6 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-import argparse
 import os
 import dataclasses
 import json
@@ -2445,22 +2444,8 @@ def run_self_tests(model: Glm53FlashConfig = FLASH, checkpoint_root: str | None 
     print("prefill reference self-test: ALL PASS")
 
 
-def run_weight_checks(argv=None):
-    """CPU golden: layout, fusion and sharding against direct slicing.
-
-    Host-side only, but the a2a3 sweep invokes every model file as
-    ``python <file> -p a2a3 -d <ids>``, so the same switches are accepted and
-    ignored. ``--tp`` / ``--ep`` are read by ``config.py`` at import time.
-    """
-    import argparse
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument("-p", "--platform", dest="backend_type", choices=["a2a3", "a5"], default="a2a3")
-    parser.add_argument("--sim", dest="execution_mode", action="store_true")
-    parser.add_argument("-d", "--device", type=str, default="0")
-    parser.add_argument("--tp", type=int, default=TP_SIZE)
-    parser.add_argument("--ep", type=int, default=16)
-    parser.parse_args(argv)
+def run_weight_checks():
+    """Check weight layout, fusion and sharding against direct CPU slicing."""
     torch.manual_seed(23)
 
     def pieces(rows: int, width: int) -> tuple[torch.Tensor, ...]:
@@ -3249,28 +3234,3 @@ def run_weight_checks(argv=None):
             raise AssertionError("host bytes must be the head plus the embedding table")
         assert resident.plan(0).device_bytes == resident.bytes_per_rank
     print("[GOLDEN] PASS weights resident budget (TP16/EP16 21.12 GB, TP1/EP16 34.91 GB, headers only)")
-
-
-def run_reference_checks_cli(argv=None) -> None:
-    """Run the CPU self-test and optionally probe a real W8A8 checkpoint."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--checkpoint", type=str, default=None, help="optional real W8A8 checkpoint root for a read/dequant/coverage smoke")
-    args = parser.parse_args(argv)
-    # Tiny-tensor CPU math parallelizes badly past a few dozen threads (this
-    # host defaults to 320); cap the self-test only, library imports stay pure.
-    torch.set_num_threads(min(32, torch.get_num_threads()))
-    run_self_tests(checkpoint_root=args.checkpoint)
-
-
-def main(argv=None):
-    """Run bounded CPU contracts; generation is owned by pypto-serving."""
-    parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--check", choices=["reference", "weights"], default="weights")
-    selected, remaining = parser.parse_known_args(argv)
-    if selected.check == "reference":
-        return run_reference_checks_cli(remaining)
-    return run_weight_checks(remaining)
-
-
-if __name__ == "__main__":
-    main()
