@@ -43,14 +43,15 @@ LI_INCLUDES = (
 )
 
 
-def indexer_source(section: str) -> Path:
+def indexer_source(section: str, *headers: str) -> Path:
     """Compile a single stage from the shared Lightning Indexer source."""
     kernel = KERNEL_DIR / "lightning_indexer.cpp"
-    return materialize_kernel_source(f'#define INDEXER_{section}\n#include "{kernel.name}"\n', kernel)
+    dependencies = tuple(KERNEL_DIR / header for header in headers)
+    return materialize_kernel_source(f'#define INDEXER_{section}\n#include "{kernel.name}"\n', kernel, *dependencies)
 
 
 PROJECTION = indexer_source("PROJECTION")
-QUERY = indexer_source("QUERY")
+QUERY = indexer_source("QUERY", "index_query.hpp")
 SELECT = indexer_source("SELECT")
 
 
