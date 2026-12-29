@@ -11,6 +11,11 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 out="${PYPTO_PROG_BUILD_DIR:-build_output}/kimi_k3_2_flash"
 mkdir -p "$out"
+case "${1:-verify}" in
+    verify) source_name=mega ;;
+    prefill) source_name=prefill ;;
+    *) echo "Usage: bash build.sh [verify|prefill]" >&2; exit 2 ;;
+esac
 bisheng -O3 -std=c++17 -xcce --npu-arch=dav-3510 -fPIC -shared \
-    -I"$ASCEND_HOME_PATH/asc/include" models/kimi_k3_2_flash/kernels/mega.cpp \
-    -L"$ASCEND_HOME_PATH/lib64" -lprofapi -o "$out/mega.so"
+    -I"$ASCEND_HOME_PATH/asc/include" "models/kimi_k3_2_flash/kernels/$source_name.cpp" \
+    -L"$ASCEND_HOME_PATH/lib64" -lprofapi -o "$out/$source_name.so"

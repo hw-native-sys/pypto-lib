@@ -293,3 +293,18 @@ __aicore__ inline void auxiliary(__gm__ BF *x, __gm__ BF *wa, __gm__ BF *wb, __g
     }
     pipe_barrier(PIPE_ALL);
 }
+
+template <int Heads, int M>
+__aicore__ inline void project_decay(Grid grid, __gm__ BF *c, __gm__ BF *wa, __gm__ BF *wb, __gm__ BF *wbet,
+                                     __gm__ BF *g, __gm__ BF *beta, int begin, int end) {
+    constexpr int Q = Heads * DK, BN = Heads < 16 ? 16 : Heads;
+    constexpr int Parts = Heads == 64 ? 4 : 1;
+    int panels = (end - begin + M - 1) / M;
+    for (int job = grid.id; job < panels * Parts; job += grid.workers) {
+        int row = begin + job / Parts * M, part = job % Parts;
+        if (end - row < M)
+            auxiliary<Heads, 64, Parts>(c + row * Latent, wa, wb, wbet, g + row * Q, beta + row * BN, part);
+        else
+            auxiliary<Heads, M, Parts>(c + row * Latent, wa, wb, wbet, g + row * Q, beta + row * BN, part);
+    }
+}

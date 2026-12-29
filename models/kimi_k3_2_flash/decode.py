@@ -20,11 +20,22 @@ import torch.nn.functional as F
 
 from golden import ScalarSpec, TensorSpec, ratio_allclose, run, validate_golden
 from models.kimi_k3_2_flash.config import DK, DV, HIDDEN, LATENT, TP1_BATCHES, TP8_BATCHES
-from models.kimi_k3_2_flash.utils import Kernel
+from models.kimi_k3_2_flash.utils import (
+    BF,
+    F8,
+    FP,
+    Kernel,
+    checked_tensor,
+    pack_nz,
+    projection_inputs,
+    projection_tensors,
+    quantize,
+    unpack,
+)
 
-BF = torch.bfloat16
-FP = torch.float32
-F8 = torch.float8_e4m3fn
+_ROWS = pl.dynamic("KDA_VERIFY_ROWS")
+_BATCH = pl.dynamic("KDA_VERIFY_BATCH")
+_BLOCKS = pl.dynamic("KDA_STATE_BLOCKS")
 POOLS = ("pool", "state", "u", "k", "d")
 
 _EXTERN = Path(__file__).resolve().parent / "kernels" / "extern.cpp"
@@ -76,8 +87,8 @@ def _verify_task(
 
 @pl.jit
 def verify_program(
-    x: pl.Tensor,
-    xs: pl.Tensor,
+    x: pl.Tensor[[_ROWS, HIDDEN], pl.UINT8],
+    xs: pl.Tensor[[_ROWS, HIDDEN // 32], pl.UINT8],
     wc: pl.Tensor,
     wcs: pl.Tensor,
     gain: pl.Tensor,
@@ -94,8 +105,8 @@ def verify_program(
     wo: pl.Tensor,
     wos: pl.Tensor,
     filter: pl.Tensor,
-    ids: pl.Tensor,
-    counts: pl.Tensor,
+    ids: pl.Tensor[[_BATCH], pl.INT32],
+    counts: pl.Tensor[[_BATCH], pl.INT32],
     a: pl.Tensor,
     bias: pl.Tensor,
     pool: pl.InOut[pl.Tensor],
@@ -103,16 +114,27 @@ def verify_program(
     u: pl.InOut[pl.Tensor],
     k: pl.InOut[pl.Tensor],
     d: pl.InOut[pl.Tensor],
-    out: pl.Out[pl.Tensor],
-    latent: pl.Out[pl.Tensor],
+    out: pl.Out[pl.Tensor[[_ROWS, HIDDEN], pl.BF16]],
+    latent: pl.Out[pl.Tensor[[_ROWS, LATENT], pl.BF16]],
     scale: pl.Scalar[pl.FP32],
     lower: pl.Scalar[pl.FP32],
     eps: pl.Scalar[pl.FP32],
-    scratch_size: pl.constexpr,
+    row_bytes: pl.constexpr,
 ):
-    # Every specialization has one fixed task. Its barriers need all workers together.
+    x.bind_dynamic(0, _ROWS)
+    xs.bind_dynamic(0, _ROWS)
+    out.bind_dynamic(0, _ROWS)
+    latent.bind_dynamic(0, _ROWS)
+    ids.bind_dynamic(0, _BATCH)
+    counts.bind_dynamic(0, _BATCH)
+    pool.bind_dynamic(0, _BLOCKS)
+    state.bind_dynamic(0, _BLOCKS)
+    u.bind_dynamic(0, _BLOCKS)
+    k.bind_dynamic(0, _BLOCKS)
+    d.bind_dynamic(0, _BLOCKS)
+    # The single task requires all workers to reach the same barriers.
     pl.system.set_outer_calendar_hash(0)
-    scratch = pl.create_tensor([scratch_size], dtype=pl.UINT8)
+    scratch = pl.create_tensor([pl.tensor.dim(x, 0) * row_bytes], dtype=pl.UINT8)
     workers = pl.system.available_cluster_count()
     with pl.spmd(workers, sync_start=True, name_hint="mega_kda_verify"):
         _verify_task(
@@ -166,23 +188,14 @@ def scratch_bytes(rows, heads):
     return rows * (3 * LATENT + LATENT // 32 + 12 * width + width // 32 + 2 * max(16, heads))
 
 
-def _workspace_bytes(rows, heads):
+def _workspace_row_bytes(heads):
     # The graph returns the BF16 latent separately. The FP32 projection
     # and the MXFP8 input to Wo share storage across the last norm barrier.
     width = heads * DV
     shared = max(LATENT * FP.itemsize, width + width // 32)
     value = width * FP.itemsize if heads == 64 else 0
     decay_and_beta = (heads * DK + max(16, heads)) * BF.itemsize
-    return rows * (LATENT + LATENT // 32 + shared + value + decay_and_beta)
-
-
-def pack_nz(matrix):
-    """Pack [N,K] into physical [K/C0, ceil(N/16)*16, C0] with 32-byte C0."""
-    n, k = matrix.shape
-    c0 = 32 // matrix.element_size()
-    if n % 16:
-        matrix = F.pad(matrix, (0, 0, 0, 16 - n % 16))
-    return matrix.view(-1, k // c0, c0).transpose(0, 1).contiguous()
+    return LATENT + LATENT // 32 + shared + value + decay_and_beta
 
 
 def bind_arguments(args, out, scratch, scale, lower_bound, eps, host_device):
@@ -197,41 +210,13 @@ def bind_arguments(args, out, scratch, scale, lower_bound, eps, host_device):
     length = args["pool"].size(1)
     if not blocks or length < steps + 2:
         raise ValueError("Expected at least one block and S + 2 convolution rows")
-    if not -5 <= lower_bound <= 0 or not torch.finfo(FP).tiny <= eps <= torch.finfo(FP).max:
-        raise ValueError("Invalid decay lower bound or normalization epsilon")
-    if not abs(scale) <= torch.finfo(FP).max:
-        raise ValueError("Expected a finite FP32 query scale")
     device = args["x"].device
-    if host_device is not None and device.type != "cpu":
-        raise ValueError("Host validation requires CPU tensors")
-    tensors = {}
+    tensors = projection_tensors(args, scale, lower_bound, eps, host_device)
 
     def bind(name, dtype, shape, tensor=None):
         value = args[name] if tensor is None else tensor
-        layout = value.is_contiguous()
-        if name in POOLS and value.ndim > 1 and value.size(0) > 0:
-            layout = value[0].is_contiguous() and value.stride(0) >= value[0].numel()
-        if value.device != device or value.dtype != dtype or value.shape != shape or not layout:
-            raise ValueError(f"Invalid {name}, expected {dtype} {shape} on {device}")
-        tensors[name] = value
+        tensors[name] = checked_tensor(name, value, dtype, shape, device, paged=name in POOLS)
 
-    def mx(name, n, k):
-        bind(name, F8, (k // 32, n, 32))
-        bind(name + "s", torch.uint8, (n, k // 32))
-
-    bind("x", F8, (rows, HIDDEN))
-    bind("xs", torch.uint8, (rows, HIDDEN // 32))
-    mx("wc", LATENT, HIDDEN)
-    bind("gain", BF, (LATENT,))
-    mx("wqk", width, LATENT)
-    mx("wv", width, HIDDEN)
-    bind("wa", BF, (LATENT // 16, DK, 16))
-    bind("wb", BF, (DK // 16, heads * DK, 16))
-    bind("wbet", BF, (LATENT // 16, max(16, heads), 16))
-    mx("wg", width, LATENT)
-    bind("norm", FP, (DV,))
-    mx("wo", HIDDEN, width)
-    bind("filter", FP, (4, 2 * width))
     bind("pool", BF, (blocks, length, 2 * width))
     bind("state", FP, (blocks, heads, DV, DK))
     bind("u", FP, (blocks, heads, steps, DV))
@@ -256,22 +241,6 @@ def verify(kernel, args, out, scratch, *, scale=DK**-0.5, lower_bound=-5.0, eps=
     tensors, integers = bind_arguments(args, out, scratch, scale, lower_bound, eps, host_device)
     kernel.run(tensors, (scale, lower_bound, eps), integers, host_device=host_device)
     return out, args["pool"], args["u"], args["k"], args["d"]
-
-
-def quantize(x):
-    """Round to BF16, then use OCP group-32 scale selection and saturating E4M3."""
-    values = x.bfloat16().float().unflatten(-1, (-1, 32))
-    maximum = values.abs().amax(-1)
-    exponent = torch.frexp(maximum)[1]
-    codes = (exponent + 118).clamp(0, 254).byte()
-    codes[maximum == 0] = 0
-    inverse = torch.where(codes > 0, torch.exp2(127 - codes.float()), 0.0)
-    payload = (values * inverse.unsqueeze(-1)).clamp(-448, 448).to(F8)
-    return payload.flatten(-2), codes
-
-
-def unpack(payload, scales):
-    return (payload.float().unflatten(-1, (-1, 32)) * torch.exp2(scales.float() - 127).unsqueeze(-1)).flatten(-2)
 
 
 def reference(args, steps, scale, lower, eps):
@@ -313,7 +282,8 @@ def reference(args, steps, scale, lower, eps):
     inner = F.linear(latent.float(), args["wa"].float()).bfloat16()
     raw_d = F.linear(inner.float(), args["wb"].float()).bfloat16().view_as(q)
     d = (lower * torch.sigmoid(args["a"].exp()[:, None] * (raw_d.float() + args["bias"]))).exp()
-    beta = F.linear(latent.float(), args["wbet"].float()).bfloat16().view(batch, steps, heads, 1).float().sigmoid()
+    beta = F.linear(latent.float(), args["wbet"].float()).bfloat16()
+    beta = beta.view(batch, steps, heads, 1).float().sigmoid()
     state = args["state"][ids]
     updates, outputs = [], []
     for t in range(steps):
@@ -343,23 +313,7 @@ def fixture(tp=8, requests=16, steps=4, seed=32, padded=False):
     def sample(*shape, dtype=BF, std=0.02):
         return (torch.randn(shape, generator=generator) * std).to(dtype)
 
-    args = {}
-
-    def mx(name, n, k):
-        args[name], args[name + "s"] = quantize(sample(n, k))
-
-    mx("x", rows, HIDDEN)
-    mx("wc", LATENT, HIDDEN)
-    args["gain"] = 1 + sample(LATENT, std=0.1)
-    mx("wqk", width, LATENT)
-    mx("wv", width, HIDDEN)
-    args["wa"] = sample(DK, LATENT)
-    args["wb"] = sample(heads * DK, DK)
-    args["wbet"] = sample(heads, LATENT)
-    mx("wg", width, LATENT)
-    args["norm"] = sample(DV, dtype=FP, std=0.2)
-    mx("wo", HIDDEN, width)
-    args["filter"] = sample(4, 2 * width, dtype=FP)
+    args = projection_inputs(rows, heads, sample)
     args["pool"] = sample(blocks, steps + 2 + int(padded), 2 * width)
     args["state"] = sample(blocks, heads, DV, DK, dtype=FP, std=0.002)
     args["u"] = sample(blocks, heads, steps, DV, dtype=FP)
@@ -523,7 +477,7 @@ def run_golden(case, options):
         compare_fn=tolerances(case),
         atol=0.005,
         rtol=0.01,
-        constexpr={"scratch_size": _workspace_bytes(rows, heads)},
+        constexpr={"row_bytes": _workspace_row_bytes(heads)},
         config=dict(backend_type="a5", execution_mode=False, device_id=options.device or 0),
         a5_default_runtime="host_build_graph",
         return_tensors=True,

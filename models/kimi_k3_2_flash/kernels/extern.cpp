@@ -7,26 +7,9 @@
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
 #include "verify.hpp"
-#include "tensor.h"
-#include "intrinsic.h"
+#include "extern.hpp"
 
 namespace {
-using Args = __gm__ int64_t *;
-
-__aicore__ inline __gm__ Tensor *tensor(Args args, int i) {
-    return reinterpret_cast<__gm__ Tensor *>(args[i]);
-}
-
-template <class T> __aicore__ inline __gm__ T *buffer(Args args, int i) {
-    auto t = tensor(args, i);
-    return reinterpret_cast<__gm__ T *>(t->buffer.addr) + t->start_offset;
-}
-
-// The three FP32 scalar payloads follow the 30 tensor descriptors.
-__aicore__ inline float scalar(Args args, int i) {
-    return *reinterpret_cast<__gm__ float *>(args + i);
-}
-
 template <int Heads, int S> __aicore__ inline void launch(Args args, Grid grid) {
     int batch = tensor(args, 18)->shapes[0];
     int blocks = tensor(args, 22)->shapes[0];
@@ -45,14 +28,7 @@ template <int Heads, int S> __aicore__ inline void launch(Args args, Grid grid) 
 } // namespace
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
-    set_atomic_none();
-    // Use the logical SPMD worker and lane assigned by the runtime.
-    Grid grid{get_block_idx(args), get_block_num(args), 0};
-#ifdef __DAV_VEC__
-    grid.lane = get_sub_block_id(args);
-    set_mask_norm();
-    set_vector_mask(-1, -1);
-#endif
+    auto grid = worker_grid(args);
     if (tensor(args, 20)->shapes[0] == 64)
         launch<64, 8>(args, grid);
     else if (tensor(args, 24)->shapes[2] == 4)

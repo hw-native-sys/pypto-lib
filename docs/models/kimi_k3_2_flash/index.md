@@ -1,9 +1,10 @@
 # Kimi K3.2 Flash
 
-[Decode](../../../models/kimi_k3_2_flash/decode.py) is a single-shard
-reference implementation of MegaKDA Verify on Ascend 950. One mixed CCE
-kernel starts with gathered MXFP8 activations and ends at the BF16 local
-projection. The caller owns Commit, collectives, residuals and MoE.
+[Verify](../../../models/kimi_k3_2_flash/decode.py) and
+[Prefill](../../../models/kimi_k3_2_flash/prefill.py) each run one mixed
+CCE kernel on an Ascend 950 shard. Both start with gathered MXFP8
+activations and end at the BF16 local projection. The caller owns
+Commit, collectives, residuals and MoE.
 
 ## Development priorities
 
@@ -11,20 +12,26 @@ projection. The caller owns Commit, collectives, residuals and MoE.
   through output projection on a 950DT. Size the grid to the stream's
   available Cube and Vector cores, up to 32 pairs of one Cube and two
   Vector cores.
-- **Compatibility requirements** — Preserve the K3.2 Flash Verify tensor
-  shapes, independent paged state pitches and replay dtypes below.
+- **Compatibility requirements** — Preserve the Verify tensor shapes,
+  independent paged state pitches and replay dtypes below. Prefill
+  accepts a nonempty sequence of runtime length on TP1 or TP8 and
+  returns the convolution history and FP32 state for continuation.
 - **Deferred performance work** — Distributed scheduling and end-to-end
   generation are outside this local operator.
 
 ## Supported inputs
+
+Verify uses the following gathered batches.
 
 | TP | Heads per shard N | Requests per rank | Gathered batch B | Positions S |
 | --- | --- | --- | --- | --- |
 | 1 | 64 | 16, 32, 64, 96, 120 | Requests per rank | 8 |
 | 8 | 8 | 16 through 120 in steps of 8 | 8 × requests per rank | 4 or 8 |
 
-Let M = B × S and W = N × 128. The hidden width is 4352 and the latent
-width is 960. Each head has 64 key channels and 128 value channels.
+Let M = B × S for Verify and M = T for Prefill, where T is the
+number of live tokens in one contiguous sequence. Both use W = N × 128,
+a hidden width of 4352 and a latent width of 960. Each head has 64 key
+channels and 128 value channels.
 
 The public MegaKDA v2 interface specifies the storage contract, with
 Meta inference only in the available source. This implementation makes
@@ -37,9 +44,11 @@ the following numerical choices for the intermediate computations.
 2. Apply a four-tap depthwise convolution. The current tap uses FP32,
    earlier taps use BF16. Round SiLU to BF16 and normalize Q/K with
    a squared-norm offset of 1e-6. Scale Q by the supplied scale.
-3. Apply exponential decay and sigmoid beta, then compute all positions
-   from the read-only checkpoint. The kernel uses a triangular solve.
-   The independent Torch reference updates the FP32 state token by token.
+3. Apply exponential decay and sigmoid beta to the recurrent update.
+   Verify computes a proposal from a read-only checkpoint with a
+   triangular solve. Prefill consumes every live token in order and
+   returns the updated state. Both independent Torch references
+   update the FP32 state token by token.
 4. Apply RMSNorm and sigmoid output gating, round to BF16 and quantize
    to MXFP8 for the local projection. Internal MXFP8 uses the OCP
    exponent floor(log2(amax)) − 8 per 32 channels and saturates to
@@ -84,6 +93,69 @@ Verify retains the last two rows and appends S projections. It leaves
 the rest of the block and all unused blocks intact. The return value
 is `(out, pool, u, k, d)`, with the original state objects.
 
+## Calling Prefill
+
+Build the direct launcher with
+`bash models/kimi_k3_2_flash/build.sh prefill`. Import `prefill` and
+`scratch_bytes` from `models.kimi_k3_2_flash.prefill`. Use
+`Kernel` from `models.kimi_k3_2_flash.utils` with
+`build_output/kimi_k3_2_flash/prefill.so`. The stream and lifetime
+requirements are the same as for Verify.
+
+Call `prefill(kernel, args, out, history, final, scratch)`. Supply the
+same weights, MX codes, normalization parameters, filter, `a` and
+`bias` as Verify. Replace the paged pools, IDs and accepted counts
+with the two incoming states below. Allocate separate contiguous
+buffers on the same device.
+
+| Tensor | Dtype | Shape | Contents |
+| --- | --- | --- | --- |
+| `args["x"]`, `args["xs"]` | E4M3FN, UINT8 | [T,4352], [T,136] | Gathered live rows and MX codes |
+| `args["previous"]` | BF16 | [3,2W] | Three preceding raw QKV rows, oldest first |
+| `args["initial"]` | FP32 | [N,128,64] | Incoming state with value rows and key columns |
+| `out` | BF16 | [T,4352] | Local output before any collective |
+| `history` | BF16 | [3,2W] | Last three raw QKV rows after appending this segment |
+| `final` | FP32 | [N,128,64] | State after the last live token |
+| `scratch` | UINT8 | [scratch_bytes(T, N)] | Private workspace |
+
+Use zero states to begin a sequence. The return value is
+`(out, history, final)`. To continue, pass `history` as `previous`
+and `final` as `initial` for the next call. Both incoming states
+remain unchanged. Segments of one or two tokens retain the required
+suffix of the incoming history. Pass views of just the live rows
+when the input allocation is larger than T. A zero-valued input row
+is a token and advances both states.
+
+One binary handles both head counts, partial panels and multiple
+windows. The direct interface accepts positive signed 32-bit lengths
+subject to available memory. It exposes one local causal segment per
+call. The caller handles prefix exchange across ranks and chooses
+the initial state. Prefill does not generate speculative replay data.
+
+To start Verify from this prompt, copy `final` to the request's
+checkpoint slot. Copy the three rows of `history` into that slot's
+convolution pool at the offset selected by the count. With no previous
+proposal, set the count to zero and start at row zero. Use the same
+projection weights, normalization parameters and scale. Verify leaves
+the checkpoint unchanged and produces the records for Commit.
+
+### Prefill schedule
+
+The kernel overlaps input projections, the preceding window's scan
+and an earlier window's output projection. Long prompts start with a
+half window to bring the scan forward. Only the last input panel
+may need padding. The recurrence advances once per live token.
+
+TP8 uses windows of up to 1,024 tokens. Each Vector worker holds
+16 value rows as 8 × 8 FP32 blocks. The output gate reads the
+assembled head after the workers finish their slices. TP1 uses up
+to 512 tokens per window. Each worker keeps a full head transposed
+in UB and forms the next key product while finishing the current
+query product. It applies the output gate in UB and writes MXFP8
+directly for the output projection. The public state layout is
+identical in both cases. The two FP32 reduction orders can give
+different last bits.
+
 ## Validation
 
 The default entry uses the [Golden harness](../../run-and-validate/golden-harness.md).
@@ -96,8 +168,32 @@ Generate the PyPTO program on the host with
 `python -m models.kimi_k3_2_flash.decode --compile-only`.
 Inside an A5 allocation, run
 `python -m models.kimi_k3_2_flash.decode -p a5 -d "$TASK_DEVICE"`.
-Use `--runtime-dir` for a generated program with the same shape and
-`--golden-data` for a saved CPU fixture.
+Use `--golden-data` for a saved CPU fixture. With `--runtime-dir`,
+reuse a generated program for the same TP layout and, for Verify,
+the same proposal length and convolution block layout. The PyPTO
+graph reads the live row count at runtime. Verify also allows the
+request and block counts to vary. Prefill takes a separate BF16
+latent output of shape [round_up(T,128),960].
+
+For Prefill, use `models.kimi_k3_2_flash.prefill` as the module in
+these commands. Select `--tp 1` or `--tp 8` and `--tokens T` when
+generating data. The reference starts from nonzero states and
+checks all live outputs, the new history and the final state.
+The separate BF16 latent must be zero beyond the live rows.
+
+Prefill compares every output and final-state element against the
+independent reference with atol 5e-5 and rtol 0.01. It also requires
+relative L2 error at most 0.5% for output, history and state. The
+two tests are independent.
+
+Weak decay can preserve rounding differences across many tokens.
+A small FP32 projection error can change a BF16 midpoint decision
+and then an MXFP8 code. In a 513-token TP1 stress case with a nonzero
+initial state and some zero input rows, the elementwise output check
+passed at lower bounds of -5 and -1, but failed at -0.1, -0.01 and
+0. The output L2 check and state checks passed throughout. These
+observations are specific to that input. The validator keeps the
+same thresholds at every lower bound.
 
 ### Standalone CCE launcher
 

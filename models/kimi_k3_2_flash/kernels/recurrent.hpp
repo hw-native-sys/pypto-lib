@@ -53,7 +53,7 @@ __simd_callee__ inline void mix(__ubuf__ float *x, __ubuf__ BF *hist, __ubuf__ f
     }
 }
 
-template <int S, int Stride>
+template <int S, int Stride, bool Replay = true>
 __simd_callee__ inline void prepare(__ubuf__ BF *qkv, __ubuf__ BF *g, __ubuf__ BF *beta, __ubuf__ float *bias,
                                     __ubuf__ float *log_a, __ubuf__ float *decay, __ubuf__ float *weight,
                                     __ubuf__ float *unit, __ubuf__ half *key, float scale, float lower) {
@@ -101,7 +101,7 @@ __simd_callee__ inline void prepare(__ubuf__ BF *qkv, __ubuf__ BF *g, __ubuf__ B
                 vmuls(inv, inv, scale, all, MODE_ZEROING);
             vmul(x, x, inv, all, MODE_ZEROING);
             vsts(x, unit, (j * S + t) * DK, NORM_B32, all);
-            if (j == 1) {
+            if (Replay && j == 1) {
                 vector_f16 packed;
                 vcvt(packed, x, all, ROUND_R, RS_DISABLE, PART_EVEN);
                 vsts(packed, key, t * DK, PK_B32, all);
