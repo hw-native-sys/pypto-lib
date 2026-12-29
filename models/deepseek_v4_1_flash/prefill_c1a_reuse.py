@@ -26,7 +26,7 @@ from qkv_proj_rope import (
     PREFILL_QKV_M_TILE, prefill_cp_window_kv, prepare_prefill_main,
 )
 from quant import MX_GROUP
-from input_pack import standalone_window_writers
+from input_pack import prefill_validation_bucket, standalone_window_writers
 from o_proj import o_proj, retire_prefill_signals
 from hc import MHC_INCLUDES, MHC_SOURCE, golden_prefill_attention_hc, mega_mhc, zero_bf16_padding
 from kernel_source import materialize_kernel_source
@@ -227,6 +227,8 @@ def l2_prefill_c1a_reuse(
     kv_work = pl.create_tensor([window_rows + pl.tensor.dim(main_slots, 0), HEAD_DIM], dtype=pl.BF16)
     merged_work = pl.create_tensor([pl.tensor.dim(q_window_indices, 0), 640], dtype=pl.INT32)
     mhc_rows = pl.tensor.dim(previous, 0)
+    bucket = prefill_validation_bucket(mhc_rows, active, active, history_slots, main_slots)
+    pl.system.set_outer_calendar_hash(bucket)
     mhc_padded = (mhc_rows + PREFILL_QKV_M_TILE - 1) // PREFILL_QKV_M_TILE * PREFILL_QKV_M_TILE
     mhc_payload = pl.create_tensor([mhc_padded, D], dtype=pl.FP8E4M3FN)
     main_offset = pl.tensor.dim(history_slots, 0) + active
@@ -492,6 +494,8 @@ def l2_prefill_c1a_reuse_cp(
     kv_work = pl.create_tensor([window_rows + pl.tensor.dim(main_slots, 0), HEAD_DIM], dtype=pl.BF16)
     merged_work = pl.create_tensor([pl.tensor.dim(q_window_indices, 0), 640], dtype=pl.INT32)
     mhc_rows = pl.tensor.dim(previous, 0)
+    bucket = prefill_validation_bucket(mhc_rows, local_tokens, global_tokens, history_slots, main_slots)
+    pl.system.set_outer_calendar_hash(bucket)
     mhc_padded = (mhc_rows + PREFILL_QKV_M_TILE - 1) // PREFILL_QKV_M_TILE * PREFILL_QKV_M_TILE
     mhc_payload = pl.create_tensor([mhc_padded, D], dtype=pl.FP8E4M3FN)
     mhc_scales = pl.create_tensor([D // 64, mhc_padded], dtype=pl.INT16)

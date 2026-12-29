@@ -26,7 +26,7 @@ from compressor import (
     PREFILL_WIDE_K, PREFILL_WIDE_M, PREFILL_WIDE_N, STATE_WIDTH, c2a_compressor_project, c2a_pool_normalize,
     prefill_c2a_compressor, store_c2a_latent,
 )
-from input_pack import pack_c2a_metadata, prepare_c2a_metadata, standalone_window_writers
+from input_pack import prefill_validation_bucket, pack_c2a_metadata, prepare_c2a_metadata, standalone_window_writers
 from hc import build_stacked_hc_specs, golden_prefill_attention_hc, mega_mhc
 from hc import (
     make_hc_inputs, golden_hc_head_norm, zero_bf16_padding,
@@ -400,6 +400,10 @@ def l2_prefill_c2a_full(
     kv_work = pl.create_tensor([pl.tensor.dim(history_slots, 0) + pl.tensor.dim(kv_hidden, 0) + pl.tensor.dim(main_slots, 0), HEAD_DIM], dtype=pl.BF16)
     merged_work = pl.create_tensor([pl.tensor.dim(q_window_indices, 0), 640], dtype=pl.INT32)
     mhc_rows = pl.tensor.dim(previous, 0)
+    bucket = prefill_validation_bucket(mhc_rows, kv_tokenactive, kv_tokenactive, history_slots, main_slots)
+    bucket = bucket * 1315423911 + pl.cast(pl.tensor.dim(index_block_table, 1), pl.UINT64)
+    bucket = bucket * 1315423911 + pl.cast(pl.tensor.dim(kv_query_start, 0), pl.UINT64)
+    pl.system.set_outer_calendar_hash(bucket)
     mhc_padded = (mhc_rows + PREFILL_QKV_M_TILE - 1) // PREFILL_QKV_M_TILE * PREFILL_QKV_M_TILE
     mhc_payload = pl.create_tensor([mhc_padded, D], dtype=pl.FP8E4M3FN)
     mhc_scales = pl.create_tensor([D // 64, mhc_padded], dtype=pl.INT16)
@@ -1033,6 +1037,10 @@ def l2_prefill_c2a_full_cp(
     kv_work = pl.create_tensor([pl.tensor.dim(history_slots, 0) + pl.tensor.dim(kv_write_slots, 0) + pl.tensor.dim(main_slots, 0), HEAD_DIM], dtype=pl.BF16)
     merged_work = pl.create_tensor([pl.tensor.dim(q_window_indices, 0), 640], dtype=pl.INT32)
     mhc_rows = pl.tensor.dim(previous, 0)
+    bucket = prefill_validation_bucket(mhc_rows, q_tokenactive, kv_tokenactive, history_slots, main_slots)
+    bucket = bucket * 1315423911 + pl.cast(pl.tensor.dim(index_block_table, 1), pl.UINT64)
+    bucket = bucket * 1315423911 + pl.cast(pl.tensor.dim(kv_query_start, 0), pl.UINT64)
+    pl.system.set_outer_calendar_hash(bucket)
     mhc_padded = (mhc_rows + PREFILL_QKV_M_TILE - 1) // PREFILL_QKV_M_TILE * PREFILL_QKV_M_TILE
     mhc_payload = pl.create_tensor([mhc_padded, D], dtype=pl.FP8E4M3FN)
     mhc_scales = pl.create_tensor([D // 64, mhc_padded], dtype=pl.INT16)

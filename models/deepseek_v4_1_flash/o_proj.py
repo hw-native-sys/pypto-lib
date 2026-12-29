@@ -2896,6 +2896,7 @@ def o_proj_validation(
     payload.bind_dynamic(0, O_PAD_ROWS)
     scales.bind_dynamic(1, O_SCALE_ROWS)
     output.bind_dynamic(0, T_DYN)
+    pl.system.set_outer_calendar_hash(pl.cast(T_DYN, pl.INT64) * 1315423911 + num_tokens)
     projected, _done = o_proj(
         payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale, output, num_tokens, prefill,
     )

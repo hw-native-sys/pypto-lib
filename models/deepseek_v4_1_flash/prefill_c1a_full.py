@@ -46,7 +46,7 @@ from quant import (
     pack_bf16_nz, pack_fp8_nz, pack_mx_b_scale, pack_quantized_cache, unpack_quantized_cache,
     quantize_mxfp4_cache, dequantize_mxfp4_cache, packed_cache_compare,
 )
-from input_pack import standalone_window_writers
+from input_pack import prefill_validation_bucket, standalone_window_writers
 from rope_tables import precompute_rope_tables, rope_row_ids
 from flashmla import merge_prefill_indices, prefill_mla
 from utils import (
@@ -459,6 +459,9 @@ def l2_prefill_c1a_full(
     kv_work = pl.create_tensor([pl.tensor.dim(history_slots, 0) + pl.tensor.dim(kv_hidden, 0) + pl.tensor.dim(main_slots, 0), HEAD_DIM], dtype=pl.BF16)
     merged_work = pl.create_tensor([pl.tensor.dim(q_window_indices, 0), 640], dtype=pl.INT32)
     mhc_rows = pl.tensor.dim(previous, 0)
+    bucket = prefill_validation_bucket(mhc_rows, kv_tokenactive, kv_tokenactive, history_slots, main_slots)
+    bucket = bucket * 1315423911 + pl.cast(pl.tensor.dim(index_block_table, 1), pl.UINT64)
+    pl.system.set_outer_calendar_hash(bucket)
     mhc_padded = (mhc_rows + PREFILL_QKV_M_TILE - 1) // PREFILL_QKV_M_TILE * PREFILL_QKV_M_TILE
     mhc_payload = pl.create_tensor([mhc_padded, D], dtype=pl.FP8E4M3FN)
     mhc_scales = pl.create_tensor([D // 64, mhc_padded], dtype=pl.INT16)
@@ -880,6 +883,9 @@ def l2_prefill_c1a_full_cp(
     kv_work = pl.create_tensor([pl.tensor.dim(history_slots, 0) + pl.tensor.dim(kv_write_slots, 0) + pl.tensor.dim(main_slots, 0), HEAD_DIM], dtype=pl.BF16)
     merged_work = pl.create_tensor([pl.tensor.dim(q_window_indices, 0), 640], dtype=pl.INT32)
     mhc_rows = pl.tensor.dim(previous, 0)
+    bucket = prefill_validation_bucket(mhc_rows, q_tokenactive, kv_tokenactive, history_slots, main_slots)
+    bucket = bucket * 1315423911 + pl.cast(pl.tensor.dim(index_block_table, 1), pl.UINT64)
+    pl.system.set_outer_calendar_hash(bucket)
     mhc_padded = (mhc_rows + PREFILL_QKV_M_TILE - 1) // PREFILL_QKV_M_TILE * PREFILL_QKV_M_TILE
     mhc_payload = pl.create_tensor([mhc_padded, D], dtype=pl.FP8E4M3FN)
     mhc_scales = pl.create_tensor([D // 64, mhc_padded], dtype=pl.INT16)

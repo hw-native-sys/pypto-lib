@@ -146,6 +146,19 @@ def prepare_window_writers(
 
 
 @pl.jit.inline(auto_scope=False)
+def prefill_validation_bucket(
+    rows: pl.Scalar[pl.INDEX], queries: pl.Scalar[pl.INT32], tokens: pl.Scalar[pl.INT32],
+    history_slots: pl.Tensor, main_slots: pl.Tensor,
+):
+    """Key standalone attention by local padding, live rows and KV staging work."""
+    bucket = pl.cast(rows, pl.UINT64)
+    bucket = bucket * 1315423911 + pl.cast(queries, pl.UINT64)
+    bucket = bucket * 1315423911 + pl.cast(tokens, pl.UINT64)
+    bucket = bucket * 1315423911 + pl.cast(pl.tensor.dim(history_slots, 0), pl.UINT64)
+    return bucket * 1315423911 + pl.cast(pl.tensor.dim(main_slots, 0), pl.UINT64)
+
+
+@pl.jit.inline(auto_scope=False)
 def standalone_window_writers(slots: pl.Tensor[[T_DYN], pl.INT64], active: pl.Scalar[pl.INT32], cache: pl.Tensor):
     """Resolve the single CP1 stage against its physical window cache."""
     cache_rows = pl.tensor.dim(cache, 0) * pl.tensor.dim(cache, 1)
