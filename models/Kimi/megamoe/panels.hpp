@@ -318,11 +318,14 @@ __aicore__ inline void publish_wave(int wave) {
 
 template <int K, int N, bool Concurrent, int TileN = 128, bool ShortTail = false>
 __aicore__ inline void grouped(Data x, Data xs, Data w, Data ws, __gm__ BF *y, __gm__ int64_t *counts,
-                               int num_experts, int core, int cores) {
+                               int num_experts, int core, int cores, int deferred = 0, int waves = 0) {
     constexpr int TileM = Panel<TileN>::TileM;
     constexpr int Groups = N / TileN;
     int sequence = 0, row = 0;
-    int job = core;
+    // Only the first active pairs work on the initial waves. Deferred
+    // pairs take the last columns of the first full-grid wave.
+    int active = cores - deferred;
+    int job = core < active ? core : waves * active + core;
 #ifdef __DAV_VEC__
     if constexpr (Concurrent) {
         if (get_subblockid() != 0)
@@ -353,7 +356,7 @@ __aicore__ inline void grouped(Data x, Data xs, Data w, Data ws, __gm__ BF *y, _
         if (pending && job >= tasks)
             publish_wave(expert / ExpertsPerWave - 1);
 #endif
-        for (; job < tasks; job += cores) {
+        while (job < tasks) {
             int first = job / Groups * TileM;
             int col = job % Groups;
             int panel = expert * Groups + col;
@@ -369,6 +372,7 @@ __aicore__ inline void grouped(Data x, Data xs, Data w, Data ws, __gm__ BF *y, _
             if (pending && job < cores)
                 publish_wave(expert / ExpertsPerWave - 1);
 #endif
+            job += core < active && sequence < waves ? active : cores;
             ++sequence;
         }
         job -= tasks;

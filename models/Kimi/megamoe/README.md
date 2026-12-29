@@ -72,9 +72,23 @@ The SiTU rounding mode follows the caller's `prefill` argument, including
 on short final blocks.
 
 Short blocks share the Cube grid between the two projections in turn.
-Both Vector workers can expand weights for the first projection even
-when the second projection overlaps EP return. A single Cube pair
-also uses this schedule.
+Both Vector workers expand 256-column weight tiles for Gate/Up, even
+when Down overlaps EP return. The M loop handles hot experts in
+128-row tiles. A single Cube pair also uses the shared grid.
+
+On eight ranks, up to four Cube pairs first pull and reduce the TP
+results. The remaining pairs start Gate/Up. The TP pairs join after
+a head start of two waves through 32 rows, one wave per eight rows
+through 79 rows and one plus a wave per sixteen rows thereafter.
+Partial waves round up. Two and four ranks keep the scatter schedule
+for short inputs because multiple TP slots share a peer. For one row
+on two ranks, distribute the eight TP writes across the available
+workers and let all pairs participate in Gate/Up.
+
+On the full 32-Cube grid the second Vector worker starts returning
+groups of Down results at 24, 56 and 80 rows for two, four and eight
+ranks. On smaller grids it switches from weight expansion to return
+traffic at 32, 64 and 112 rows, respectively.
 
 With two or more Cube pairs, the expert pipeline starts at 64 local
 rows on two ranks, 128 on four ranks and 144 on eight ranks. A full
@@ -178,7 +192,9 @@ panel packing. K denotes the input width and N the output width.
   communication. They cannot establish latency on a full EP32 topology.
 * The launch grid uses up to 32 Cube and 64 Vector workers and respects
   the smallest device allocation in the group. Use `group.check()` after
-  graph replay to check for peer and expert-ID errors.
+  graph replay to check for peer and expert-ID errors. After long
+  host operations such as checkpoint reads or copying large outputs,
+  synchronize the ranks outside capture before the next peer launch.
 
 ## Integrate
 
