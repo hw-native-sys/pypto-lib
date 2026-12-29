@@ -247,7 +247,7 @@ __aicore__ __attribute__((noinline)) bool pull_and_post(const __gm__ TargetOneHo
 
     start = trace.begin();
     // Only MTE2 reads the statistics. The dependent MTE2 -> V -> MTE3
-    // chain completes before the final #10 or local #6/#22 release.
+    // chain completes before the final #10 or local mk1::InputRmsReady release.
     if (front) wait_flag_dev(PIPE_MTE2,DenseRms);
     else wait_flag_dev(PIPE_MTE2,feed::RmsOther);
     if (ffn) trace.end(start, kStageHcAsyncCarry, layer, 1);

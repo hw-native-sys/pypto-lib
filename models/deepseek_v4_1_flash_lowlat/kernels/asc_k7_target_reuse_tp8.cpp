@@ -139,16 +139,17 @@ namespace {
 using namespace dsv41_k7;
 using namespace dsv41_k7::runtime;
 
-// The async-carry Simpler overlay reserves these Mix barrier flags.
+// The stock Simpler Calendar reserves these Mix barrier flags.
 // Local flag IDs are compared within a bank. Cube FFTS is a separate namespace.
-constexpr int kCalendarVectorToCube = 15;
+constexpr int kCalendarVectorToCube = 6;
 constexpr int kCalendarCubeToVector = 7;
 constexpr int kCalendarCubeBarrier = 8;
-static_assert(pto::SYNC_FLAG_ID_MAX == 16 && mk1::InputRmsReady == 6);
+static_assert(pto::SYNC_FLAG_ID_MAX == 16 && mk1::InputRmsReady == 10);
 static_assert(kCalendarVectorToCube < pto::SYNC_FLAG_ID_MAX &&
               kCalendarCubeToVector < pto::SYNC_FLAG_ID_MAX);
 static_assert(kCalendarVectorToCube != mk1::InputRmsReady && kCalendarCubeToVector != mk1::InputRmsReady);
 static_assert(kCalendarVectorToCube != Hc80H1Local && kCalendarCubeToVector != Hc80H1Local);
+static_assert(mk1::InputRmsReady != Hc80H1Local && mk1::InputRmsReady != HcAsyncNormLocal);
 static_assert(pto::SYNC_AIC_FLAG == 11 && kCalendarCubeBarrier != pto::SYNC_AIC_FLAG);
 
 __aicore__ bool accepts_layer(int lid) {

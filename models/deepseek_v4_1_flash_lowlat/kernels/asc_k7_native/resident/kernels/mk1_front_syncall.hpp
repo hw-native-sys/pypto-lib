@@ -205,7 +205,7 @@ constexpr int RawLocal = 9;
 constexpr int RopeRetired = 8;
 constexpr int WindowAll = 10;
 constexpr int WindowLocal = 7;
-constexpr int InputRmsReady = 6;
+constexpr int InputRmsReady = 10;
 
 struct NoFrontProbe {
     __aicore__ uint64_t begin() const { return 0; }
