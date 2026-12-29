@@ -123,6 +123,13 @@ class ReportTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             write_report(self.root, [fixed, _record()])
 
+    def test_custom_256k_performance_report(self):
+        result = new_result()
+        result.update(prompt_tokens=262144, anchor=262145, final_anchor=262156,
+                      snapshot_validation="custom_256k_performance")
+        write_report(self.root, [result], "en")
+        self.assertIn("262144", self.md.read_text())
+
     def test_locked_capture_and_archived_report_are_separate(self):
         current = new_result()
         archived = {k: v for k, v in current.items()

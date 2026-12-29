@@ -1,6 +1,7 @@
 # DeepSeek V4.1 Flash single-request decode performance
 
-This driver measures two cases with real weights on eight Ascend A5 devices.
+This driver measures the 16K and 128K cases with real weights on eight Ascend A5 devices.
+It can also replay an explicit 256K Serving snapshot for performance only.
 One TP8 group decodes one request at a time. The `host_build_graph` runtime
 keeps model weights resident while each case restores an independent serving
 snapshot. TP ranks shard the selected experts along their intermediate
@@ -148,6 +149,13 @@ the prompt tokens, producer, manifest and all KV payloads against the
 and again before performance replay. Local snapshots in the work directory
 are ignored. Missing or changed inputs stop the run.
 
+For a 256K performance case, pass one explicit full Serving snapshot with
+`--contexts 262144 --snapshot-dir /absolute/path/to/full_256k_r1`. The
+snapshot must be a complete `v41_dspark_snapshot_v1` TP8 capture with
+`requests_per_rank=1`, `engram_mode=device-full` and the selected checkpoint.
+This path is performance-only. Natural-language accuracy is intentionally
+rejected for 256K.
+
 No input flags are needed. To read an exact copy of the prompt bank, pass
 `--dataset-dir` with its absolute directory to `prepare` and `perf` or
 `run`. This option keeps the same locked KV paths. If you specify
@@ -210,7 +218,7 @@ Rerun `prepare` to replace any plan created with the retired inputs.
 ## Measure
 
 ```bash
-# Optional: natural-language greedy accuracy replay (Step 4: latency_replay=False, >=64 tokens, decoded UTF-8 text)
+# Optional: natural-language greedy accuracy replay for 16K/128K only
 python "$LL" prepare-accuracy --workdir "$WORK"   # or pass --with-accuracy to `prepare`
 python "$LL" accuracy --workdir "$WORK" -d "$TASK_DEVICE" --min-tokens 64
 

@@ -227,7 +227,9 @@ def write_report(directory: Path, records: list[dict], lang: str = "zh", *, arch
                 raise ValueError("Expected natural prompt results. Use report --archive for pre-dataset files")
             if record["request"] != 0:
                 raise ValueError("The released dataset has one request per rank")
-            dataset.check_capture(record, record["prompt_tokens"], producer=True)
+            if not (record["prompt_tokens"] == 262144
+                    and record.get("snapshot_validation") == "custom_256k_performance"):
+                dataset.check_capture(record, record["prompt_tokens"], producer=True)
     markdown = _markdown(rows, lang)
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / "report.csv").open("w", encoding="utf-8", newline="") as output:
