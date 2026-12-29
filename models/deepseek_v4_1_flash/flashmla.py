@@ -911,7 +911,7 @@ def _sort_indices(
     incoming: pl.Tile[[INDEX_TOPK + WINDOW_KEYS], pl.INT32, pl.Mem.Vec],
     bases: pl.Tile[[BASE_WORDS], pl.INT32, pl.Mem.Vec],
     start: pl.Scalar[pl.INDEX], length: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX],
-    lane: pl.Scalar[pl.INDEX],
+    lane: pl.Scalar[pl.INDEX], packed: pl.constexpr,
 ):
     """Sort each pair and classify this lane's DMA while its indices are in registers."""
     limit = pl.cast(rows, pl.UINT32)
@@ -920,15 +920,23 @@ def _sort_indices(
         full = pl.reg.full_mask(lanes=KEY_TILE)
         one = pl.reg.full_mask(lanes=1)
         missing = pl.reg.broadcast(-1, lanes=KEY_TILE, dtype=pl.INT32)
-        row_mask = pl.reg.mask_xor(
-            pl.reg.active_mask(lane * (KEY_TILE // 2), lanes=KEY_TILE),
-            pl.reg.active_mask((lane + 1) * (KEY_TILE // 2), lanes=KEY_TILE),
-        )
-        pair_mask = pl.reg.mask_xor(
-            pl.reg.active_mask(lane * (KEY_TILE // 4), lanes=KEY_TILE),
-            pl.reg.active_mask((lane + 1) * (KEY_TILE // 4), lanes=KEY_TILE),
-        )
-        offsets = pl.reg.index_gen(pl.cast(0 - lane * (KEY_TILE // 2), pl.INT32), lanes=KEY_TILE, dtype=pl.INT32)
+        if packed:
+            row_mask = pl.reg.mask_xor(
+                pl.reg.active_mask(lane * (KEY_TILE // 2), lanes=KEY_TILE),
+                pl.reg.active_mask((lane + 1) * (KEY_TILE // 2), lanes=KEY_TILE),
+            )
+            pair_mask = pl.reg.mask_xor(
+                pl.reg.active_mask(lane * (KEY_TILE // 4), lanes=KEY_TILE),
+                pl.reg.active_mask((lane + 1) * (KEY_TILE // 4), lanes=KEY_TILE),
+            )
+            offsets = pl.reg.index_gen(pl.cast(0 - lane * (KEY_TILE // 2), pl.INT32), lanes=KEY_TILE, dtype=pl.INT32)
+        else:
+            # Unsigned local coordinates exclude the negative prefix on lane 1.
+            offsets = pl.reg.index_gen(pl.cast(0 - lane * (KEY_TILE // 2), pl.INT32), lanes=KEY_TILE, dtype=pl.INT32)
+            pairs = pl.reg.index_gen(pl.cast(0 - lane * (KEY_TILE // 4), pl.INT32), lanes=KEY_TILE, dtype=pl.INT32)
+            row_mask = pl.reg.compares(pl.reg.interpret_cast(offsets, dtype=pl.UINT32), KEY_TILE // 2, full, predicate="lt")
+            pair_mask = pl.reg.compares(pl.reg.interpret_cast(pairs, dtype=pl.UINT32), KEY_TILE // 4, full, predicate="lt")
+            repeated = pl.reg.broadcast(-2, lanes=1, dtype=pl.INT32)
         for block in pl.hardware_loop(length // KEY_TILE):
             slot = pl.reg.load(incoming, start + block * KEY_TILE, lanes=KEY_TILE)
             unsigned = pl.reg.interpret_cast(slot, dtype=pl.UINT32)
@@ -952,12 +960,18 @@ def _sort_indices(
             both = pl.reg.compares(large, limit, full, predicate="lt")
             gaps = pl.reg.interpret_cast(pl.reg.sub(large, small, full), dtype=pl.INT32)
             gap = pl.reg.reduce_min(pl.reg.select(both, gaps, missing), pair_mask)
-            complete = pl.reg.compares(gap, 0, one, predicate="ge")
-            distinct = pl.reg.compares(gap, 0, one, predicate="gt")
-            repeated = pl.reg.broadcast(-2, lanes=1, dtype=pl.INT32)
-            paired = pl.reg.broadcast(-3, lanes=1, dtype=pl.INT32)
-            holes = pl.reg.broadcast(-1, lanes=1, dtype=pl.INT32)
-            fallback = pl.reg.select(complete, pl.reg.select(distinct, paired, repeated), holes)
+            if packed:
+                complete = pl.reg.compares(gap, 0, one, predicate="ge")
+                distinct = pl.reg.compares(gap, 0, one, predicate="gt")
+                repeated = pl.reg.broadcast(-2, lanes=1, dtype=pl.INT32)
+                paired = pl.reg.broadcast(-3, lanes=1, dtype=pl.INT32)
+                holes = pl.reg.broadcast(-1, lanes=1, dtype=pl.INT32)
+                fallback = pl.reg.select(complete, pl.reg.select(distinct, paired, repeated), holes)
+            else:
+                # Map negative, zero and positive gaps to -1, -2 and -3 respectively.
+                # Clamp both ends before subtraction, including the signed INT_MIN case.
+                sign = pl.reg.minimums(pl.reg.maximums(gap, -1, one), 1, one)
+                fallback = pl.reg.sub(repeated, sign, one)
             _base = pl.reg.store(bases, start // KEY_TILE + block, pl.reg.select(same, lo, fallback))
     return ids, bases
 
@@ -1683,14 +1697,14 @@ def _publish_query(
         pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 5)
     if packed:
         pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 5)
-        ids, bases = _sort_indices(ids, ids, bases, 0, window, pl.tensor.dim(kv, 0), lane)
+        ids, bases = _sort_indices(ids, ids, bases, 0, window, pl.tensor.dim(kv, 0), lane, packed)
         first_raw = _first_window_slot(pending)
         _fetch_first_window(first_raw, kv, ids, bases, lane, pl.cast(0, pl.INDEX), 0, packed)
         base = pl.tile.read(bases, [1])
         raw_window = _gather_rows(kv, ids, KEY_TILE, lane, base, CACHE_ROW_TILE, WINDOW_CACHE_BYTES, packed)
         pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 3)
         if keys > window:
-            ids, bases = _sort_indices(ids, ids, bases, window, keys - window, pl.tensor.dim(extra, 0), lane)
+            ids, bases = _sort_indices(ids, ids, bases, window, keys - window, pl.tensor.dim(extra, 0), lane, packed)
             pl.system.set_flag(pl.PipeType.V, pl.PipeType.S, 0)
         pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 4)
         initial, query_nz = _rotate_and_unpack(first_raw, pl.tile.reshape(query, [HEAD_TILE * 64]), cosine, sine)
@@ -1714,7 +1728,7 @@ def _publish_query(
     pl.system.set_intra_block(pl.cast(QUERY_READY + slot, pl.INT32), pipe=pl.PipeType.MTE3)
     if not packed:
         # Start QK on a dense window while the vector core classifies the remaining panels.
-        _ordered, _bases = _sort_indices(ids, ids, bases, 0, window, pl.tensor.dim(kv, 0), lane)
+        _ordered, _bases = _sort_indices(ids, ids, bases, 0, window, pl.tensor.dim(kv, 0), lane, packed)
     if packed:
         pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
         if keys > WINDOW_KEYS:
@@ -1962,7 +1976,7 @@ def _mla_vector(
                     _ftrig = pl.tile.gather_row(trig, cos, [0, 0], [angle_next, 0], [1, 64])
                     pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 6)
                     _sorted, _first_bases = _sort_indices(
-                        ids, ids, bases, ahead_start, pl.cast(WINDOW_KEYS, pl.INDEX), pl.tensor.dim(kv, 0), lane,
+                        ids, ids, bases, ahead_start, pl.cast(WINDOW_KEYS, pl.INDEX), pl.tensor.dim(kv, 0), lane, packed,
                     )
                     future_raw = _first_window_slot(pending)
                     _fetch_first_window(future_raw, kv, ids, bases, lane, ahead_start, 3, packed)
@@ -2185,7 +2199,7 @@ def _mla_vector(
                 if k + 4 * KEY_TILE == count and token + step < last:
                     pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 6)
                     _sorted, _first_bases = _sort_indices(
-                        ids, ids, bases, ahead_start, pl.cast(WINDOW_KEYS, pl.INDEX), pl.tensor.dim(kv, 0), lane,
+                        ids, ids, bases, ahead_start, pl.cast(WINDOW_KEYS, pl.INDEX), pl.tensor.dim(kv, 0), lane, packed,
                     )
                     # KV8 has retired slot 1. KV9 only uses slot 2. Wait for this vector read
                     # before reusing the FP4 slots for the next row's first panel.
@@ -2204,7 +2218,7 @@ def _mla_vector(
                     pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 5)
                 if token + step < last and k + KEY_TILE == count:
                     pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 5)
-                    _ci_ids, _ci_bases = _sort_indices(ids, next_ci, bases, WINDOW_KEYS, count - WINDOW_KEYS, pl.tensor.dim(extra, 0), lane)
+                    _ci_ids, _ci_bases = _sort_indices(ids, next_ci, bases, WINDOW_KEYS, count - WINDOW_KEYS, pl.tensor.dim(extra, 0), lane, packed)
                     pl.system.set_flag(pl.PipeType.V, pl.PipeType.S, 4)
             if not packed:
                 if k == KEY_TILE and token > first:
@@ -2280,7 +2294,7 @@ def _mla_vector(
                 space = pl.tile.reinterpret_view(raw0, pl.INT32, shape=[1, LANE_WIDTH // 2])
                 ready = pl.tile.reshape(pl.tile.slice(space, [1, INDEX_TOPK + WINDOW_KEYS], [0, 0]), [INDEX_TOPK + WINDOW_KEYS])
                 pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 6)
-                _ordered, _bases = _sort_indices(ids, ready, bases, 0, next_count, pl.tensor.dim(kv, 0), lane)
+                _ordered, _bases = _sort_indices(ids, ready, bases, 0, next_count, pl.tensor.dim(kv, 0), lane, packed)
                 # Reuse the fixed raw slots instead of allocating a third BF16 gather.
                 pl.system.set_flag(pl.PipeType.V, pl.PipeType.S, 6)
                 _normalized = _normalize(state, prior_state, sinks)
