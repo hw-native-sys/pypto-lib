@@ -139,6 +139,18 @@ namespace {
 using namespace dsv41_k7;
 using namespace dsv41_k7::runtime;
 
+// The async-carry Simpler overlay reserves these Mix barrier flags.
+// Local flag IDs are compared within a bank. Cube FFTS is a separate namespace.
+constexpr int kCalendarVectorToCube = 15;
+constexpr int kCalendarCubeToVector = 7;
+constexpr int kCalendarCubeBarrier = 8;
+static_assert(pto::SYNC_FLAG_ID_MAX == 16 && mk1::InputRmsReady == 6);
+static_assert(kCalendarVectorToCube < pto::SYNC_FLAG_ID_MAX &&
+              kCalendarCubeToVector < pto::SYNC_FLAG_ID_MAX);
+static_assert(kCalendarVectorToCube != mk1::InputRmsReady && kCalendarCubeToVector != mk1::InputRmsReady);
+static_assert(kCalendarVectorToCube != Hc80H1Local && kCalendarCubeToVector != Hc80H1Local);
+static_assert(pto::SYNC_AIC_FLAG == 11 && kCalendarCubeBarrier != pto::SYNC_AIC_FLAG);
+
 __aicore__ bool accepts_layer(int lid) {
     if (lid < 0 || lid >= kTargetLayers) return false;
 #if defined(ASC_K7_TARGET_SOURCE)
@@ -149,7 +161,7 @@ __aicore__ bool accepts_layer(int lid) {
 }
 
 template <int Role>
-__aicore__ void run_layer(const __gm__ TargetInputs& inputs, const __gm__ LayerDesc* layers,
+__aicore__ bool run_layer(const __gm__ TargetInputs& inputs, const __gm__ LayerDesc* layers,
                           __gm__ AscK7StepCarry* carry, uint64_t draft, int lid, int cluster) {
     const auto& layer = layers[lid];
     const bool primed = h1_primes_target_layer(lid);
@@ -162,14 +174,6 @@ __aicore__ void run_layer(const __gm__ TargetInputs& inputs, const __gm__ LayerD
     }
     if (!primed) {
         target_onehop_attention(layer.attn_hc_pkt, layer.h0_comm_pkt, lid, cluster, Role, trace);
-    }
-#endif
-
-#if defined(__DAV_CUBE__)
-    // Both Source fronts and Reuse consume exactly one Cube RMS receipt
-    // when H1 produced the input in the previous task.
-    if (primed) {
-        ffts_cross_core_sync(PIPE_FIX, pto::getFFTSMsg(0, pto::SYNC_AIC_FLAG));
     }
 #endif
 
@@ -201,7 +205,7 @@ __aicore__ void run_layer(const __gm__ TargetInputs& inputs, const __gm__ LayerD
             carry->hc_failed = 1;
             asc_k7_flush_carry(carry);
         }
-        return;
+        return false;
     }
 
     const int next = lid + 1;
@@ -238,12 +242,6 @@ __aicore__ void run_layer(const __gm__ TargetInputs& inputs, const __gm__ LayerD
     if (draft_hc80_overlap(tail)) draft_target_norm_ahead(tail, cluster, Role, trace);
 #endif
     const auto h1_fault = target_onehop(layer.h1_comm_pkt, lid, true, cluster, Role, trace, 0, 0, 0, tail);
-#if defined(__DAV_CUBE__)
-    const auto& h1 = *reinterpret_cast<const __gm__ TargetOneHop*>(layer.h1_comm_pkt);
-    if (h1.carry_z && h1_fault == 0) {
-        wait_flag_dev(PIPE_S, pto::SYNC_AIC_FLAG);
-    }
-#endif
     if (owner) {
         carry->active_u_sum += active_u;
         carry->faults |= h0_fault | h1_fault;
@@ -253,6 +251,10 @@ __aicore__ void run_layer(const __gm__ TargetInputs& inputs, const __gm__ LayerD
         if (tail && h1_fault == 0) carry->target_norm_ready = draft_hc80_overlap(tail);
         asc_k7_flush_carry(carry);
     }
+    // Let the successor's attention MTE2 consume the native H1 FIX receipt.
+    // H1 has already queued the MTE3 waits that protect the outgoing UB reads.
+    const auto& h1 = *reinterpret_cast<const __gm__ TargetOneHop*>(layer.h1_comm_pkt);
+    return h1_fault == 0 && h1.carry_z;
 }
 }  // namespace
 
@@ -272,6 +274,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
 
     const auto handles = asc_k7_handles(args);
     auto* carry = asc_k7_carry(args);
+    bool async_exit = false;
     if (!carry->hc_failed) {
         const int lid = static_cast<int>(args[2]);
         if (!accepts_layer(lid)) {
@@ -284,13 +287,13 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
         const auto* layers = reinterpret_cast<const __gm__ LayerDesc*>(engine->layers_addr);
 #if defined(__DAV_VEC__)
         if (role == GlobalTopology::vector_role_v1) {
-            run_layer<GlobalTopology::vector_role_v1>(*inputs, layers, carry, engine->draft_addr, lid, cluster);
+            async_exit = run_layer<GlobalTopology::vector_role_v1>(*inputs, layers, carry, engine->draft_addr, lid, cluster);
         } else {
-            run_layer<GlobalTopology::vector_role_v0>(*inputs, layers, carry, engine->draft_addr, lid, cluster);
+            async_exit = run_layer<GlobalTopology::vector_role_v0>(*inputs, layers, carry, engine->draft_addr, lid, cluster);
         }
 #else
-        run_layer<0>(*inputs, layers, carry, engine->draft_addr, lid, cluster);
+        async_exit = run_layer<0>(*inputs, layers, carry, engine->draft_addr, lid, cluster);
 #endif
     }
-    asc_k7_exit_fence();
+    if (!async_exit) asc_k7_exit_fence();
 }
