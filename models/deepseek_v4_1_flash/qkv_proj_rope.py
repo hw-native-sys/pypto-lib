@@ -2394,8 +2394,7 @@ def qkv_test(
 ):
     payload.bind_dynamic(0, QA_INPUT_ROWS)
     scales.bind_dynamic(1, QA_SCALE_COLS)
-    bucket = pl.cast(pl.tensor.dim(payload, 0), pl.UINT64) * pl.cast(1315423911, pl.UINT64) + pl.cast(num_tokens, pl.UINT64)
-    pl.system.set_outer_calendar_hash(bucket)
+    pl.system.set_outer_calendar_hash(pl.cast(QA_INPUT_ROWS, pl.INT64) * 1315423911 + num_tokens)
     _, qb_scales = q_proj(
         payload, scales, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
         query_latent, query, num_tokens,
@@ -4376,7 +4375,7 @@ def compare_packed_bytes(actual, expected, **kwargs):
 
 @pl.jit
 def main_cache_read_test(cache: pl.Tensor, slots: pl.Tensor, kv: pl.InOut[pl.Tensor]):
-    pl.system.set_outer_calendar_hash(0)
+    pl.system.set_outer_calendar_hash(pl.tensor.dim(slots, 0))
     _main = prepare_prefill_main(cache, slots, pl.tensor.dim(slots, 0), kv, 1)
     return kv
 

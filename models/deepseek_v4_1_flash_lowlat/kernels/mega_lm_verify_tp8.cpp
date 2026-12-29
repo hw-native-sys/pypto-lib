@@ -94,9 +94,12 @@ static_assert(AUX + MASS_TILE * sizeof(float) <= PARTIAL && PARTIAL + 256 <= 240
 __aicore__ inline void exchange(Args args, int worker, int live) {
     int rank = static_cast<int>(args[RANK]);
     auto window = tensor_data<BF>(args, WINDOW);
-    if (worker < 7 * live || (worker >= 42 && worker < 42 + live)) {
-        bool remote = worker < 7 * live;
-        int row = remote ? worker % live : worker - 42;
+    // Reserve one worker per (destination, row), including the local destination.
+    static_assert(TP * ROWS <= 64);
+    const int sends = (TP - 1) * live;
+    if (worker < TP * live) {
+        bool remote = worker < sends;
+        int row = remote ? worker % live : worker - sends;
         ND<BF, 1, SHARD_SIZE> src(tensor_data<BF>(args, SHARD) + row * SHARD_SIZE);
         Vec<BF, 1, SHARD_SIZE> stage;
         TASSIGN(stage, INPUT);
@@ -122,7 +125,7 @@ __aicore__ inline void exchange(Args args, int worker, int live) {
 }
 
 __aicore__ inline bool needs_filter(Args args, int live) {
-    // Each immutable parameter array has at most six 4-byte entries at a 32-byte aligned base.
+    // Each immutable parameter array fits in one aligned 32-byte block.
     auto temperatures = tensor_data<float>(args, TEMPERATURES);
     auto top_ks = tensor_data<int32_t>(args, TOP_KS);
     auto top_ps = tensor_data<float>(args, TOP_PS);
@@ -277,7 +280,8 @@ __aicore__ inline void accept(Args args, __gm__ Decision* result, int row, uint6
     if (proposal[1] >= 0) {
         int token = proposal[0];
         float target = __builtin_bit_cast(float, static_cast<uint32_t>(sums));
-        float draft_scaled = norm * fresh(draft_row(args, proposal) + token);
+        // A compact proposal has unit probability at its token and no dense row.
+        float draft_scaled = proposal[2] < 0 ? norm : norm * fresh(draft_row(args, proposal) + token);
         float threshold = draw(args, row, ACCEPT_STREAM) * draft_scaled;
         if (threshold < target) {
             result->token = token;
@@ -313,8 +317,19 @@ __aicore__ inline void sample_weights(Args args, __gm__ Decision* result, int ro
     if (result->flag < 0) {
         auto proposal = tensor_data<int32_t>(args, ROW_PROPOSALS) + row * 8;
         flush_line(proposal);
-        GlobalTensor<float, Dims, Steps<N>> gm(draft_row(args, proposal) + start, dims, Steps<N>());
-        TLOAD(draft, gm);
+        if (proposal[2] < 0) {
+            TEXPANDS(draft, 0.0f);
+            const int offset = proposal[0] - start;
+            if (offset >= 0 && offset < n) {
+                scalar_ready();
+                draft.SetValue(offset, 1.0f);
+                set_flag(PIPE_S, PIPE_V, EVENT_ID0);
+                wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
+            }
+        } else {
+            GlobalTensor<float, Dims, Steps<N>> gm(draft_row(args, proposal) + start, dims, Steps<N>());
+            TLOAD(draft, gm);
+        }
     }
     loaded();
     TCVT(scores, raw, RoundMode::CAST_ROUND, SaturationMode::OFF);

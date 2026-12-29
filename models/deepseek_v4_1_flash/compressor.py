@@ -1539,9 +1539,8 @@ def c1a_compressor_test(
     num_tokens: pl.Scalar[pl.INT32],
 ):
     """Validate C1A projection, latent retention, and packed cache publication."""
+    pl.system.set_outer_calendar_hash(num_tokens)
     tokens = pl.tensor.dim(x, 0)
-    bucket = pl.cast(tokens, pl.UINT64) * pl.cast(1315423911, pl.UINT64) + pl.cast(num_tokens, pl.UINT64)
-    pl.system.set_outer_calendar_hash(bucket)
     projected = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
     c1a_compressor_project(
         x, weight, projected, num_tokens,

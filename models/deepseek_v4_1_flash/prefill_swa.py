@@ -20,7 +20,7 @@ from config import (
     CP_SIZE, PREFILL_ATTN_RANKS, PREFILL_MAX_TOKENS, WINDOW_CACHE_BYTES,
 )
 from flashmla import prefill_mla
-from input_pack import standalone_window_writers
+from input_pack import prefill_validation_bucket, standalone_window_writers
 from rope_tables import rope_row_ids
 from qkv_proj_rope import (
     NATIVE_CORES,
@@ -185,6 +185,8 @@ def l2_prefill_swa(
     active_tokens = pl.read(kv_token_count, [0])
     kv_work = pl.create_tensor([pl.tensor.dim(history_slots, 0) + pl.tensor.dim(kv_hidden, 0), HEAD_DIM], dtype=pl.BF16)
     mhc_rows = pl.tensor.dim(previous, 0)
+    bucket = prefill_validation_bucket(mhc_rows, active_tokens, active_tokens, history_slots, main_slots)
+    pl.system.set_outer_calendar_hash(bucket)
     mhc_padded = (mhc_rows + PREFILL_QKV_M_TILE - 1) // PREFILL_QKV_M_TILE * PREFILL_QKV_M_TILE
     mhc_payload = pl.create_tensor([mhc_padded, D], dtype=pl.FP8E4M3FN)
     mhc_scales = pl.create_tensor([D // 64, mhc_padded], dtype=pl.INT16)
@@ -436,6 +438,8 @@ def l2_prefill_swa_cp(
     cp_rank = global_rank % CP_SIZE
     kv_work = pl.create_tensor([pl.tensor.dim(history_slots, 0) + pl.tensor.dim(kv_write_slots, 0), HEAD_DIM], dtype=pl.BF16)
     mhc_rows = pl.tensor.dim(previous, 0)
+    bucket = prefill_validation_bucket(mhc_rows, q_tokens, kv_tokens, history_slots, main_slots)
+    pl.system.set_outer_calendar_hash(bucket)
     mhc_padded = (mhc_rows + PREFILL_QKV_M_TILE - 1) // PREFILL_QKV_M_TILE * PREFILL_QKV_M_TILE
     mhc_payload = pl.create_tensor([mhc_padded, D], dtype=pl.FP8E4M3FN)
     mhc_scales = pl.create_tensor([D // 64, mhc_padded], dtype=pl.INT16)

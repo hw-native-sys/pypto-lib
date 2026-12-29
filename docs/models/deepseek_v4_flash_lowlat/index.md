@@ -368,11 +368,6 @@ and declare `# ci: devices=2`. Only the multi-layer `decode_fwd.py` and
 run with `-p a2a3 --sim`, including their original golden and state comparisons.
 Both pull-request and daily selectors honor these markers.
 
-PR and daily device sweeps use the same runner, command defaults, logging
-environment, disabled benchmarking, 3600-second queue wait and 900-second
-per-entry execution budget. Entry device counts remain declared by
-`# ci: devices` markers.
-
 The composed `decode_swa.py`, `decode_hca.py`, and `decode_csa.py` entries use
 two physical TP ranks by default and declare `# ci: devices=2`. Each rank
 processes its consecutive head groups. CSA assigns four logical tokens per

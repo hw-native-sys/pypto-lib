@@ -2141,8 +2141,7 @@ def l2_mega_mhc(
     """Validate MegaMHC including its native MXFP8 outputs and active-row clamping."""
     previous.bind_dynamic(0, T_DYN)
     scales.bind_dynamic(1, HC_SCALE_PITCH_DYN)
-    bucket = pl.cast(pl.tensor.dim(previous, 0), pl.UINT64) * pl.cast(1315423911, pl.UINT64) + pl.cast(num_tokens, pl.UINT64)
-    pl.system.set_outer_calendar_hash(bucket)
+    pl.system.set_outer_calendar_hash(pl.cast(T_DYN, pl.INT64) * 1315423911 + num_tokens)
     if num_tokens < 0:
         mega_mhc(
             previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
@@ -2278,9 +2277,7 @@ def _validate_mhc_replay(
     """Check all encoder KV inputs and the compact decoder HC state."""
     previous.bind_dynamic(0, T_DYN)
     scales.bind_dynamic(1, HC_SCALE_PITCH_DYN)
-    bucket = pl.cast(pl.tensor.dim(previous, 0), pl.UINT64) * pl.cast(1315423911, pl.UINT64) + pl.cast(num_tokens, pl.UINT64)
-    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(decoder_tokens, pl.UINT64)
-    pl.system.set_outer_calendar_hash(bucket)
+    pl.system.set_outer_calendar_hash(pl.cast(num_tokens, pl.INT64) * 1315423911 + decoder_tokens)
     mega_mhc_replay(
         previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
         hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
@@ -2370,8 +2367,7 @@ def l2_mega_mhc_moe(
 ):
     """Validate MoE-window MegaMHC row-major outputs and active-row clamping."""
     previous.bind_dynamic(0, T_DYN)
-    bucket = pl.cast(pl.tensor.dim(previous, 0), pl.UINT64) * pl.cast(1315423911, pl.UINT64) + pl.cast(num_tokens, pl.UINT64)
-    pl.system.set_outer_calendar_hash(bucket)
+    pl.system.set_outer_calendar_hash(pl.cast(T_DYN, pl.INT64) * 1315423911 + num_tokens)
     if num_tokens < 0:
         mega_mhc_moe(
             previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
@@ -2667,7 +2663,7 @@ def l2_hc_pre(
     residual_mix.bind_dynamic(0, T_DYN)
     payload.bind_dynamic(0, T_DYN)
     scales.bind_dynamic(1, HC_SCALE_PITCH_DYN)
-    pl.system.set_outer_calendar_hash(pl.tensor.dim(x_hc, 0))
+    pl.system.set_outer_calendar_hash(T_DYN)
     if pl.tensor.dim(x_hc, 0) <= 128:
         hc_pre(
             x_hc, incoming_pre_mix, function, scale, base, norm_weight, pre_mix, post_mix, residual_mix,
@@ -2721,7 +2717,7 @@ def l2_hc_post(
     post_mix.bind_dynamic(0, T_DYN)
     residual_mix.bind_dynamic(0, T_DYN)
     output.bind_dynamic(0, T_DYN)
-    pl.system.set_outer_calendar_hash(pl.tensor.dim(sublayer, 0))
+    pl.system.set_outer_calendar_hash(T_DYN)
     hc_post(sublayer, residual, post_mix, residual_mix, output, D // 2, None, 0)
     return output
 
@@ -2769,7 +2765,7 @@ def l2_hc_head_norm(
     x_hc.bind_dynamic(0, T_DYN)
     pre_mix.bind_dynamic(0, T_DYN)
     output.bind_dynamic(0, T_DYN)
-    pl.system.set_outer_calendar_hash(pl.tensor.dim(x_hc, 0))
+    pl.system.set_outer_calendar_hash(T_DYN)
     hc_head_norm(x_hc, pre_mix, norm_weight, output, worker_limit=64)
     return output
 

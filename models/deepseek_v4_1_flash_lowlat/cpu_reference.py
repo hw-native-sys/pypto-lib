@@ -24,6 +24,9 @@ from .config import (
     C1A_STORAGE_ROWS, C2A_STORAGE_ROWS, D, DRAFT_T, FLASH, ROUTED_INTER_TILE, ROUTED_NZ, ROUTED_W13_N_TILE,
     ROUTED_W2_N_TILE, T, T_PAD, TP_SIZE,
 )
+from .decode_metadata import (
+    ROWS, SAMPLED_IDS_PAD, STATE_PROPOSAL_START, STATE_TOKEN_WIDTH, _accepted_token, _commit_prefix,
+)
 from .engram import KV_OUT, golden_engram_projection
 from .hc import golden_hc_post
 from .input_pack import prepare_compressed_lens
@@ -33,7 +36,7 @@ from .quant import (
     FP4_VALUES, interleave_w13, pack_fp4_panels, pack_fp4_w13_lanes, pack_fp8_nz, pack_mx_b_scale,
     pack_mx_b_scale_banks, pack_routed_nz, unpack_fp4_panels, unpack_fp4_w13_lanes,
 )
-from .tp_embedding import golden_embedding
+from .tp_embedding import embedding_case_ids, golden_embedding
 from .validation import operator_specs
 
 
@@ -95,7 +98,7 @@ def check_collectives(tp):
 
     vocab = FLASH.vocab_size
     table = (torch.arange(vocab) % 251).bfloat16()[:, None].expand(-1, D)
-    ids = torch.tensor([0, vocab // tp - 1, vocab // tp, vocab - 1, 0, vocab // 2])
+    ids = embedding_case_ids(tp)
     shards = table.unflatten(0, (tp, -1))
     hc, mix = golden_embedding(ids, shards)
     lookup = torch.zeros(T, D)
@@ -186,7 +189,7 @@ def check_moe():
         hidden = activation(F.silu(g) * u)
         return torch.stack([a @ b for a, b in zip(hidden.chunk(tp, 1), dense(w2).chunk(tp, 0))])
 
-    for topk, rows in ((FLASH.num_experts_per_tok, T), (3, 5)):
+    for topk, rows in ((FLASH.num_experts_per_tok, T), (3, DRAFT_T)):
         scores = torch.logaddexp(torch.zeros(rows, experts), x[:rows].float() @ gate.float().T).sqrt()
         idx = (scores + bias).topk(topk).indices
         coeff = scores.gather(1, idx)
@@ -430,6 +433,203 @@ def test_engram_nonzero_update():
     assert ((expected - x).abs().amax(dim=(-1, -2)) > 0).all()
 
 
+@pl.jit
+def _accept_case(
+    decisions: pl.Tensor[[ROWS, SAMPLED_IDS_PAD], pl.INT32],
+    slots: pl.Tensor[[1], pl.INT32],
+    width: pl.Tensor[[1], pl.INT32],
+    tokens: pl.InOut[pl.Tensor[[1, STATE_TOKEN_WIDTH], pl.INT64]],
+    meta: pl.InOut[pl.Tensor[[1, STATE_PROPOSAL_START], pl.INT32]],
+    ids: pl.Out[pl.Tensor[[1, ROWS], pl.INT32]],
+    summary: pl.Out[pl.Tensor[[1, 4], pl.INT32]],
+    latency_replay: pl.constexpr = False,
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        slot = pl.read(slots, [0])
+        active = pl.read(width, [0])
+        accepted, anchor, can_draft, pending = _commit_prefix(
+            decisions, tokens, meta, 0, slot, active, 7, latency_replay,
+        )
+        for offset in pl.range(ROWS):
+            value = _accepted_token(decisions, tokens, slots, 0, offset, accepted, latency_replay)
+            pl.write(ids, [0, offset], value)
+        pl.write(summary, [0, 0], accepted)
+        pl.write(summary, [0, 1], anchor)
+        pl.write(summary, [0, 2], can_draft)
+        pl.write(summary, [0, 3], pl.cast(pending, pl.INT32))
+    return tokens, meta, ids, summary
+
+
+def _check_acceptance(run, replay):
+    """Compare actual state writes against an independent token-by-token verifier."""
+    from .config import DSPARK_NOISE_TOKEN_ID
+
+    eos = FLASH.eos_token_id
+    assert eos == 1 and DSPARK_NOISE_TOKEN_ID == 128799
+    width = ROWS - 1
+    proposals = [101 + i for i in range(width)]
+    for pos in (16384, 131072):
+        for case in ("initial", "reject", "first_eos", "matched_eos", "rejected_eos", "correction_eos", "bonus_eos",
+                     "full", "short", "replay_boundary", "replay_boundary_eos", "stale", "limit"):
+            drafts = proposals.copy()
+            target = [*drafts, 900]
+            count = width
+            generation = 7
+            limit = pos + 64
+            if case == "initial":
+                count = 0
+                target[0] = 305
+            elif case == "reject":
+                drafts[0] = DSPARK_NOISE_TOKEN_ID
+                target[0] = 305
+            elif case == "first_eos":
+                target[0] = drafts[0] = eos
+            elif case == "matched_eos":
+                target[1] = drafts[1] = eos
+            elif case == "rejected_eos":
+                drafts[1] = eos
+            elif case == "correction_eos":
+                target[2] = eos
+            elif case == "bonus_eos":
+                target[-1] = eos
+            elif case == "short":
+                count = 2
+            elif case == "replay_boundary":
+                target[5] = 905
+            elif case == "replay_boundary_eos":
+                target[5] = eos
+            elif case == "stale":
+                generation = 8
+            elif case == "limit":
+                limit = pos + ROWS
+
+            decisions = torch.zeros(ROWS, SAMPLED_IDS_PAD, dtype=torch.int32)
+            decisions[:, 0] = torch.tensor(target)
+            for i in range(count):
+                decisions[i, 1] = 1 if drafts[i] == target[i] else -1
+            slots = torch.tensor([0], dtype=torch.int32)
+            active = torch.tensor([count + 1], dtype=torch.int32)
+            tokens = torch.tensor([[284, *drafts]], dtype=torch.int64)
+            header = [1, generation, pos, pos, count, limit, 0, 45, 44, 43, 9, 8, 7, 6, 5, 4]
+            meta = torch.tensor([header], dtype=torch.int32)
+            ids = torch.full((1, ROWS), -2, dtype=torch.int32)
+            summary = torch.full((1, 4), -2, dtype=torch.int32)
+            run(decisions, slots, active, tokens, meta, ids, summary)
+            if case == "stale":
+                assert meta.tolist() == [header] and tokens.tolist() == [[284, *drafts]]
+                assert ids.tolist() == [[-1] * ROWS] and summary.tolist() == [[0, 0, 0, 0]]
+                continue
+
+            if replay:
+                prefix = drafts[:min(count, 5)]
+                emitted = [*prefix, target[len(prefix)]]
+            else:
+                emitted = []
+                for i, token in enumerate(target):
+                    emitted.append(token)
+                    if token == eos or i == count or drafts[i] != token:
+                        break
+            n = len(emitted)
+            terminal = not replay and emitted[-1] == eos
+            header[0] = int(not terminal)
+            header[2:5] = [pos + n, pos + n, 0]
+            header[7:10] = [*reversed(emitted[:-1]), 284, 45, 44][:3]
+            assert ids.tolist() == [[*emitted, *([-1] * (ROWS - n))]], case
+            assert tokens.tolist() == [[emitted[-1], *drafts]], case
+            assert meta.tolist() == [header], case
+            can_draft = int(not terminal and pos + n + width < limit)
+            assert summary.tolist() == [[n, pos, can_draft, emitted[-1]]], case
+            if terminal:
+                # An accidental extra dispatch must not emit a second EOS or advance history.
+                run(decisions, slots, active, tokens, meta, ids, summary)
+                assert ids.tolist() == [[-1] * ROWS] and summary.tolist() == [[0, 0, 0, 0]]
+                assert meta.tolist() == [header] and tokens[0, 0].item() == eos
+
+
+def test_decode_acceptance():
+    """Run verified and replay specializations of the device acceptance code on CPU."""
+    from pypto.debug import torch_codegen
+
+    for replay in (False, True):
+        program = _accept_case.specialize(latency_replay=True) if replay else _accept_case.specialize()
+        functions = {}
+        exec(torch_codegen(program), functions)
+        _check_acceptance(functions["_accept_case"], replay)
+        _check_greedy_stream(functions["_accept_case"], replay)
+
+
+def _check_greedy_stream(run, replay):
+    """Replay recurrent rows against an independent serial target after a rejected draft EOS."""
+    def target(token):
+        return (token * 73 + 19) % 100000 + 50
+
+    reference = [284]
+    for _ in range(64):
+        reference.append(target(reference[-1]))
+    for start in (16384, 131072):
+        header = [1, 7, start, start, 0, start + 128, 0, 45, 44, 43]
+        meta = torch.tensor([header + [0] * (STATE_PROPOSAL_START - len(header))], dtype=torch.int32)
+        tokens = torch.tensor([[reference[0]] + [0] * (ROWS - 1)], dtype=torch.int64)
+        slots = torch.zeros(1, dtype=torch.int32)
+        ids = torch.empty(1, ROWS, dtype=torch.int32)
+        summary = torch.empty(1, 4, dtype=torch.int32)
+        emitted = []
+        for step in range(64):
+            width = ROWS if step else 1
+            meta[0, 4] = width - 1
+            decisions = torch.zeros(ROWS, SAMPLED_IDS_PAD, dtype=torch.int32)
+            for row in range(width):
+                winner = target(int(tokens[0, row]))
+                decisions[row, 0] = winner
+                if row < width - 1:
+                    draft = FLASH.eos_token_id if step == 1 and row == 0 else winner
+                    tokens[0, row + 1] = draft
+                    decisions[row, 1] = 1 if draft == winner else -1
+            run(decisions, slots, torch.tensor([width], dtype=torch.int32), tokens, meta, ids, summary)
+            count = int(summary[0, 0])
+            assert 1 <= count <= width
+            if replay:
+                assert count == (6 if step else 1)
+            emitted.extend(ids[0, :count].tolist())
+            assert int(tokens[0, 0]) == emitted[-1] and int(meta[0, 2]) == start + len(emitted)
+            if len(emitted) >= 64:
+                break
+        if replay:
+            assert emitted[:2] == [reference[1], FLASH.eos_token_id]
+        else:
+            assert emitted[:64] == reference[1:]
+
+
+def test_target_token_source():
+    """Rank agreement alone cannot validate a replay prefix or a post-EOS continuation."""
+    import pytest
+
+    from .decode_fwd_lowlat import verify_accepted_tokens
+
+    decisions = torch.zeros(2, ROWS, SAMPLED_IDS_PAD, dtype=torch.int32)
+    decisions[:, :3, 0] = torch.tensor([305, 1, 77])
+    decisions[:, :3, 1] = 1
+    ids = decisions[:, :, 0].clone().unsqueeze(1)
+    counts = torch.full((2, 1), 2, dtype=torch.int32)
+    pending = torch.ones(2, 1, dtype=torch.int64)
+    outputs = dict(active_widths=torch.full_like(counts, ROWS), target_sampled_ids=decisions,
+                   accepted_ids=ids, accepted_counts=counts, last_sampled=pending)
+    verify_accepted_tokens(outputs)
+    counts.fill_(3)
+    pending.fill_(77)
+    with pytest.raises(ValueError, match="Target prefix"):
+        verify_accepted_tokens(outputs)
+    decisions[:, 0, 1] = -1
+    counts.fill_(1)
+    ids[:, 0, 0] = 128799
+    pending.fill_(128799)
+    with pytest.raises(ValueError, match="Target prefix"):
+        verify_accepted_tokens(outputs)
+    ids[:, 0, 0] = 305
+    with pytest.raises(ValueError, match="Target boundary"):
+        verify_accepted_tokens(outputs)
+
+
 def test_decode_publication():
     import pytest
 
@@ -491,6 +691,38 @@ def test_decode_publication():
     probs[1, 0, 0, 0] = 1
     with pytest.raises(AssertionError, match="Stored proposals"):
         verify_decode_state_outputs(outputs)
+
+
+def test_decode_terminal_publication():
+    """A verified EOS retires the fixture without publishing another draft."""
+    import pytest
+
+    from . import decode_metadata as state
+    from .decode_fwd_lowlat import build_tensor_specs, verify_decode_state_outputs
+
+    start = 18965
+    specs = {s.name: s for s in build_tensor_specs(start_pos=start, greedy=False)}
+    names = ("state_meta", "state_tokens", "accepted_counts", "accepted_ids", "active_widths",
+             "target_sampled_ids", "last_sampled", "committed", "draft_ids", "confidences")
+    outputs = {name: specs[name].create_tensor() for name in names}
+    meta = outputs["state_meta"]
+    meta[..., state.STATE_VALID] = 0
+    meta[..., state.STATE_DRAFT_COUNT] = 0
+    meta[..., state.STATE_ANCHOR] = meta[..., state.STATE_COMMITTED] = start + 1
+    outputs["active_widths"].fill_(ROWS)
+    outputs["target_sampled_ids"][:, 0, :2] = torch.tensor([FLASH.eos_token_id, 1])
+    outputs["accepted_counts"].fill_(1)
+    outputs["accepted_ids"][..., 0] = FLASH.eos_token_id
+    outputs["last_sampled"].fill_(FLASH.eos_token_id)
+    outputs["state_tokens"][..., 0] = FLASH.eos_token_id
+    verify_decode_state_outputs(outputs, start_pos=start)
+    outputs["committed"][0, 0] = 1
+    with pytest.raises(ValueError, match="committed"):
+        verify_decode_state_outputs(outputs, start_pos=start)
+    outputs["committed"].zero_()
+    meta[..., state.STATE_PROPOSAL_START:] = 0
+    with pytest.raises(AssertionError):
+        verify_decode_state_outputs(outputs, start_pos=start)
 
 
 def test_window_publish_bytes():

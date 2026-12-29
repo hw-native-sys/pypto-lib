@@ -149,10 +149,8 @@ def l2_decode_mla(
     scales: pl.Out[pl.Tensor[[512, PADDED], pl.INT16]],
     active: pl.Scalar[pl.INT32], start: pl.Scalar[pl.INT32], compressed_keys: pl.Scalar[pl.INT32],
 ):
-    bucket = pl.cast(active, pl.UINT64) * pl.cast(1315423911, pl.UINT64) + pl.cast(start, pl.UINT64)
-    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(compressed_keys, pl.UINT64)
-    pl.system.set_outer_calendar_hash(bucket)
     # Slice the physical inputs to exercise nonzero offsets and poisoned padding.
+    pl.system.set_outer_calendar_hash(pl.cast(active, pl.INT64) * (INDEX_TOPK + 1) + compressed_keys)
     end = start + pl.max(1, active)
     query = q[start:end, :]
     window_indices = wi[start:end, :]

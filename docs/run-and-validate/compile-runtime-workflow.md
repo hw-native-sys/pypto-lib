@@ -88,37 +88,37 @@ CANN's `set_env.sh`, e.g.
 sizing is not part of that environment — it is per task now, see
 [Ring Heap and Scope Stats](../debug-and-tune/ring-heap-and-scope-stats.md).
 
-#### Synchronized starts
+#### Multi-card starts
 
-Golden synchronizes local multi-card hardware tests at each chip dispatch,
-including validation, warmups, benchmark rounds, and swimlane passes. The
-generated host program must submit the same sequence of chip calls to every
-rank in a full-world loop. This includes repeated stages and fixed rounds
-whose outputs use a rank axis or a round and rank axis. When Golden cannot
-prove full participation, a barrier could deadlock. Golden still runs
-correctness checks for these schedules, logs the reason and skips benchmark
-timing. Examples include partial groups, conditional submissions and
-sub-worker tasks. Single-card and simulator runs are unchanged.
+**A5 host_build_graph** uses the program's own dispatch order and communication
+dependencies for validation, warmup, timing and swimlanes. Golden adds no
+barrier across ranks. Each rank can start as soon as its inputs and device
+resources are ready. The first business kernel can therefore start at a
+different time on each card.
 
-The `[RUN] rank start gate` line identifies the synchronization point.
+Golden checks the `chip.run` run IDs across participating ranks after capture,
+including warmup. Each round must map to one distinct run. Ranks may submit
+different numbers of CHIP calls as long as each rank's count stays constant
+across rounds. If the IDs are missing or contradict the split, Golden omits
+the timing report and raw samples. The prepared worker also checks the
+captured log for records dropped by Simpler. A missing `chip.run` can
+make a variable schedule look regular, so a reported loss suppresses both
+outputs even when the remaining run IDs align. An explicit two-slot
+benchmark requires valid timing samples.
 
-- **A5 host_build_graph** uses Simpler's device pre-START barrier. Each rank
-  publishes its arrival for the current dispatch and waits for the whole
-  group before releasing the first compute tasks. Golden checks the completed
-  epoch after execution. A missing or stale completion fails the run.
-- **TMR on A5 and A2/A3, and A2/A3 host_build_graph** use
-  `HCCL stream release`. Each worker queues a wait on its caller stream,
-  then submits the AICPU and AICore work behind it. Once every rank has
-  submitted, the HCCL barrier on the communication stream allows a local
-  notify to release each caller stream. A late host submission delays
-  release for the whole group. Device scheduling, communication and
-  workload differences can still affect individual durations.
+**TMR on A5 and A2/A3, and A2/A3 host_build_graph** use an HCCL stream
+barrier for local multi-card hardware runs. The generated host program must
+submit the same sequence of chip calls to every rank in a full-world loop.
+If Golden cannot establish full participation, it runs correctness checks
+but skips benchmark timing to avoid a barrier deadlock.
 
-These tests use local mailbox workers so that all participating processes
-load the same start adapter, including on installations with Direct MPI.
-Golden builds the adapter from the installed Simpler and CANN headers with
-`g++` and caches it in the program's build directory. No model changes or
-extra CLI arguments are required.
+For these synchronized launches, Golden prints `[RUN] rank start gate: HCCL
+stream release`. Each worker queues a wait on its caller stream and submits
+the AICPU and AICore work behind it. Once every rank has submitted, an HCCL
+barrier on the communication stream allows a local notify to release each
+caller stream. The workers use local mailboxes so all participants load
+the same adapter, built with `g++` from the installed Simpler and CANN
+headers and cached in the program's build directory.
 
 ## Phases inside the Golden Harness
 

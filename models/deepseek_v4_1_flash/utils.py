@@ -441,13 +441,16 @@ def prefill_dense_width(keys):
     return heap_align(min(keys, M.max_position_embeddings), 256)
 
 
-def prefill_dense_tile(keys):
-    # dense_prefill_tile caps each chunk's BF16 logits at 512 MiB.
+def prefill_dense_tile(keys, *, max_query_rows=1024, score_budget_mib=512):
+    """Match dense_prefill_tile for BF16 dense score chunks."""
     width = max(256, prefill_dense_width(keys))
-    return 256 * min(4, max(1, (512 * 1024**2 // (256 * 2)) // width))
+    tiles = (score_budget_mib * 1024**2 // (256 * 2)) // width
+    return 256 * min(max_query_rows // 256, max(1, tiles))
 
 
-def prefill_indexed_bytes(active, gather_rows, tile, index_bytes, *, max_row_keys=None, compressor=0):
+def prefill_indexed_bytes(
+    active, gather_rows, tile, index_bytes, *, max_row_keys=None, compressor=0, reusable_depth=0,
+):
     if not active:
         return compressor
     # Index-K is gathered once after publication. C1A Full can still be
@@ -456,16 +459,22 @@ def prefill_indexed_bytes(active, gather_rows, tile, index_bytes, *, max_row_key
     if max_row_keys is None:
         max_row_keys = gather_rows
     pending = 0
-    for start in range(0, active, tile):
+    reusable_slots = [0] * reusable_depth
+    for idx, start in enumerate(range(0, active, tile)):
         chunk = min(tile, active - start)
         rows = _qkv_rows(chunk)
         q = heap_align(rows * Q_WIDTH * 2)
         qb = _mx_bytes(rows, Q_LORA)
-        index, concurrent = index_bytes(chunk, max_row_keys)
+        if reusable_depth:
+            index, concurrent, reusable = index_bytes(chunk, max_row_keys)
+            slot = idx % reusable_depth
+            reusable_slots[slot] = max(reusable_slots[slot], reusable)
+        else:
+            index, concurrent = index_bytes(chunk, max_row_keys)
         payload, scales, scratch, out_scales, out = _mla_buffers(chunk)
         output = payload + scales + max(q + scratch, out_scales + out)
         pending += max(q + qb + index, concurrent + output)
-    return max(compressor, gathered) + pending
+    return max(compressor, gathered) + pending + sum(reusable_slots)
 
 
 def _attention_inputs(specs, args, extra_inputs):

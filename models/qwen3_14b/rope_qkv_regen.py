@@ -6,7 +6,6 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-# ci: no-sim
 """Regeneration source for ``kernels/paged_attention_cce/kernel/rope_qkv_generated.hpp``.
 
 The fused ``paged_attention_rope_cce`` extern embeds a pypto/ptoas-GENERATED
@@ -23,11 +22,11 @@ module is that missing source: a standalone, AIV-only program whose single
 ``pl.spmd(ROPE_CORES, name_hint="rope_qkv")`` scope reproduces the phase-0
 arithmetic exactly, so the header can be regenerated on demand.
 
-Regenerate with::
+Regenerate a staging header from the repository root with::
 
-    python models/qwen3_14b/rope_qkv_regen.py -p a2a3
+    PYTHONPATH=models/qwen3_14b:$PYTHONPATH python -c 'from rope_qkv_regen import regenerate; regenerate()'
 
-then follow the extraction steps printed at the end of the run.
+Review the staged header and merge its body and parameter table into the live header.
 
 Invariants this file must preserve (violating any of them silently changes the
 generated GM addressing, which the extern cannot detect):
@@ -47,7 +46,6 @@ generated GM addressing, which the extern cannot detect):
   trivially swappable at the hand-written call site in ``fai_body.hpp``.
 """
 
-import argparse
 import re
 from pathlib import Path
 
@@ -286,14 +284,6 @@ def _dummy_inputs(batch: int):
     )
 
 
-def _newest_artifact() -> Path:
-    out_root = Path(__file__).parent / "build_output"
-    builds = sorted(out_root.glob("_jit_rope_qkv_regen_*"), key=lambda p: p.stat().st_mtime)
-    if not builds:
-        raise SystemExit("no _jit_rope_qkv_regen_* build found -- compile first")
-    return builds[-1] / "kernels" / "aiv" / "rope_qkv.cpp"
-
-
 def _emit_header(artifact: Path, dst: Path) -> None:
     """Re-wrap a generated rope_qkv.cpp as the embeddable header.
 
@@ -361,76 +351,11 @@ def _emit_header(artifact: Path, dst: Path) -> None:
           "      that file's hand-written prose and `// ROPE_CORES:` banner.")
 
 
-def _backend_type(platform: str) -> BackendType:
-    # The fused RoPE+FAI extern this artifact feeds is A2/A3-only, matching
-    # decode_fwd._backend_type / paged_attention_cce.SUPPORTED_PLATFORMS.
-    return BackendType.Ascend910
-
-
-if __name__ == "__main__":
+def regenerate(dst: str | Path = "rope_qkv_generated.staged.hpp", batch: int = BATCH_PAD) -> None:
+    """Compile the A2/A3 kernel and write a staging header for review."""
     from golden import normalize_config
 
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("-p", "--platform", dest="backend_type", choices=["a2a3"], default="a2a3")
-    parser.add_argument("--sim", dest="execution_mode", action="store_true")
-    # CI runs every changed model file as `python <file> -p <platform> -d <device>`,
-    # so the device flag must parse even though this program is compile-only and
-    # never reaches a device.
-    parser.add_argument("-d", "--device", type=int, default=0,
-                        help="accepted for CI-harness uniformity; compile-only, unused.")
-    parser.add_argument("-b", "--batch", type=int, default=BATCH_PAD,
-                        help="batch used for the dummy seq_lens/slot_mapping shapes; with "
-                             "DYNAMIC_BATCH the compiled body is batch-independent, so this "
-                             "only affects the traced example shape.")
-    parser.add_argument("--emit-header", nargs="?", const="rope_qkv_generated.staged.hpp",
-                        default=None, metavar="PATH",
-                        help="after compiling, re-wrap the artifact into an embeddable "
-                             "header at PATH (default: ./rope_qkv_generated.staged.hpp). "
-                             "Staging on purpose -- the live header has hand-written prose "
-                             "to preserve; diff and merge.")
-    args = parser.parse_args()
-
-    set_backend_type(_backend_type(args.backend_type))
-    # compile(), NOT lower(): this module exists to produce the codegen artifact
-    # that --emit-header re-wraps (_newest_artifact reads
-    # build_output/_jit_rope_qkv_regen_*/kernels/aiv/rope_qkv.cpp). lower() is
-    # codegen-free and artifact-free by contract, so it would leave the header
-    # regeneration with nothing to read -- and silently, since the run itself
-    # succeeds and CI never passes --emit-header.
-    #
-    # The platform goes in explicitly so compile() cannot fall back to the
-    # DEFAULT backend and collide with the set_backend_type above.
-    compiled = rope_qkv_regen.compile(
-        *_dummy_inputs(args.batch),
-        config=normalize_config(dict(
-            backend_type=args.backend_type,
-            execution_mode=args.execution_mode,
-        )),
-    )
-    post_pass = compiled.program
-    print(f"Compiled program has {len(post_pass.functions)} function(s):")
-    for fn in post_pass.functions.values():
-        print(f"  {fn.name}: {fn.func_type}")
-
-    if args.emit_header:
-        _emit_header(_newest_artifact(), Path(args.emit_header))
-        raise SystemExit(0)
-
-    out_root = Path(__file__).parent / "build_output"
-    builds = sorted(out_root.glob("_jit_rope_qkv_regen_*"), key=lambda p: p.stat().st_mtime)
-    if builds:
-        artifact = builds[-1] / "kernels" / "aiv" / "rope_qkv.cpp"
-        print(f"\nDYNAMIC_BATCH={DYNAMIC_BATCH}  ROPE_ITEMS_PER_CORE={ROPE_ITEMS_PER_CORE}")
-        print(f"generated artifact: {artifact}")
-        print(
-            "\nTo refresh kernels/paged_attention_cce/kernel/rope_qkv_generated.hpp:\n"
-            "  1. keep the `static __aicore__ void rope_qkv(` function body and the\n"
-            "     ptoas preamble helpers; DROP the trailing `kernel_entry` block\n"
-            "  2. re-wrap: license header + provenance banners (incl. `// ROPE_CORES:`)\n"
-            "     + #ifndef PYPTO_QWEN_ROPE_QKV_GENERATED_HPP + #ifdef __DAV_C220_VEC__\n"
-            "     + namespace qwen_rope_gen { ... }\n"
-            "  3. paste the launcher's `// Unpack tensor:` list and its final forwarding\n"
-            "     call into the header preamble as a comment -- fai_body.hpp's hand-written\n"
-            "     arg mapping is derived from it\n"
-            "  4. update fai_body.hpp's call + its static_assert on the function-pointer type"
-        )
+    set_backend_type(BackendType.Ascend910)
+    config = normalize_config(dict(backend_type="a2a3", execution_mode=False))
+    compiled = rope_qkv_regen.compile(*_dummy_inputs(batch), config=config)
+    _emit_header(Path(compiled.output_dir) / "kernels" / "aiv" / "rope_qkv.cpp", Path(dst))
