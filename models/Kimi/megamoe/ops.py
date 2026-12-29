@@ -39,6 +39,20 @@ def _check(x, shape, dtype, device):
         raise ValueError(f"Expected contiguous {dtype} {shape} for inference on {device}")
 
 
+def projection_ptrs(projections, shapes, device):
+    """Validate packed projections and return data and scale pointers in launch order."""
+    args = []
+    for (data, scale), (k, n) in zip(projections, shapes, strict=True):
+        if scale is None:
+            _check(data, (n // 128, k // 16, 128, 16), torch.bfloat16, device)
+            args.extend((_ptr(data), None))
+        else:
+            _check(data, (n // 128, k // 32, 128, 32), torch.uint8, device)
+            _check(scale, (n // 128, 8, k // 64, 16, 2), torch.uint8, device)
+            args.extend((_ptr(data), _ptr(scale)))
+    return args
+
+
 def window_bytes(tokens, world):
     """The dispatch descriptors, MX packets and overlaid TP/EP responses."""
     packet = (LATENT + LATENT // 32 + 31) & ~31
@@ -118,12 +132,10 @@ class Experts:
             _check(correction, (32 * LOCAL_EXPERTS,), torch.float32, self.device)
             gate, bias = _ptr(weight), _ptr(correction)
         self._check_experts(experts)
-        dense = []
-        shapes = ((LATENT, INPUT_WIDTH), (INPUT_WIDTH, LATENT), (1536, INPUT_WIDTH), (INPUT_WIDTH, 768))
-        for (weight, scale), (n, k) in zip(projections, shapes, strict=True):
-            _check(weight, (n // 128, k // 32, 128, 32), torch.uint8, self.device)
-            _check(scale, (n // 128, 8, k // 64, 16, 2), torch.uint8, self.device)
-            dense.extend((weight, scale))
+        shapes = ((INPUT_WIDTH, LATENT), (LATENT, INPUT_WIDTH), (INPUT_WIDTH, 1536), (768, INPUT_WIDTH))
+        dense = projection_ptrs(projections, shapes, self.device)
+        if any(scale is None for scale in dense[1::2]):
+            raise ValueError("K3.1 MegaMoE requires four MXFP8 projections")
 
         # Reuse one chunk's scratch across the entire prompt. Size the
         # expert buffers for all physical sources choosing this rank.
@@ -140,10 +152,10 @@ class Experts:
         counts = ids.new_empty((LOCAL_EXPERTS,), dtype=torch.int64)
         # Gate/Up stays in UB on the overlapping path. Short tails still use the full layout.
         intermediate = x.new_empty((self.lib.megamoe_workspace(rows, cores, t),))
-        tensors = (x, ids, probability, *dense, *experts, gamma, shared, latent, expanded,
-                   factors, origin, hist, counts, intermediate, out)
+        tensors = (*experts, gamma, shared, latent, expanded, factors, origin, hist, counts, intermediate, out)
         self.lib.run_megamoe(
-            stream, self.pair.context, *map(_ptr, tensors), self.pair.rank, rows, cores,
+            stream, self.pair.context, _ptr(x), _ptr(ids), _ptr(probability), *dense, *map(_ptr, tensors),
+            self.pair.rank, rows, cores,
             int(not prefill), ct.c_float(eps), gate, bias, t,
         )
         return out

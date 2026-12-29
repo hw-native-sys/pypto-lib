@@ -1,4 +1,4 @@
-# Kimi K3.1 LatentMoE for two, four or eight devices
+# Kimi K3.1 Pro LatentMoE for two, four or eight devices
 
 The input to `mega_moe` is the post-attention normalized local BF16
 matrix with shape [S, 7168]. The output is the FFN delta in the same
@@ -98,20 +98,43 @@ the next latent down projection during EP return and finish the previous
 latent up projection during the next gather. The FP32 reduction order
 and the size of the symmetric window stay fixed.
 
-## Input and weight contracts
+## Prepare weights once
 
-* `pack_projection(matrix, scales, device)` takes contiguous output-major
-  E4M3 [N, K] data and byte-encoded E8M0 [N, K/32] scales. Use it once
-  for each of `latent_down` [3584, 7168], `latent_up` [7168, 3584],
-  `shared.gate_up` [1536, 7168] and `shared.down` [7168, 768].
-  It returns 128-output panels with adjacent K fragments and paired scales.
-* `Weights` also holds BF16 router weights [896, 7168], an FP32 correction
-  bias [896], the BF16 post-combine RMSNorm weight [3584] and the four
-  packed expert tensors.
-* `pack_experts` accepts 28 contiguous experts in output-major order,
-  with [28, N, K/2] packed FP4 bytes and [28, N, K/32] E8M0 bytes.
-  Adjacent K elements share one byte, low nibble first. Gate precedes
-  up. Set (N, K) to (6144, 3584) and (3584, 3072), respectively.
+Use the weight names from [ops-megakernel Kimi K3](https://gitcode.com/cann/ops-megakernel/tree/564aa249d107ff13f254f2fc3688b7a6ed615fd8/models/kimi_k3/mega_moe)
+and the axis order specified for [Kimi K3.2 Flash](https://gitcode.com/cann/ops-megakernel/tree/564aa249d107ff13f254f2fc3688b7a6ed615fd8/models/kimi_k3_2_flash/mega_moe_kimi3_v2).
+The [packer](packing.py) accepts contiguous tensors and returns panels
+on the input device. Each row below describes a single rank before
+panel packing. K denotes the input width and N the output width.
+
+| Input | Weight shape | Weight type | E8M0 scale shape |
+|---|---|---|---|
+| Router `wg` | [896, 7168] | BF16 | None |
+| Router correction `bias` | [896] | FP32 | None |
+| Post-combine `norm_weight` | [3584] | BF16 | None |
+| Latent Down `w_latent_down` | [7168, 3584] | MXFP8 E4M3 | [112, 3584, 2] |
+| Latent Up `w_latent_up` | [3584, 7168] | MXFP8 E4M3 | [56, 7168, 2] |
+| Shared Gate/Up `sw1` | [7168, 1536] | MXFP8 E4M3 | [112, 1536, 2] |
+| Shared Down `sw2` | [768, 7168] | MXFP8 E4M3 | [12, 7168, 2] |
+| Routed Gate/Up `w1` | [28, 6144, 1792] | packed E2M1 | [28, 6144, 56, 2] |
+| Routed Down `w2` | [28, 3584, 1536] | packed E2M1 | [28, 3584, 48, 2] |
+
+* `pack_projection(matrix, scale)` takes [K, N] and [K/64, N, 2].
+  It also accepts [N, K/64, 2] scales. The fused K3.1 path requires
+  MXFP8 for both latent and both shared projections.
+* `pack_experts(w1, w2, descale_w1, descale_w2)` takes packed weights
+  [E, N, K/2] and scales [E, N, K/64, 2]. For each pair of K values,
+  the earlier one occupies the low nibble. Gate precedes Up in both
+  branches. Each pair of scales covers two consecutive groups of 32
+  input channels. Use uint8 or E8M0 for scales. The FP4 byte carriers
+  can be uint8, int8 or E4M3. Their bits are preserved.
+* Both packers accept CPU tensors and TorchNPU carriers. They convert
+  FRACTAL_NZ 29 projections and format 50 expert weights to ND before
+  packing 128-output panels. Supply weights and scales on the same
+  device. If packing on CPU, copy all packed tensors to the rank's
+  device before binding the layer.
+
+## Input and rank layout
+
 * Each rank provides the same S and invokes the same operations in order.
   For Verify with one to 32 requests per rank, S is 8 times the request
   count. A 102400-token TP16/CP2 prompt has S = 3200. Provide logical
@@ -151,8 +174,14 @@ last replay finishes. Close it before destroying the process group.
 
 ```python
 from models.Kimi.megamoe.group import ExpertGroup
-from models.Kimi.megamoe.layer import Experts, mega_moe
+from models.Kimi.megamoe.layer import Experts, FeedForward, Weights, mega_moe, pack_experts, pack_projection
 
+weights = Weights(
+    wg, bias, pack_projection(w_latent_down, w_latent_down_scale),
+    norm_weight, pack_projection(w_latent_up, w_latent_up_scale),
+    FeedForward(pack_projection(sw1, sw1_scale), pack_projection(sw2, sw2_scale)),
+    pack_experts(w1, w2, descale_w1, descale_w2),
+)
 group = ExpertGroup(rendezvous_path, group=hccl_group)
 try:
     op = Experts(group)
@@ -164,10 +193,16 @@ finally:
 
 `ExpertGroup` defaults to `overlap=False`. The fused entry needs no
 auxiliary streams or events. For comparison, `multistream_moe` accepts
-the prior `pack_linear` layout and can overlap host-launched TP collectives
-with separate kernels using `overlap=True`. Its `Experts.routed` kernel
-contains only EP and the routed experts. First-layer Dense uses
-`feed_forward` and a 4224-channel shard with the earlier linear layout.
+TorchNPU `PackedLinear(matrix, scales)` in [K, N] and [K/64, N, 2] order.
+It can overlap host-launched TP collectives with separate kernels using
+`overlap=True`. Its `Experts.routed` kernel contains only EP and the
+routed experts.
+
+The first-layer TP8 Dense kernel also uses `pack_projection`. Its
+Gate/Up weights are [7168, 8448] and Down weights are [4224, 7168].
+Omit the scale for BF16, or pass E4M3 with [112, 8448, 2] and
+[66, 7168, 2] E8M0 scales respectively. The [shared packer](packing.py)
+prepares NZ panels for Cube once when loading the weights.
 
 ## Run
 

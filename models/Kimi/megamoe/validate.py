@@ -22,12 +22,12 @@ import torch.distributed as dist
 
 from golden import validate_golden
 from models.Kimi.megamoe.layer import (
-    LATENT, ROUTED, SHARED, TOP_K, WIDTH, ExpertMatrices, Experts, FeedForward, MXProjection, Weights,
+    LATENT, ROUTED, SHARED, TOP_K, WIDTH, ExpertMatrices, Experts, FeedForward, Projection, Weights,
     mega_moe, mega_moe_from_routes, pack_experts, pack_projection, route,
 )
 from models.Kimi.megamoe.ops import CHUNK
 from models.Kimi.megamoe.reference import (
-    expand, mx_linear, owned_routes, prototypes, quantize_mx, routed_golden, router_golden, shared_mx,
+    expand, mx_linear, owned_routes, prototypes, quantize_projection, routed_golden, router_golden, shared_mx,
 )
 
 # Standalone validation workloads.
@@ -148,8 +148,9 @@ def example_weights(rank, layer=0):
 def pack_example(weights):
     """Pack a synthetic FFN once for standalone and composed validation."""
     linear = (weights.latent_down, weights.latent_up, *weights.shared)
-    dense = [tuple(pack_projection(*quantize_mx(w), "cpu")) for w in linear]
-    panels = pack_experts(expand(weights.experts, "cpu"), "cpu")
+    dense = [tuple(pack_projection(*quantize_projection(weight))) for weight in linear]
+    w1, s1, w2, s2 = expand(weights.experts, "cpu")
+    panels = pack_experts(w1, w2, s1.unflatten(-1, (-1, 2)), s2.unflatten(-1, (-1, 2)))
     return dict(router=weights.router, bias=weights.bias, gamma=weights.gamma,
                 projections=dense, experts=tuple(panels))
 
@@ -182,7 +183,7 @@ def _prepare(rank, world, timing, *, check_limits=False):
 
 def load_weights(data, device):
     """Bind the packed CPU fixture to the selected device."""
-    down, up, gate, proj = (MXProjection(a.to(device), b.to(device)) for a, b in data["projections"])
+    down, up, gate, proj = (Projection(a.to(device), b.to(device)) for a, b in data["projections"])
     panels = ExpertMatrices(*(v.to(device) for v in data["experts"]))
     return Weights(data["router"].to(device), data["bias"].to(device), down, data["gamma"].to(device),
                    up, FeedForward(gate, proj), panels)

@@ -13,42 +13,30 @@ from typing import NamedTuple
 import torch
 
 from models.Kimi.megamoe.ops import CHUNK, INPUT_WIDTH, LATENT, LOCAL_EXPERTS, TOP_K, Experts, _check
+from models.Kimi.megamoe.packing import ExpertMatrices, Projection, expert_panels, projection_panels
 
 
 WIDTH = INPUT_WIDTH
 INTERMEDIATE = 3072
 SHARED = 6144 // 8
+DENSE = 33792 // 8
 ROUTED = 32 * LOCAL_EXPERTS
 BF = torch.bfloat16
 
 
 class PackedLinear(NamedTuple):
-    """Input-major NZ matrix with optional FP8 group-32 scales."""
+    """TorchNPU [K, N] and [K/64, N, 2] for the multistream comparison only."""
 
     data: torch.Tensor
     scales: torch.Tensor | None
 
 
-class MXProjection(NamedTuple):
-    """128 output channels per panel and a pair of scales per 64 inputs."""
-
-    data: torch.Tensor
-    scales: torch.Tensor
-
-
-Linear = torch.Tensor | PackedLinear | MXProjection
+Linear = torch.Tensor | PackedLinear | Projection
 
 
 class FeedForward(NamedTuple):
     gate_up: Linear
     down: Linear
-
-
-class ExpertMatrices(NamedTuple):
-    gate_up: torch.Tensor
-    gate_up_scales: torch.Tensor
-    down: torch.Tensor
-    down_scales: torch.Tensor
 
 
 class Weights(NamedTuple):
@@ -61,32 +49,24 @@ class Weights(NamedTuple):
     experts: ExpertMatrices
 
 
-def pack_projection(matrix, scales, device):
-    """Reorder an output-major E4M3 matrix and E8M0 scales once before inference."""
-    n, k = matrix.shape
-    if (n, k) not in ((LATENT, WIDTH), (WIDTH, LATENT), (2 * SHARED, WIDTH), (WIDTH, SHARED)):
-        raise ValueError("Expected a Kimi shared or latent projection")
-    _check(matrix, (n, k), torch.float8_e4m3fn, matrix.device)
-    _check(scales, (n, k // 32), torch.uint8, scales.device)
-    raw = matrix.view(torch.uint8).view(n // 128, 128, k // 32, 32)
-    sf = scales.view(n // 128, 8, 16, k // 64, 2)
-    return MXProjection(raw.transpose(1, 2).contiguous().to(device), sf.transpose(2, 3).contiguous().to(device))
+def pack_projection(matrix, scale=None):
+    """Pack [K, N] for first-layer TP8 Dense or a fused MegaMoE projection."""
+    if matrix.shape in ((WIDTH, 2 * DENSE), (DENSE, WIDTH)):
+        return projection_panels(matrix, scale)
+    shapes = ((WIDTH, LATENT), (LATENT, WIDTH), (WIDTH, 2 * SHARED), (SHARED, WIDTH))
+    if matrix.shape not in shapes:
+        raise ValueError("Expected a K3.1 latent, shared or first-layer Dense projection in [K, N] order")
+    if scale is None:
+        raise ValueError("K3.1 MegaMoE requires MXFP8 projections with E8M0 scales")
+    return projection_panels(matrix, scale)
 
 
-def pack_linear(matrix, device, scales=None):
-    """Convert an output-major BF16 or MXFP8 linear weight once at load time."""
-    import torch_npu
-
-    n, k = matrix.shape
-    if n % 16 or k % 64:
-        raise ValueError("Invalid K3.1 linear shape")
-    _check(matrix, (n, k), BF if scales is None else torch.float8_e4m3fn, matrix.device)
-    packed = None
-    if scales is not None:
-        _check(scales, (n, k // 32), torch.uint8, scales.device)
-        packed = scales.to(device).view(n, k // 64, 2).transpose(0, 1).contiguous()
-    data = torch_npu.npu_format_cast(matrix.to(device).t().contiguous(), 29)
-    return PackedLinear(data, packed)
+def pack_experts(w1, w2, descale_w1, descale_w2):
+    """Pack 28 local FP4 experts and their paired E8M0 scales."""
+    return expert_panels(
+        w1, w2, descale_w1, descale_w2,
+        local=LOCAL_EXPERTS, latent=LATENT, intermediate=INTERMEDIATE,
+    )
 
 
 def _quant_mm(x, factors, w):
@@ -116,45 +96,15 @@ def _linear(x, w: Linear, n, gamma=None, eps=1.0e-5):
                 )
             return _quant_mm(a, s, w)
     else:
-        _check(w, (n, k), BF, x.device)
-        data = w.t()
+        _check(w, (k, n), BF, x.device)
+        data = w
     if gamma is not None:
         x, _ = torch_npu.npu_rms_norm(x, gamma, eps)
     return torch.mm(x, data)
 
 
-def pack_experts(w: ExpertMatrices, device):
-    """Pack output-major FP4 checkpoint bytes and group-32 E8M0 scales once.
-
-    Two consecutive K values share a byte, low nibble first. Each 128-column
-    panel holds 32-element K fragments. Scale pairs follow L0B groups of 16.
-    """
-    def pack(data, scales, n, k):
-        _check(data, (LOCAL_EXPERTS, n, k // 2), torch.uint8, data.device)
-        _check(scales, (LOCAL_EXPERTS, n, k // 32), torch.uint8, scales.device)
-        raw = data.view(LOCAL_EXPERTS, n // 128, 128, k // 32, 16)
-        sf = scales.view(LOCAL_EXPERTS, n // 128, 8, 16, k // 64, 2)
-        return raw.transpose(2, 3).contiguous().to(device), sf.transpose(3, 4).contiguous().to(device)
-
-    first = pack(w.gate_up, w.gate_up_scales, 2 * INTERMEDIATE, LATENT)
-    second = pack(w.down, w.down_scales, LATENT, INTERMEDIATE)
-    return ExpertMatrices(*first, *second)
-
-
-def feed_forward(op: Experts, x, weights: FeedForward):
-    """TP8 SiTU MLP for shared or first-layer dense weights."""
-    down = weights.down
-    inner = down.data.size(0) if isinstance(down, PackedLinear) else down.size(1)
-    _check(x, (x.size(0), WIDTH), BF, op.device)
-    if inner not in (SHARED, 33792 // 8):
-        raise ValueError("Expected a TP8 shared or dense shard")
-    gathered = op.pair.gather(x, group=8)
-    partial = _shared_partial(op, gathered, weights, inner)
-    return op.pair.scatter(partial, group=8)
-
-
-def _shared_partial(op, gathered, weights, inner):
-    hidden = op.situ(_linear(gathered, weights.gate_up, 2 * inner))
+def _shared_partial(op, gathered, weights):
+    hidden = op.situ(_linear(gathered, weights.gate_up, 2 * SHARED))
     return _linear(hidden, weights.down, WIDTH)
 
 
@@ -188,7 +138,7 @@ def _overlap_shared(op, x, w):
         ids, probability = route(x, w.router, w.bias)
     latent = _linear(x, w.latent_down, LATENT)
     main.wait_event(group.gathered[0])
-    partial = _shared_partial(op, gathered, w.shared, SHARED)
+    partial = _shared_partial(op, gathered, w.shared)
     partial.record_stream(comm)
     group.projected[0].record(main)
     with torch.npu.stream(comm):
@@ -307,7 +257,8 @@ def multistream_moe(op: Experts, x, w: Weights, *, prefill=False, eps=1.0e-5):
         ids, probability, latent, shared = execute(op, x, w)
     else:
         ids, probability = route(x, w.router, w.bias)
-        shared = feed_forward(op, x, w.shared)
+        gathered = op.pair.gather(x, group=8)
+        shared = op.pair.scatter(_shared_partial(op, gathered, w.shared), group=8)
         latent = _linear(x, w.latent_down, LATENT)
     # Write each chunk directly into the latent projection input. Even
     # on a long prompt, every output position is written exactly once.
@@ -323,7 +274,7 @@ def multistream_moe(op: Experts, x, w: Weights, *, prefill=False, eps=1.0e-5):
 
 def _projections(w):
     projections = (w.latent_down, w.latent_up, w.shared.gate_up, w.shared.down)
-    if not all(isinstance(p, MXProjection) for p in projections):
+    if not all(isinstance(p, Projection) and p.scale is not None for p in projections):
         raise TypeError("Pack all four MX matrices with pack_projection before launching MegaMoE")
     return projections
 
