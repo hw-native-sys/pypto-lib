@@ -1,0 +1,204 @@
+// Copyright (c) PyPTO Contributors.
+// This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+// CANN Open Software License Agreement Version 2.0 (the "License").
+// Please refer to the License for details. You may not use this file except in compliance with the License.
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE in the root of the software repository for the full text of the License.
+// -----------------------------------------------------------------------------------------------------------
+// Native TailFront stages and the shared device boundary for the Tail and Draft wrappers.
+#define DSV41_PROFILE_MODE 0
+#define DSPARK_TIMING_OFF 1
+#define DSV41_K7_RESIDENT
+#define TRACK3_HEAD_KERNEL DsparkK7Head
+#define TRACK3_HEAD_LAUNCH launch_dspark_k7_head
+
+// Include native constants in the payload loaded by Simpler.
+#pragma clang section rodata=".text.asc_k7.rodata" data=".text.asc_k7.data"
+#include "asc_k7_hbg_common.hpp"
+#include "intrinsic.h"
+
+namespace asc_k7_tail {
+struct Worker {
+    int cluster;
+    int role;
+    __aicore__ bool owner() const { return cluster == 0 && role == 1; }
+};
+
+__aicore__ inline Worker worker(__gm__ int64_t* args) {
+#if defined(__DAV_VEC__)
+    return {get_block_idx(args), 1 + get_sub_block_id(args)};
+#else
+    return {get_block_idx(args), 0};
+#endif
+}
+
+__aicore__ inline bool valid_grid(__gm__ int64_t* args) {
+    if (get_block_num(args) == 32)
+        return true;
+    trap();
+    return false;
+}
+} // namespace asc_k7_tail
+
+#if defined(ASC_K7_MARKOV_NATIVE) && defined(__DAV_VEC__)
+namespace dsv41::aux {
+struct CommitArgs;
+__aicore__ inline __attribute__((always_inline)) void commit_cycle(const __gm__ CommitArgs&, int, int);
+}
+#endif
+#include "resident_native_target.hpp"
+#include "ascend_kernels/draft/markov_table_tp8.hpp"
+#if defined(ASC_K7_DRAFT_NATIVE)
+#include "ascend_kernels/draft/native_draft_bindings.hpp"
+#else
+#include "ascend_kernels/draft/native_draft_bindings_front.hpp"
+#include "ascend_kernels/draft/native_draft_bindings_context.hpp"
+} // namespace dsv41_k7::draft, opened by native_draft_bindings_front.hpp
+#endif
+#pragma clang section rodata="" data=""
+
+// Device-only bindings from native_k7_layers.cpp. The launch adapters in
+// head_replay.cpp and control_replay.cpp are replaced by the HBG entry point.
+namespace resident {
+__aicore__ inline void accept_k7(const __gm__ dsv41::aux::AcceptArgs& args, int cluster, int role) {
+    dsv41::aux::run_accept(args, cluster, role);
+}
+
+__aicore__ inline void run_markov_k7(const __gm__ dsv41::aux::MarkovPacket<7>& args, bool first_ready) {
+    if (first_ready)
+        dsv41::aux::run_markov_pipelined(args);
+    else
+        dsv41::aux::run_markov(args, first_ready);
+}
+} // namespace resident
+
+namespace asc_k7_tail {
+using namespace dsv41_k7;
+using namespace dsv41_k7::draft;
+
+__aicore__ inline void fail(__gm__ AscK7StepCarry* carry, Worker w, uint32_t fault) {
+    if (w.owner()) {
+        __builtin_cce_st_dev(carry->faults | fault, &carry->faults, 0);
+        __builtin_cce_st_dev(1u, &carry->hc_failed, 0);
+    }
+}
+
+__aicore__ inline bool capture_fault(const __gm__ DraftTailPacket& packet, __gm__ AscK7StepCarry* carry,
+                                     Worker w) {
+    const auto fault = static_cast<uint32_t>(__builtin_cce_ld_dev(dsv41::aux::pointer<uint32_t>(packet.fault), 0));
+    if (fault)
+        fail(carry, w, fault);
+    return fault != 0;
+}
+} // namespace asc_k7_tail
+
+#ifndef ASC_K7_TAIL_COMMON_ONLY
+namespace {
+using namespace asc_k7_tail;
+
+__aicore__ inline bool valid_head(const __gm__ HeadPacket& head, uint32_t rows, uint32_t rank) {
+    return head.rows == rows && head.rank == rank && head.weight_layout == kHeadKPanels &&
+           head.norm && head.normalized && head.weights && head.logits;
+}
+
+__aicore__ inline void set_epochs(const __gm__ DraftTailPacket& packet, Worker w) {
+#if defined(__DAV_VEC__)
+    using namespace dsv41::aux;
+    if (w.owner()) {
+        const auto& commit = bind<CommitArgs>(packet.commit);
+        auto* state = pointer<uint32_t>(commit.state);
+        const auto generation = static_cast<uint32_t>(__builtin_cce_ld_dev(state + 2, 0)) + 1;
+        const auto& select = bind<DraftSelectBinding>(packet.target_select);
+        const auto& context = bind<DraftContextBinding>(packet.draft_context);
+        const auto& first = bind<DraftLayerPacket>(packet.draft_layers);
+        const auto& attention = bind<DraftAttentionBinding>(first.attention);
+        auto* head = pointer<LmHeadArgs>(select.native_head);
+        auto* markov = pointer<MarkovPacket<kSpecDraftTokens>>(packet.markov);
+        __builtin_cce_st_dev(generation, &head->mesh.epoch, 0);
+        __builtin_cce_st_dev(generation, &markov->mesh.epoch, 0);
+        __builtin_cce_st_dev(generation, &pointer<Mesh>(context.main_mesh)->epoch, 0);
+        const auto notice = static_cast<uint32_t>(__builtin_cce_ld_dev(pointer<uint32_t>(attention.hc_notice), 0));
+        __builtin_cce_st_dev(notice / resident::hc_overlap::CreditsPerEpoch + 1,
+                             pointer<uint32_t>(attention.hc_epoch), 0);
+    }
+#endif
+    dsv41_k7::runtime::join_dispatch();
+}
+
+__aicore__ inline void run_front(const __gm__ EnginePacket& engine, __gm__ AscK7StepCarry* carry, Worker w) {
+    if (carry->hc_failed)
+        return;
+    if (!engine.draft_addr) {
+        fail(carry, w, kBadPacket);
+        return;
+    }
+    const auto& packet = bind<DraftTailPacket>(engine.draft_addr);
+    if (packet.version != kDraftTailAbi || packet.world != kTpWorldSize || packet.rank >= packet.world ||
+        packet.target_head != engine.lm_head_addr || !packet.target_head || !packet.target_select ||
+        !packet.accept || !packet.draft_context || !packet.draft_layers || !packet.draft_head ||
+        !packet.markov || !packet.commit || !packet.enabled || !packet.fault) {
+        fail(carry, w, kBadPacket);
+        return;
+    }
+    if (!valid_head(bind<HeadPacket>(packet.target_head), kStepRows, packet.rank) ||
+        !valid_head(bind<HeadPacket>(packet.draft_head), kSpecDraftTokens, packet.rank)) {
+        fail(carry, w, kBadPacket);
+        return;
+    }
+
+    set_epochs(packet, w);
+    const EngineStages stages{packet.fault, false};
+    stages.target_norm(packet.target_head, w.cluster, w.role);
+    join();
+    stages.target_project(packet.target_select, packet.target_head, packet.draft_context, w.cluster, w.role,
+                          nullptr, packet.accept, packet.draft_layers);
+    stages.target_select(packet.target_select, packet.target_head, packet.draft_context, w.cluster, w.role);
+    join();
+    if (capture_fault(packet, carry, w)) {
+        // V0 still owns the context-projection credit if publication is skipped.
+#if defined(__DAV_VEC__)
+        if (w.role == 1)
+            wait_intra_block(PIPE_S, DraftTailContract::Intra::kContextProjection);
+#endif
+        return;
+    }
+    stages.accept(packet.accept, packet.draft_context, w.cluster, w.role);
+    auto* enabled = dsv41::aux::pointer<int32_t>(packet.enabled);
+    dcci(enabled, cache_line_t::SINGLE_CACHE_LINE);
+    dsb(DSB_DDR);
+    const int mode = *enabled;
+    const bool healthy = !capture_fault(packet, carry, w);
+    const bool valid_mode = mode == kDraftPropose || mode == kDraftSeedContext || mode == kDraftDisabled;
+    if (healthy && !valid_mode)
+        fail(carry, w, kBadPacket);
+    if (healthy && (mode == kDraftPropose || mode == kDraftSeedContext)) {
+        const auto& first = bind<DraftLayerPacket>(packet.draft_layers);
+#if defined(__DAV_VEC__)
+        const uint64_t first_attention = mode == kDraftPropose ? first.attention : uint64_t{0};
+#else
+        constexpr uint64_t first_attention = 0;  // D0 primes its own L1 after dispatch.
+#endif
+        stages.prepare_context(packet.draft_context, first_attention, packet.accept, mode, w.cluster, w.role);
+        if (capture_fault(packet, carry, w))
+            return;
+    } else {
+#if defined(__DAV_VEC__)
+        if (w.role == 1)
+            wait_intra_block(PIPE_S, DraftTailContract::Intra::kContextProjection);
+#endif
+    }
+    if (healthy && valid_mode && w.owner())
+        __builtin_cce_st_dev(static_cast<uint32_t>(mode), &carry->draft_mode, 0);
+}
+} // namespace
+
+extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
+    if (asc_k7_tail::valid_grid(args)) {
+        auto* handles = asc_k7_handles(args);
+        auto* carry = asc_k7_carry(args);
+        run_front(dsv41_k7::draft::bind<dsv41_k7::EnginePacket>(handles[0]), carry, asc_k7_tail::worker(args));
+    }
+    asc_k7_exit_fence();
+}
+#endif
