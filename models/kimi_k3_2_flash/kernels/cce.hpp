@@ -58,6 +58,17 @@ __aicore__ inline __ubuf__ float *head_value() {
     return ub<float>(InputBase + sizeof(HeadInput<8>));
 }
 
+// In the last full TP8 wave, the eight row ranges each provide
+// 32 rows to the first Wo tile and 32 to the second. The two tiles
+// are contiguous in scratch. FIX restores their original row order.
+struct OutputTail {
+    static constexpr int Strips = 8;
+    static constexpr int Stride = HeadInput<8>::Rows;
+    static constexpr int Chunk = Stride / 2;
+    static constexpr int Tile = Chunk * Strips;
+    static constexpr int Signal = 6;
+};
+
 // The two Vector subblocks release their head input and finish writing
 // the previous output. On a full grid the next head can go directly to
 // those same subblocks. Only Wo has to wait for outputs from all heads.

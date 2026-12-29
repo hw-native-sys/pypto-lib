@@ -16,15 +16,14 @@
 #endif
 
 #ifdef __DAV_CUBE__
-// Split the 960 latent columns into four equal strips for large groups.
-// Short inputs use seven 128-column strips and one 64-column tail.
-template <int Strips>
+// A TP8 group spans eight row panels. TP1 and short TP8
+// shapes use fixed row tiles, with a shorter last tile when needed.
+template <int M, int N>
 __aicore__ inline void project_latent(Grid grid, __gm__ uint8_t *x, __gm__ uint8_t *xs, __gm__ uint8_t *wc,
-                                      __gm__ uint8_t *wcs, __gm__ float *raw, int rows) {
-    static_assert(Strips == 4 || Strips == 8);
-    constexpr int M = Strips == 4 ? 256 : 128;
-    constexpr int N = Strips == 4 ? Latent / Strips : 128;
-    int height = Strips == 4 ? rows / 8 : M;
+                                      __gm__ uint8_t *wcs, __gm__ float *raw, int rows, bool reuse = false) {
+    static_assert((M == 256 && N == 240) || (M == 128 && (N == 128 || N == 240)));
+    constexpr int Strips = (Latent + N - 1) / N;
+    int height = M == 256 ? rows / 8 : M;
     int panels = (rows + height - 1) / height;
     for (int job = grid.id; job < Strips * panels; job += grid.workers) {
         int row = job / Strips * height, n = job % Strips * N;
@@ -33,7 +32,7 @@ __aicore__ inline void project_latent(Grid grid, __gm__ uint8_t *x, __gm__ uint8
         auto sf = xs + row * (Hidden / 32);
         auto dst = raw + row * Latent;
         if (n + N <= Latent)
-            project_strip<Hidden, N, M>(in, sf, wc, wcs, dst, Latent, n, count);
+            project_strip<Hidden, N, M>(in, sf, wc, wcs, dst, Latent, n, count, false, reuse);
         else
             project_strip<Hidden, 64, M>(in, sf, wc, wcs, dst, Latent, n, count);
     }
@@ -57,7 +56,8 @@ __aicore__ inline void project_value(Grid grid, __gm__ uint8_t *x, __gm__ uint8_
 
 template <int P, int M>
 __aicore__ inline void project_output(Grid grid, __gm__ uint8_t *y, __gm__ uint8_t *ys, __gm__ uint8_t *wo,
-                                      __gm__ uint8_t *wos, __gm__ BF *out, int row, int count) {
+                                      __gm__ uint8_t *wos, __gm__ BF *out, int row, int count, bool interleaved = false,
+                                      bool resident = false) {
     constexpr int Tiles = 32, Wide = (Hidden - Tiles * 128) / 16;
     static_assert(Wide * 144 + (Tiles - Wide) * 128 == Hidden);
     for (int job = grid.id; job < (count + M - 1) / M * Tiles; job += grid.workers) {
@@ -67,10 +67,12 @@ __aicore__ inline void project_output(Grid grid, __gm__ uint8_t *y, __gm__ uint8
         auto in = y + (row + offset) * P;
         auto sf = ys + (row + offset) * (P / 32);
         auto dst = out + (row + offset) * Hidden;
+        // On a full grid this worker always owns the same columns.
+        bool reuse = grid.workers == Tiles && (resident || offset > 0);
         if (col < Wide)
-            project_strip<P, 144, M>(in, sf, wo, wos, dst, Hidden, n, height);
+            project_strip<P, 144, M>(in, sf, wo, wos, dst, Hidden, n, height, interleaved, reuse);
         else
-            project_strip<P, 128, M>(in, sf, wo, wos, dst, Hidden, n, height);
+            project_strip<P, 128, M>(in, sf, wo, wos, dst, Hidden, n, height, interleaved, reuse);
     }
 }
 
@@ -118,60 +120,80 @@ __aicore__ inline void compute_verify(Grid grid, __gm__ BF *c,
     auto g = (__gm__ BF *)(value + rows * ValueStride);
     auto beta = g + rows * Q;
 
-    // Stream groups of complete 128-row panels. Vector normalizes the
-    // preceding group while Cube produces the next one. The last group
-    // can overlap decay projection for the already normalized rows.
-    constexpr int GroupRows = 8 * 256;
-    int groups = Heads == 8 ? (rows + GroupRows - 1) / GroupRows : 1;
-    int panels = (rows + Rows - 1) / Rows;
     const bool full_grid = grid.workers == Jobs;
-    const bool defer_decay = Heads == 8 && full_grid && groups > 1;
+    bool defer_decay = false;
 #ifdef __DAV_CUBE__
-    int prefix = (groups - 1) * panels / groups * Rows;
-    if (defer_decay) {
-        // Finish at least the first scan wave now. Leave at most one
-        // 128-row tile per worker to overlap the first recurrence.
-        int first = rows - Rows * Jobs;
-        prefix = first > Wave ? first : Wave;
-    }
+    int prefix = 0;
 #endif
-    for (int stage = 0; stage <= groups; ++stage) {
+    if constexpr (Heads == 64) {
+        // TP1 fits in one latent group. Stage the first pair of value
+        // heads per worker in GM while Vector normalizes all rows.
 #ifdef __DAV_CUBE__
-        if (stage < groups) {
-            int begin = stage * panels / groups * Rows;
-            int end = stage + 1 == groups ? rows : (stage + 1) * panels / groups * Rows;
-            if (Heads == 8 && rows > Wave)
-                project_latent<4>(grid, x + begin * Hidden, xs + begin * (Hidden / 32), wc, wcs, raw + begin * Latent,
-                                  end - begin);
-            else
-                project_latent<8>(grid, x, xs, wc, wcs, raw, rows);
-        } else if constexpr (Heads == 8) {
-            project_decay<Heads, Rows>(grid, c, wa, wb, wbet, g, beta, 0, prefix);
-            // All supported TP8 shapes start with a complete 512-row wave.
-            if (grid.id < Jobs)
-                project_head_value(x, xs, wv, wvs, grid.id / Heads * Rows, grid.id % Heads, Rows);
-        } else {
-            project_value(grid, x, xs, wv, wvs, value, 0, Rows);
-        }
+        if (rows > 512)
+            project_latent<128, 240>(grid, x, xs, wc, wcs, raw, rows);
+        else
+            project_latent<128, 128>(grid, x, xs, wc, wcs, raw, rows);
+#endif
+        end_stage();
+#ifdef __DAV_CUBE__
+        project_value(grid, x, xs, wv, wvs, value, 0, Rows);
 #elif defined(__DAV_VEC__)
-        if (stage > 0) {
-            int begin = (stage - 1) * panels / groups * Rows;
-            int end = stage == groups ? rows : stage * panels / groups * Rows;
-            normalize_latent(grid, raw + begin * Latent, Latent, c + begin * Latent, gain, z + begin * Latent,
-                             zs + begin * (Latent / 32), end - begin, eps);
+        normalize_latent(grid, raw, Latent, c, gain, z, zs, rows, eps);
+#endif
+        end_stage();
+#ifdef __DAV_CUBE__
+        project_decay<Heads, Rows>(grid, c, wa, wb, wbet, g, beta, 0, rows);
+#endif
+    } else {
+        // TP8 streams complete panels. Vector normalizes the preceding
+        // group while Cube projects the next one.
+        constexpr int GroupRows = 8 * 256;
+        int groups = (rows + GroupRows - 1) / GroupRows;
+        int panels = (rows + Rows - 1) / Rows;
+        defer_decay = full_grid && groups > 1;
+#ifdef __DAV_CUBE__
+        prefix = (groups - 1) * panels / groups * Rows;
+        if (defer_decay) {
+            // Finish at least the first scan. Leave at most one decay
+            // tile per worker for the first recurrence.
+            int first = rows - Rows * Jobs;
+            prefix = first > Wave ? first : Wave;
         }
 #endif
-        // Step zero reads the already normalized prefix. Its barrier
-        // also publishes the last latent group before scratch reuse.
-        if (stage < groups || !defer_decay)
-            end_stage();
-    }
+        for (int stage = 0; stage <= groups; ++stage) {
 #ifdef __DAV_CUBE__
-    // The TP8 tail uses 64-row decay tiles, preserving the prefetched V
-    // tile in the upper half of L0C. TP1 may use the full accumulator.
-    if (!defer_decay)
-        project_decay<Heads, Heads == 8 ? 64 : Rows>(grid, c, wa, wb, wbet, g, beta, prefix, rows);
+            if (stage < groups) {
+                int begin = stage * panels / groups * Rows;
+                int end = (stage + 1) * panels / groups * Rows;
+                if (rows > Wave)
+                    project_latent<256, 240>(grid, x + begin * Hidden, xs + begin * (Hidden / 32), wc, wcs,
+                                             raw + begin * Latent, end - begin, full_grid && stage > 0);
+                else
+                    project_latent<128, 128>(grid, x, xs, wc, wcs, raw, rows);
+            } else {
+                project_decay<Heads, Rows>(grid, c, wa, wb, wbet, g, beta, 0, prefix);
+                if (grid.id < Jobs)
+                    project_head_value(x, xs, wv, wvs, grid.id / Heads * Rows, grid.id % Heads, Rows);
+            }
+#elif defined(__DAV_VEC__)
+            if (stage > 0) {
+                int begin = (stage - 1) * panels / groups * Rows;
+                int end = stage * panels / groups * Rows;
+                normalize_latent(grid, raw + begin * Latent, Latent, c + begin * Latent, gain, z + begin * Latent,
+                                 zs + begin * (Latent / 32), end - begin, eps);
+            }
 #endif
+            // The first input projection only reads normalized rows.
+            // Its barrier publishes the last latent group before reuse.
+            if (stage < groups || !defer_decay)
+                end_stage();
+        }
+#ifdef __DAV_CUBE__
+        // Preserve the prefetched V tile in the upper half of L0C.
+        if (!defer_decay)
+            project_decay<Heads, 64>(grid, c, wa, wb, wbet, g, beta, prefix, rows);
+#endif
+    }
 
     // TP8 splits each head along rows. TP1 assigns two heads to a
     // cluster, one per subblock. Smaller grids take several rounds.
@@ -181,6 +203,8 @@ __aicore__ inline void compute_verify(Grid grid, __gm__ BF *c,
     int first_local = defer_decay ? 2 : 1;
     int rounds = (Jobs + grid.workers - 1) / grid.workers;
     int steps = (rows + Wave - 1) / Wave * rounds;
+    static_assert(Heads != 8 || Wave == 2 * OutputTail::Tile);
+    const bool tail = Heads == 8 && full_grid && rows % Wave == 0;
     int row = 0, height = 0, h = 0;
     for (int step = 0; step < steps + 2; ++step) {
         if (height > 0) {
@@ -195,10 +219,14 @@ __aicore__ inline void compute_verify(Grid grid, __gm__ BF *c,
             int first = Heads == 8 ? row + grid.lane * (height / 2) : row;
             int head = Heads == 8 ? h : h + grid.lane;
             int count = Heads == 8 ? height / 2 : height;
+            bool partial = tail && step == steps;
+            // Pack each lane's first chunk into the lower Wo tile.
+            int last = rows - Wave;
+            int dest = partial ? last + (first - last) / 2 : first;
             scan<Heads, S>(head, head_input<Heads>(), value + first * ValueStride, g + first * Q, beta + first * BN,
                            filter, pool, state, u, k, d, ids + first / S, accepted + first / S, a, bias, norm,
-                           y + first * P, ys + first * (P / 32), count / S, blocks, conv_pitch, state_pitch,
-                           u_pitch, k_pitch, d_pitch, scale, lower, eps);
+                           y + dest * P, ys + dest * (P / 32), count / S, blocks, conv_pitch, state_pitch,
+                           u_pitch, k_pitch, d_pitch, scale, lower, eps, partial);
 #endif
         }
 #ifdef __DAV_CUBE__
@@ -209,8 +237,25 @@ __aicore__ inline void compute_verify(Grid grid, __gm__ BF *c,
         int ready = step - rounds - 1;
         if (ready >= 0 && ready % rounds == 0) {
             int first = ready / rounds * Wave;
-            project_output<P, Heads == 8 ? 256 : Rows>(grid, y, ys, wo, wos, out, first,
-                                                        rows - first < Wave ? rows - first : Wave);
+            if (tail && step == steps + 1) {
+                int second = first + OutputTail::Tile;
+                project_output<P, OutputTail::Tile>(grid, y + second * P, ys + second * (P / 32), wo, wos,
+                                                     out + (first + OutputTail::Chunk) * Hidden, 0,
+                                                     OutputTail::Tile, true, true);
+            } else {
+                int count = rows - first < Wave ? rows - first : Wave;
+                project_output<P, Heads == 8 ? 256 : Rows>(grid, y, ys, wo, wos, out, first, count, false, first > 0);
+            }
+        }
+        if (tail && step == steps) {
+            // All heads must finish their first chunk. The Vector
+            // subblocks continue with the second chunk independently.
+            wait_intra_block(PIPE_S, OutputTail::Signal);
+            wait_intra_block(PIPE_S, OutputTail::Signal + 16);
+            ffts_cross_core_sync(PIPE_FIX, (1u << 8) | 1u);
+            wait_flag_dev(PIPE_S, 1);
+            project_output<P, OutputTail::Tile>(grid, y, ys, wo, wos, out, rows - Wave, OutputTail::Tile, true,
+                                                 steps > 1);
         }
 #endif
         height = 0;
@@ -220,8 +265,14 @@ __aicore__ inline void compute_verify(Grid grid, __gm__ BF *c,
             int job = step % rounds * grid.workers + grid.id;
 #ifdef __DAV_CUBE__
             if constexpr (Heads == 64) {
-                if (begin > 0 && step % rounds == 0)
-                    project_value(grid, x, xs, wv, wvs, value, begin, size);
+                // The first scan has no Wo. Use its spare time for
+                // the next two V tiles before Wo enters the pipeline.
+                if (begin > 0 && step % rounds == 0) {
+                    if (!full_grid || step != 2)
+                        project_value(grid, x, xs, wv, wvs, value, begin, size);
+                    if (full_grid && step == 1 && rows >= 3 * Rows)
+                        project_value(grid, x, xs, wv, wvs, value, 2 * Rows, Rows);
+                }
             }
 #endif
             if (job < Jobs) {
@@ -229,10 +280,10 @@ __aicore__ inline void compute_verify(Grid grid, __gm__ BF *c,
                 h = Heads == 8 ? job % Heads : 2 * job;
                 height = size;
 #ifdef __DAV_CUBE__
-                if (Heads == 8 && step > 0) {
+                // Successive projections use disjoint L0C halves. The
+                // project epilogue already releases the L1 and L0 slots.
+                if (Heads == 8 && step > 0)
                     project_head_value(x, xs, wv, wvs, row, h, height);
-                    pipe_barrier(PIPE_ALL);
-                }
                 constexpr int TileHeads = Heads == 8 ? 1 : 2;
                 for (int i = 0; i < TileHeads; ++i) {
                     int qcol = (h + i) * DK, gcol = (h + i) * DV;
@@ -240,8 +291,6 @@ __aicore__ inline void compute_verify(Grid grid, __gm__ BF *c,
                                         wgs + gcol * (Latent / 32), P};
                     project<Latent, HeadProjection::N, Rows>(z + row * Latent, zs + row * (Latent / 32), head,
                                                              height, accumulator(i));
-                    if (i + 1 < TileHeads)
-                        pipe_barrier(PIPE_ALL);
                 }
 #endif
             }

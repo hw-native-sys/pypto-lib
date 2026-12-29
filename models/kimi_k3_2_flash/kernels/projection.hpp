@@ -10,10 +10,10 @@
 #include "cce.hpp"
 
 template <int M, int N, class T>
-__aicore__ inline void write_tile(__gm__ T *out, int width, __cc__ float *tile, int rows = M) {
+__aicore__ inline void write_tile(__gm__ T *out, int width, __cc__ float *tile, int rows = M, int pitch = 0) {
     uint64_t shape = (uint64_t(width) << 32) | (uint64_t(rows) << 16) | (uint64_t(N) << 4);
     constexpr uint64_t mode = sizeof(T) == 4 ? 0 : uint64_t(QuantMode_t::F322BF16);
-    uint64_t ctrl = (1ULL << 43) | ((mode & 31) << 34) | (((mode >> 5) & 1) << 29) | rows;
+    uint64_t ctrl = (1ULL << 43) | ((mode & 31) << 34) | (((mode >> 5) & 1) << 29) | (pitch ? pitch : rows);
     copy_matrix_cc_to_gm(out, tile, shape, ctrl);
 }
 
@@ -111,25 +111,43 @@ __aicore__ inline void publish_head(int rows) {
     sync<PIPE_FIX, PIPE_M>();
 }
 
-// Each L0 slot holds 32 KiB. Group two 128-wide K slices into
-// one L1 transfer for the head projections and the wide TP1 V tile.
-// Fetch the exponent pairs once and trim the last slice in units of 64.
+// A 32 KiB L0 slot holds one MMAD slice. Group adjacent slices
+// in L1 when enough space remains for the exponent planes.
 template <int Depth, int N, int M, class Tile>
 __aicore__ inline void project(__gm__ uint8_t *x, __gm__ uint8_t *xs, Tile tile, int rows,
-                               __cc__ float *acc) {
-    constexpr int K = M > 128 || N > 160 ? 128 : (N > 128 ? 192 : 256);
-    constexpr int Group = Depth == Latent || (Depth == Hidden && N == 256) ? 2 : 1;
-    constexpr int Banks = Group == 2 ? 3 : 4, Pairs = Depth / 64, ScaleBase = Banks * (M + N) * K * Group;
+                               __cc__ float *acc, bool reuse = false) {
+    constexpr bool LatentTile = Depth == Hidden && N == 240 && M == 256;
+    constexpr bool ValueTile = Depth == Hidden && N == 256;
+    constexpr bool Tp1Output = Depth == 64 * DV;
+    constexpr bool Tp8Output = Depth == 8 * DV;
+    constexpr bool Output = Tp8Output || Tp1Output;
+    constexpr int K = M > 128 || N > 160 ? 128 : (Tp1Output || N > 128 ? 192 : 256);
+    constexpr int Group = LatentTile || Output || Depth == Latent || ValueTile ? 2 : 1;
+    constexpr int Banks = LatentTile ? 2 : (Tp8Output ? 4 : (Group == 2 ? 3 : 4));
+    // Reuse a full TP8 output strip or the first few K slices of the
+    // larger C and TP1 Wo matrices, including their MX scale planes.
+    constexpr int Keep = Tp8Output ? Depth : (LatentTile || Tp1Output ? 768 : 0);
+    constexpr int Pairs = Depth / 64, Cache = 512 * 1024 - Keep * N;
+    constexpr int Codes = Cache - N * (Depth / 32);
+    constexpr int ScaleBase = Banks * (M + (Keep == Depth ? 0 : N)) * K * Group;
     static_assert(Depth % 64 == 0 && M % 16 == 0 && N % 16 == 0);
-    static_assert((M + N) * (Banks * K * Group + Depth / 32) <= 512 * 1024);
+    static_assert(Keep % (K * Group) == 0 && Keep <= Depth);
+    static_assert(ScaleBase + M * (Depth / 32) <= Codes);
+    // V and the paired Q/K and gate tiles may overwrite the bottom
+    // of L1 between Wo calls. The TP1 value tile sets the upper bound.
+    constexpr int InputBytes = (128 + 256) * (3 * 2 * 128 + Hidden / 32);
+    static_assert(!Output || Codes >= InputBytes);
+    constexpr bool Overlap = Depth == Latent || (Depth == Hidden && (N == DV || ValueTile));
+    static_assert(!Overlap || ScaleBase + (M + N) * (Depth / 32) <= InputBytes);
     static_assert(K * M <= 32768 && K * N <= 32768);
     static_assert(M * N * sizeof(float) <= 256 * 1024);
     auto sa = (__cbuf__ uint16_t *)ScaleBase;
-    auto sb = sa + M * Pairs;
+    auto sb = Keep ? (__cbuf__ uint16_t *)(uintptr_t)Codes : sa + M * Pairs;
     set_loop3_para(1);
     set_mte2_nz_para((uint64_t(Pairs) << 32) | (1ULL << 16) | 1);
     copy_gm_to_cbuf_multi_dn2nz(sa, (__gm__ uint16_t *)xs, 0, Pairs * 2, 0, Pairs, rows, 0, false);
-    tile.load_scales(sb);
+    if (!Keep || !reuse)
+        tile.load_scales(sb);
     set_mte2_nz_para((uint64_t(rows) << 32) | (1ULL << 16) | 1);
     for (int i = 0; i < Banks; ++i)
         set_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(i));
@@ -140,15 +158,16 @@ __aicore__ inline void project(__gm__ uint8_t *x, __gm__ uint8_t *xs, Tile tile,
         int slice = (k / K) % Group, bank = (k / K / Group) % Banks, slot = (k / K) % 2;
         auto ev = static_cast<event_t>(bank);
         auto id = static_cast<event_t>(slot);
-        auto a = (__cbuf__ uint8_t *)(uintptr_t)(bank * (M + N) * K * Group);
-        auto b = a + M * K * Group;
+        auto a = (__cbuf__ uint8_t *)(uintptr_t)(bank * (Keep == Depth ? M : M + N) * K * Group);
+        auto b = k < Keep ? (__cbuf__ uint8_t *)(uintptr_t)(Cache + (k - slice * K) * N) : a + M * K * Group;
         auto a0 = (__ca__ uint8_t *)(uintptr_t)(slot * 32768);
         auto b0 = (__cb__ uint8_t *)(uintptr_t)(slot * 32768);
         if (slice == 0) {
             int span = Depth - k < Group * K ? Depth - k : Group * K;
             wait_flag(PIPE_MTE1, PIPE_MTE2, ev);
             copy_gm_to_cbuf_multi_nd2nz(a, x + k, 0, Depth, 0, rows, span, 0, false);
-            tile.load_data(b, k, span);
+            if (k >= Keep || !reuse)
+                tile.load_data(b, k, span);
             set_flag(PIPE_MTE2, PIPE_MTE1, ev);
             wait_flag(PIPE_MTE2, PIPE_MTE1, ev);
         }
@@ -175,11 +194,23 @@ __aicore__ inline void project(__gm__ uint8_t *x, __gm__ uint8_t *xs, Tile tile,
 
 template <int Depth, int N, int M, class T>
 __aicore__ inline void project_strip(__gm__ uint8_t *x, __gm__ uint8_t *xs, __gm__ uint8_t *w, __gm__ uint8_t *ws,
-                                     __gm__ T *out, int width, int n, int height) {
+                                     __gm__ T *out, int width, int n, int height, bool interleaved = false,
+                                     bool reuse = false) {
     Stripe<Depth, N> tile{w + n * 32, ws + n * (Depth / 32), width};
-    project<Depth, N, M>(x, xs, tile, height, accumulator(0));
-    write_tile<M, N>(out + n, width, (__cc__ float *)0, height);
-    pipe_barrier(PIPE_ALL);
+    project<Depth, N, M>(x, xs, tile, height, accumulator(0), reuse);
+    if (Depth == 8 * DV && interleaved) {
+        // Loop 3 advances the NZ source in units of 16 elements
+        // and the row-major destination in individual elements.
+        set_loop3_para((uint64_t(OutputTail::Stride * width) << 32) |
+                       (uint64_t(OutputTail::Chunk) << 16) | OutputTail::Strips);
+        write_tile<M, N>(out + n, width, accumulator(0), OutputTail::Chunk, height);
+        set_loop3_para(1);
+    } else {
+        write_tile<M, N>(out + n, width, accumulator(0), height);
+    }
+    // Only the next MMAD reuses the accumulator. Its input
+    // transfers can run while FIX stores the preceding stripe.
+    sync<PIPE_FIX, PIPE_M>();
 }
 
 // A and beta share a BF16 latent panel. FIX rounds the 64-channel

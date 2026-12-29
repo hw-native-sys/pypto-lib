@@ -283,7 +283,8 @@ __aicore__ inline void scan(int h, __ubuf__ HeadInput<Heads> *input, __gm__ floa
                             __gm__ half *key, __gm__ float *decay, __gm__ int *ids, __gm__ int *accepted,
                             __gm__ float *log_a, __gm__ float *bias, __gm__ float *norm, __gm__ uint8_t *out,
                             __gm__ uint8_t *scales, int batch, int blocks, int64_t conv_pitch, int64_t state_pitch,
-                            int64_t u_pitch, int64_t k_pitch, int64_t d_pitch, float scale, float lower, float eps) {
+                            int64_t u_pitch, int64_t k_pitch, int64_t d_pitch, float scale, float lower, float eps,
+                            bool split_tail) {
     constexpr int P = Heads * DV, Q = Heads * DK, BN = Heads < 16 ? 16 : Heads;
     using Buffers = HeadScratch<S, BN>;
     constexpr int Bank = sizeof(Buffers);
@@ -291,7 +292,18 @@ __aicore__ inline void scan(int h, __ubuf__ HeadInput<Heads> *input, __gm__ floa
     static_assert(Bank % 32 == 0 && 2 * Bank + DV * sizeof(float) <= InputBase);
     auto gain = ub<float>(2 * Bank);
     load(gain, norm, 1, DV, DV);
+    static_assert(OutputTail::Chunk % S == 0);
+    int cut = split_tail ? OutputTail::Chunk / S : -1;
     for (int req = 0; req < batch; ++req) {
+        if (req == cut) {
+            // Signal after all first-half stores. The second half owns
+            // disjoint rows and need not wait for the first Wo tile.
+            set_intra_block(PIPE_MTE3, OutputTail::Signal);
+            // The request index already advances by one chunk.
+            constexpr int Skip = OutputTail::Tile - OutputTail::Chunk;
+            out += Skip * P;
+            scales += Skip * (P / 32);
+        }
         int row = req * S, bank = req & 1;
         int slot = ids[req], n = accepted[req];
         bool live = slot > 0 && slot < blocks && n >= 0 && n <= S;
