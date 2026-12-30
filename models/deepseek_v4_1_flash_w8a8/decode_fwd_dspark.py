@@ -476,7 +476,7 @@ def _broadcast_tp_sampled_ids(
             allow_early_resolve=False,
         ) as _swait_tid:
             if tp_rank != 0:
-                pld.system.wait(
+                pld.system.defer_wait(
                     signal=sampled_done,
                     offsets=[0, 0],
                     expected=pl.cast(1, pl.INT32),
