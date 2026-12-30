@@ -37,8 +37,10 @@ The indexer maintains separate key and scale pages.
   both Indexer fields with the same slot mapping. Sparse attention
   keeps all 96 heads without padding. Each Cube pair processes 48
   heads per Cube. Four Vector cores gather the selected KV rows in
-  Indexer order, including partial causal tiles. Both Cubes share
-  three dequantized 128-row tiles in a temporary workspace.
+  Indexer order, including partial causal tiles. One vector function
+  dequantizes each row in four groups of 128 and copies its 64 BF16
+  auxiliary channels into the same NZ tile. Both Cubes share three
+  dequantized 128-row tiles in a temporary workspace.
   Each layer uses a projection stream during Decode. Q-B, key absorption
   and the Indexer input projections run alongside the TP16 AllGather
   of the gate input. Cache writes and selection wait for those

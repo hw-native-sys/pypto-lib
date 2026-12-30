@@ -87,6 +87,49 @@ __aicore__ inline void Sparse<QSFAVectorService, false>::ProcessVec0(
     l1.SetCrossCore();
 }
 
+// Decode UB contains 512 FP8 codes, 64 BF16 auxiliaries and four FP32 scales.
+// Store all 576 channels in the SDK's 17-row NZ layout in one vector function.
+__simd_vf__ void DecodeKvVF(__ubuf__ int8_t *packed, __ubuf__ bfloat16_t *nz, uint16_t rows) {
+    using KV = fp8_e4m3fn_t;
+    using BF = bfloat16_t;
+    constexpr uint32_t Pitch = 672;
+    constexpr uint32_t Stride = 17;
+    auto all = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
+    auto full = Reg::CreateMask<BF, Reg::MaskPattern::ALL>();
+    auto halfRow = Reg::CreateMask<uint16_t, Reg::MaskPattern::VL64>();
+    Reg::RegTensor<KV> lo, hi;
+    Reg::RegTensor<float> scale, x, y;
+    Reg::RegTensor<BF> a, b, output, unused;
+    Reg::RegTensor<uint16_t> aux, bits;
+    for (uint16_t i = 0; i < rows; ++i) {
+        auto src = packed + i * Pitch;
+        auto dst = nz + i * 16;
+        auto scales = reinterpret_cast<__ubuf__ float *>(src + 640);
+#pragma unroll 4
+        for (uint16_t j = 0; j < 4; ++j) {
+            Reg::LoadAlign<int8_t, Reg::LoadDist::DIST_UNPACK4_B8>(
+                reinterpret_cast<Reg::RegTensor<int8_t> &>(lo), src + j * 128);
+            Reg::LoadAlign<int8_t, Reg::LoadDist::DIST_UNPACK4_B8>(
+                reinterpret_cast<Reg::RegTensor<int8_t> &>(hi), src + j * 128 + 64);
+            Reg::LoadAlign<float, Reg::LoadDist::DIST_BRC_B32>(scale, scales + j);
+            Reg::Cast<float, KV, castTraitFp8_1>(x, lo, all);
+            Reg::Cast<float, KV, castTraitFp8_1>(y, hi, all);
+            Reg::Mul<float, Reg::MaskMergeMode::ZEROING>(x, x, scale, all);
+            Reg::Mul<float, Reg::MaskMergeMode::ZEROING>(y, y, scale, all);
+            Reg::Cast<BF, float, castTraitFp8_3>(a, x, all);
+            Reg::Cast<BF, float, castTraitFp8_3>(b, y, all);
+            Reg::DeInterleave(output, unused, a, b);
+            Reg::StoreAlign<BF, Reg::DataCopyMode::DATA_BLOCK_COPY>(dst + j * 128 * Stride, output, Stride, full);
+        }
+        // Read exactly 128 bytes and preserve the BF16 bit patterns.
+        auto rope = reinterpret_cast<__ubuf__ uint16_t *>(src + 512);
+        auto target = reinterpret_cast<__ubuf__ uint16_t *>(dst + 512 * Stride);
+        Reg::LoadAlign<uint16_t, Reg::LoadDist::DIST_UNPACK_B16>(aux, rope);
+        Reg::Pack<uint16_t, uint32_t>(bits, reinterpret_cast<Reg::RegTensor<uint32_t> &>(aux));
+        Reg::StoreAlign<uint16_t, Reg::DataCopyMode::DATA_BLOCK_COPY>(target, bits, Stride, halfRow);
+    }
+}
+
 // Two Cubes handle 48 heads each. Their four Vector cores gather one
 // 128-key tile into a shared buffer, 32 rows per Vector core.
 template <>
@@ -128,7 +171,8 @@ __aicore__ inline void Sparse<QSFAVectorService, true>::ProcessVec0(
         stage0InQue.EnQue(packed);
         auto src = stage0InQue.DeQue<KV>();
         auto unpacked = stage0OutQue.AllocTensor<BF>();
-        DequantKv(unpacked, src, count, info);
+        DecodeKvVF(reinterpret_cast<__ubuf__ int8_t *>(src.GetPhyAddr()),
+                   reinterpret_cast<__ubuf__ BF *>(unpacked.GetPhyAddr()), count);
         stage0InQue.FreeTensor(src);
         stage0OutQue.EnQue(unpacked);
         auto nz = stage0OutQue.DeQue<BF>();
