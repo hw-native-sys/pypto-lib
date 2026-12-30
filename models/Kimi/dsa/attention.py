@@ -24,6 +24,10 @@ from models.Kimi.dsa.config import (
 BF = torch.bfloat16
 FP8 = torch.float8_e4m3fn
 
+# Decode rows per rank and output columns in the first TP16 reduction.
+SPLIT_ROWS = 12 * STEPS
+SPLIT_COLUMNS = 3072
+
 
 class Weights(NamedTuple):
     """Output-major checkpoint weights. Only gate and out are TP16 shards."""
@@ -140,6 +144,7 @@ class DSA:
         self.qa, self.qb, self.kva = nz(w.qa), nz(w.qb), nz(w.kva)
         self.local_qb = nz(w.qb.view(HEADS, DIM + AUX, Q_RANK)[self.lanes].flatten(0, 1))
         self.gate, self.out = nz(w.gate), nz(w.out)
+        self.out_parts = w.out[:SPLIT_COLUMNS].t(), w.out[SPLIT_COLUMNS:].t()
         if library is None:
             root = Path(__file__).resolve().parents[3]
             library = Path(os.getenv("PYPTO_PROG_BUILD_DIR", root / "build_output")) / "Kimi/dsa.so"
@@ -243,7 +248,23 @@ class DSA:
         capacity = ct.c_uint64(cache.kv.size(0) * PAGE)
         self.lib.run_pack_rms(ct.c_void_p(stream.npu_stream), *pointers, len(slots), capacity, grid)
 
+    def _project_output(self, gated):
+        # Split output columns only. Each projection keeps the full reduction dimension.
+        first, last = self.out_parts
+        prefix = gated @ first
+        self.projections.wait_stream(self.pair.stream)
+        try:
+            with torch.npu.stream(self.projections):
+                suffix = gated @ last
+            left = self.pair.scatter(prefix, TP)
+        finally:
+            self.pair.stream.wait_stream(self.projections)
+        suffix.record_stream(self.pair.stream)
+        right = self.pair.scatter(suffix, TP)
+        return torch.cat((left, right), dim=1)
+
     def _output(self, full, values):
+        split_output = values.ndim == 3 and values.size(1) >= SPLIT_ROWS
         if values.ndim == 3:
             # Decode packs one block per destination. Project the gate during the TP transpose.
             self.projections.wait_stream(self.pair.stream)
@@ -264,6 +285,8 @@ class DSA:
             raise ValueError("DSA output must be contiguous and on the transport stream")
         args = (stream.npu_stream, values.data_ptr(), gate.data_ptr(), gated.data_ptr())
         self.lib.run_gate(*map(ct.c_void_p, args), size, grid)
+        if split_output:
+            return self._project_output(gated)
         return self.pair.scatter(gated @ self.out, TP)
 
     def prefill(self, x, step: Step, cache: Cache):

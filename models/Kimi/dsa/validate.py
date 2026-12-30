@@ -17,7 +17,7 @@ import torch
 import torch.nn.functional as F
 
 from golden import validate_golden
-from models.Kimi.dsa.attention import BF, DSA, FP8, Weights, _latent, select, sparse_attention
+from models.Kimi.dsa.attention import BF, DSA, FP8, SPLIT_ROWS, Weights, _latent, select, sparse_attention
 from models.Kimi.dsa.cache import allocate, decode_step, prefill_step, write, zigzag
 from models.Kimi.dsa.config import (
     AUX, DIM, HEADS, INDEX, KV_RANK, LOCAL, MAX_REQUESTS, PAGE, Q_RANK, STEPS, TOP_K, TP, WIDTH,
@@ -269,10 +269,22 @@ def _out(value, x, w):
     return _linear(value * _linear(x, w.gate).float().sigmoid().bfloat16(), w.out)
 
 
-def _decode_replay_check(layer):
+def _output_check(layer):
+    # Compare both TP16 reductions with the full-width projection, including signed zeros.
+    pair = layer.pair
+    gen = torch.Generator().manual_seed(211 + pair.rank)
+    values = torch.randn(TP * SPLIT_ROWS, LOCAL * DIM, generator=gen).bfloat16().to(pair.device)
+    expected = pair.scatter(values @ layer.out, TP)
+    actual = layer._project_output(values)
+    pair.check()
+    if not torch.equal(actual.view(torch.uint8), expected.view(torch.uint8)):
+        raise AssertionError("Split Decode projection changed the reduced BF16 output")
+
+
+def _decode_replay_check(layer, requests):
     # Change the gate and Indexer inputs after capture, then replay the original batch.
     p = layer.pair
-    step = decode_step(p.device, [STEPS] * 9)
+    step = decode_step(p.device, [STEPS] * requests)
     cache = allocate(p.device, step.pages)
     gen = torch.Generator().manual_seed(209 + p.rank)
     a, b = torch.randn((2, step.tokens, WIDTH), generator=gen).bfloat16().to(p.device).unbind()
@@ -300,7 +312,9 @@ def _run(p):
     _prefill_pack_check(p.device)
     _prefill_check(layer)
     _decode_sfa_check(layer)
-    _decode_replay_check(layer)
+    _output_check(layer)
+    _decode_replay_check(layer, SPLIT_ROWS // STEPS - 1)
+    _decode_replay_check(layer, SPLIT_ROWS // STEPS)
     _front_check(layer, w)
     _pack_check(layer, unit_energy=True)
     _pack_check(layer, unit_energy=False)

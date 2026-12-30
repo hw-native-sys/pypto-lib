@@ -39,15 +39,20 @@ The indexer maintains separate key and scale pages.
   heads per Cube. Four Vector cores gather the selected KV rows in
   Indexer order, including partial causal tiles. Both Cubes share
   three dequantized 128-row tiles in a temporary workspace.
-  Each layer uses a projection stream for two independent parts of
-  Decode. Q-B, key absorption and the Indexer input projections run
-  alongside the TP16 AllGather of the gate input. Cache writes and
-  selection wait for those projections. The value projection packs
-  the shards for the TP16 transpose, which runs alongside the gate
-  projection. All collectives stay on the transport stream. Both
-  branches rejoin it before their outputs are used. The CCE gate rounds
-  sigmoid to BF16 before multiplication. The output projection in both
-  phases ends with a TP16 ReduceScatter.
+  Each layer uses a projection stream during Decode. Q-B, key absorption
+  and the Indexer input projections run alongside the TP16 AllGather
+  of the gate input. Cache writes and selection wait for those
+  projections. The value projection packs the shards for the TP16
+  transpose, which runs alongside the gate projection. All collectives
+  stay on the transport stream. Both branches rejoin it before their
+  outputs are used. The CCE gate rounds sigmoid to BF16 before
+  multiplication. With 12 or more Verify requests per rank, Decode
+  projects the first 3072 output columns and runs TP16 ReduceScatter
+  while the projection stream computes the remaining 4096 columns.
+  Both projections read views of the original BF16 weight and keep
+  the full input width. The two reductions preserve the TP16 order.
+  Only the local rows are concatenated. Prefill and smaller batches
+  use the full NZ weight followed by one TP16 ReduceScatter.
 * `decode_step` takes lengths including the new positions. Pass the
   existing CPU block table for a persistent batch. Page zero is
   reserved. Live Verify destinations must not overlap. The caller
@@ -108,9 +113,10 @@ a zero group, per-row scales and BF16 auxiliary channels. The six-head
 Prefill check compares against padded CANN attention on a 2080-token
 prompt with shuffled sparse IDs, causal tails and a partial last page.
 A Decode check covers shuffled physical pages and every causal tail
-length in a 128-row tile. A nine-request Decode graph replays with a
-different input and then the original one. Both replays must exactly
-match eager outputs after clearing the cache.
+length in a 128-row tile. The split output is checked
+byte for byte against a full projection and reduction. Decode graphs with
+11 and 12 requests replay a different input and then the original one.
+Both replays must exactly match eager outputs after clearing the cache.
 A constructed 2304-token context checks
 selection with exactly 2048 positive-scoring positions. Decode projections and
 Q-A normalization are compared with Torch at 8, 136 and 256 tokens.
