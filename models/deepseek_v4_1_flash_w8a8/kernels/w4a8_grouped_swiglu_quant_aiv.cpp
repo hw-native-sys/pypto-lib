@@ -165,17 +165,10 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
                 AscendC::WaitFlag<AscendC::HardEvent::V_S>(5);
                 const float clamped = ubScalar.GetValue(0);
                 ubOutScales.SetValue(i, clamped / 127.0f);
-                const float invScale = 127.0f / clamped;
 
-                AscendC::Muls(ubTmp, ubGate, invScale, kN);
-                AscendC::PipeBarrier<PIPE_V>();
-                auto ubS32 = ubWork.ReinterpretCast<int32_t>();
                 auto ubF16 = ubUp.ReinterpretCast<half>();
+                w4gv::QuantizeFp32ToHalfRoundToEven(ubF16, ubGate, ubTmp4608, clamped, kN);
                 auto ubHalfTmp = ubGate.ReinterpretCast<half>();
-                AscendC::Cast(ubS32, ubTmp, AscendC::RoundMode::CAST_RINT, kN);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Cast(ubF16, ubS32, AscendC::RoundMode::CAST_RINT, kN);
-                AscendC::PipeBarrier<PIPE_V>();
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(slot);
                 w4gv::SplitHalfToS4Pair(ubOutS4[slot].template ReinterpretCast<int4b_t>(),
                                         ubOutS4[slot][kN / 2U].template ReinterpretCast<int4b_t>(),

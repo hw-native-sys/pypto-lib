@@ -1783,6 +1783,7 @@ if ROUTED_WEIGHT_DTYPE == "I4" or (__name__ == "__main__" and "--sim" not in sys
 
 
 if __name__ == "__main__":
+    import math
     from functools import partial
     from gemm import golden_activation_int8
     from golden import ScalarSpec, TensorSpec, ratio_allclose, run
@@ -1895,13 +1896,47 @@ if __name__ == "__main__":
         i4_packed = {}
         i4_scales = {}
         for number, width, columns in ((1, D, MOE_INTER), (3, D, MOE_INTER), (2, MOE_INTER, D)):
-            raw_w = torch.randint(-8, 8, (N_LOCAL_EXPERTS, columns, width), dtype=torch.int8, generator=gen)
+            seq = torch.randint(-8, 8, (columns + N_LOCAL_EXPERTS - 1, width), dtype=torch.int16, generator=gen)
+            raw_w = seq.to(torch.int8).unfold(0, columns, 1).transpose(1, 2).contiguous()
             packed_w = torch.stack([pack_projection_int4_zn(raw_w[e]) for e in range(N_LOCAL_EXPERTS)], dim=0)
             expert_factors = torch.linspace(0.014, 0.030, N_LOCAL_EXPERTS).unsqueeze(1) / 7.0
             sc = expert_factors.expand(N_LOCAL_EXPERTS, columns).contiguous()
             i4_logical[f"w{number}"] = raw_w
             i4_packed[f"w{number}"] = packed_w
             i4_scales[f"scale{number}"] = sc
+
+        # Exact half-way SwiGLU canary on expert 1: BF16 [15.25, 7.625, 0, ...] -> INT8 [127, 64, 0, ...];
+        # Down W4 [1, -2, 0, ...] flips sign (-0.1201 vs +0.1201) if 63.5 rounds to 63 via reciprocal multiply.
+        midpoint_src = int(recv_expert_count[1, 1])
+        midpoint_dst = int(recv_route[0, midpoint_src])
+        silu10 = 10.0 / (1.0 + math.exp(-10.0))
+        recv_x[midpoint_src].zero_()
+        recv_x[midpoint_src, 0] = 100
+        recv_mx_scale[0, midpoint_src] = 1.0
+        recv_weights[0, midpoint_src] = 15.25 / (2.0 * silu10)
+        i4_logical["w1"][1].zero_()
+        i4_logical["w1"][1, :2, 0] = 7
+        i4_scales["scale1"][1].fill_(1.0)
+        i4_logical["w3"][1].zero_()
+        i4_logical["w3"][1, 0, 0] = 2
+        i4_logical["w3"][1, 1, 0] = 1
+        i4_scales["scale3"][1].fill_(0.01)
+        i4_logical["w2"][1].zero_()
+        i4_logical["w2"][1, :, 0] = 1
+        i4_logical["w2"][1, :, 1] = -2
+        i4_scales["scale2"][1].fill_(1.0)
+        for name in ("w1", "w3", "w2"):
+            i4_packed[name][1] = pack_projection_int4_zn(i4_logical[name][1])
+
+        base_i4_close = ratio_allclose(atol=0.003, rtol=0.03, max_error_ratio=0.005)
+
+        def compare_i4_grouped(actual, expected, **kwargs):
+            if not torch.equal(actual[midpoint_dst], expected[midpoint_dst]):
+                return False, (
+                    f"midpoint canary row {midpoint_dst}: "
+                    f"expected {float(expected[midpoint_dst, 0]):.6f}, got {float(actual[midpoint_dst, 0]):.6f}"
+                )
+            return base_i4_close(actual, expected, **kwargs)
 
         i4_specs = [
             TensorSpec("recv_x", [VALIDATION_I4_CAP, D], torch.int8, init_value=recv_x),
@@ -1922,7 +1957,7 @@ if __name__ == "__main__":
             fn=l2_expert_routed_i4_grouped,
             specs=i4_specs,
             golden_fn=partial(golden_l2_expert_routed_i4_grouped, matrices=i4_logical),
-            compare_fn={"output": ratio_allclose(atol=0.003, rtol=0.03, max_error_ratio=0.005)},
+            compare_fn={"output": compare_i4_grouped},
             config={"backend_type": args.platform, "execution_mode": False, "device_id": args.device},
             compile_only=args.compile_only,
         )

@@ -10,22 +10,15 @@
 // Shared pure-AIV UB helpers and 16-row-block scheduler for grouped W4A8 routed experts.
 #pragma once
 
-#undef L2_CACHE_HINT
-#define TILING_KEY_VAR 0
-#ifndef ASC_DEVKIT_MAJOR
-#define ASC_DEVKIT_MAJOR 9
-#define ASC_DEVKIT_MINOR 0
-#define ASC_DEVKIT_PATCH 0
-#define ASC_DEVKIT_VERSION_NUM 90000000
-#endif
-
-#include <cstddef>
-#include <cstdint>
-#include <kernel_operator.h>
-#include <tensor.h>
-#include <intrinsic.h>
+#include "w4a8_int4_common.h"
 
 namespace w4gv {
+using w4int4::CeilDiv;
+using w4int4::QuantizeFp32ToHalfRoundToEven;
+using w4int4::RoundBf16;
+using w4int4::RoundUp;
+using w4int4::SplitHalfToS4Pair;
+
 constexpr uint32_t kLocalExperts = 24U;
 constexpr uint32_t kD = 5120U;
 constexpr uint32_t kInter = 2304U;
@@ -37,13 +30,6 @@ constexpr int64_t kW1ExpertBytes = kW1FractBytes + static_cast<int64_t>(kInter) 
 constexpr int64_t kW2FractBytes = static_cast<int64_t>(kInter) * kD / 2;
 constexpr int64_t kW2ExpertBytes = kW2FractBytes + static_cast<int64_t>(kD) * sizeof(float);
 
-__aicore__ inline constexpr uint32_t CeilDiv(uint32_t a, uint32_t b) {
-    return (a + b - 1U) / b;
-}
-__aicore__ inline constexpr uint32_t RoundUp(uint32_t a, uint32_t align) {
-    return CeilDiv(a, align) * align;
-}
-
 template <typename T>
 __aicore__ inline AscendC::LocalTensor<T> UbAt(size_t byteOffset) {
     AscendC::TBuffAddr addr{};
@@ -54,34 +40,6 @@ __aicore__ inline AscendC::LocalTensor<T> UbAt(size_t byteOffset) {
     AscendC::LocalTensor<T> tensor;
     tensor.SetAddr(addr);
     return tensor;
-}
-
-__aicore__ inline void SplitHalfToS4Pair(const AscendC::LocalTensor<int4b_t> &dstHiS4,
-                                         const AscendC::LocalTensor<int4b_t> &dstLoS4,
-                                         const AscendC::LocalTensor<half> &srcHalf,
-                                         const AscendC::LocalTensor<half> &tmpHalf,
-                                         uint32_t count) {
-    AscendC::Muls(tmpHalf, srcHalf, static_cast<half>(0.0625f), count);
-    AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Cast(dstHiS4, tmpHalf, AscendC::RoundMode::CAST_FLOOR, count);
-    AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Cast(tmpHalf, dstHiS4, AscendC::RoundMode::CAST_NONE, count);
-    AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Axpy(srcHalf, tmpHalf, static_cast<half>(-16.0f), count);
-    AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Adds(srcHalf, srcHalf, static_cast<half>(-8.0f), count);
-    AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Cast(dstLoS4, srcHalf, AscendC::RoundMode::CAST_RINT, count);
-}
-
-__aicore__ inline void RoundBf16(const AscendC::LocalTensor<float> &vals,
-                                 const AscendC::LocalTensor<float> &scratch, uint32_t count) {
-    auto bf = scratch.ReinterpretCast<bfloat16_t>();
-    AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Cast(bf, vals, AscendC::RoundMode::CAST_RINT, count);
-    AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Cast(vals, bf, AscendC::RoundMode::CAST_NONE, count);
-    AscendC::PipeBarrier<PIPE_V>();
 }
 
 template <class T> __aicore__ inline __gm__ T *tensorData(__gm__ int64_t *args, int slot) {

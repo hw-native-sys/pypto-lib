@@ -220,9 +220,9 @@ def _fuseddeepmoe_kernel():
     """Bind kernels/fuseddeepmoe.cpp as a mixed 1C2V external kernel using standard CANN headers."""
     from utils import cann_include_dirs
 
-    kernel = Path(__file__).parent / "kernels" / "fuseddeepmoe.cpp"
+    kernel = (Path(__file__).parent / "kernels" / "fuseddeepmoe.cpp").resolve()
     return pl.jit.extern(core_type="mixed", aic_source=kernel, aiv_source=kernel,
-                         dual_aiv_dispatch=True, include_dirs=cann_include_dirs())
+                         dual_aiv_dispatch=True, include_dirs=(kernel.parent, *cann_include_dirs()))
 
 
 if FUSED_MOE:
@@ -648,6 +648,36 @@ def fixture(expected, repeat_experts=False, wait=False):
     if repeat_experts:
         data["s3"] *= 2
         data["ss3"] *= 2
+
+    if C.ROUTED_WEIGHT_DTYPE == "I4":
+        # Exact half-way SwiGLU canary on token 0's top-0 routed expert: BF16 [15.25, 7.625, 0, ...]
+        # -> INT8 [127, 64, 0, ...] with Down W4 cols [1, -2, ...], shifting all D cols by 0.48 if 63.
+        source[0, 0].zero_()
+        source[0, 0, 0] = 1
+        n0 = float(golden_rms_norm_tiled(source[0, 0:1], data["norm"][0])[0, 0])
+        slot0 = N_LOCAL_EXPERTS - 1 if repeat_experts else 0
+        for k in range(TOPK):
+            slot = (k // EP_SIZE) % N_LOCAL_EXPERTS
+            if repeat_experts:
+                slot = N_LOCAL_EXPERTS - 1 - (slot // 2)
+            gate[(k % EP_SIZE) * N_LOCAL_EXPERTS + slot, 0] = (4.0 if k == 0 else (3.9883 - k * 0.5)) / n0
+        data["source"] = source.repeat_interleave(TP_SIZE, 0)
+        data["gate_w"] = gate.expand(EP_SIZE, -1, -1)
+        data["w1"][0, slot0, :2, 0] = 7
+        data["w1"][0, slot0, 2:, 0] = 0
+        data["s1"][0, slot0, :2] = 1.0
+        data["w3"][0, slot0, 0, 0] = 2
+        data["w3"][0, slot0, 1, 0] = 1
+        data["w3"][0, slot0, 2:, 0] = 0
+        data["s3"][0, slot0, :2] = 2.53125 / n0
+        data["w2"][0, slot0, :, 0] = 1
+        data["w2"][0, slot0, :, 1] = -2
+        data["s2"][0, slot0].fill_(2.0)
+        shared1[0, 0] = 2
+        shared3[0, 0] = 2
+        shared2[0, 0] = 2
+        data["shared13"] = pack_shared_gate_up(shared1.t(), shared3.t()).expand(EP_SIZE, 1, -1, -1, -1, -1)
+        data["shared2"] = pack_projection_int8_nz(shared2).expand(EP_SIZE, 1, -1, -1, -1, -1)
 
     def golden(tensors):
         """Compute CPU reference RMSNorm, gate, and shared/routed W8A8 FFN."""

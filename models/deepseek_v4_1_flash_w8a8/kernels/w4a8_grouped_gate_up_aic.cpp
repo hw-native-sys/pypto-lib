@@ -36,21 +36,24 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     constexpr uint32_t K = w4ga::kD, NProj = w4ga::kInter, NTot = w4ga::kInter2;
     constexpr uint32_t L1M = 128U, L1N = 128U, kNTiles = NTot / L1N;
     const uint32_t totalJobs = activeNum * kNTiles;
-    w4ga::Int4ZnMatmul<L1M, L1N, 1024U, 256U, 2U, 2U, 2U, 2U> mm(scratch, blockIdx);
-    for (uint32_t job = blockIdx; job < totalJobs; job += blockNum) {
-        const uint32_t e = activeList[job / kNTiles];
-        const uint32_t col = (job % kNTiles) * L1N;
-        const auto &gmW = (col < NProj) ? gmW1 : gmW3;
-        const int64_t offB =
-            static_cast<int64_t>(e) * w4ga::kW1ExpertBytes + w4ga::Int4ZnByteOffset(0U, col % NProj, K);
-        const uint32_t cnt = counts[e];
-        const uint32_t baseRow = compactOff[e];
-        for (uint32_t r = 0U; r < cnt; r += L1M) {
-            const uint32_t aM = (r + L1M <= cnt) ? L1M : (cnt - r);
-            const int64_t offA = w4ga::RowOffset(2U * (baseRow + r), 0U, K / 2U);
-            const int64_t offC = w4ga::RowOffset(2U * (baseRow + r), col, NTot);
-            mm.ComputeTile(gmA[offA], K, gmW[offB], K, gmC[offC], NTot, aM, L1N, K);
+    {
+        w4ga::Int4ZnMatmul<L1M, L1N, 1024U, 256U, 2U, 2U, 2U, 2U> mm(scratch, blockIdx);
+        for (uint32_t job = blockIdx; job < totalJobs; job += blockNum) {
+            const uint32_t e = activeList[job / kNTiles];
+            const uint32_t col = (job % kNTiles) * L1N;
+            const auto &gmW = (col < NProj) ? gmW1 : gmW3;
+            const int64_t offB =
+                static_cast<int64_t>(e) * w4ga::kW1ExpertBytes + w4ga::Int4ZnByteOffset(0U, col % NProj, K);
+            const uint32_t cnt = counts[e];
+            const uint32_t baseRow = compactOff[e];
+            for (uint32_t r = 0U; r < cnt; r += L1M) {
+                const uint32_t aM = (r + L1M <= cnt) ? L1M : (cnt - r);
+                const int64_t offA = w4ga::RowOffset(2U * (baseRow + r), 0U, K / 2U);
+                const int64_t offC = w4ga::RowOffset(2U * (baseRow + r), col, NTot);
+                mm.ComputeTile(gmA[offA], K, gmW[offB], K, gmC[offC], NTot, aM, L1N, K);
+            }
         }
+        mm.Flush();
     }
     AscendC::PipeBarrier<PIPE_ALL>();
 }

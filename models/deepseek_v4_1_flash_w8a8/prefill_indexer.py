@@ -2858,9 +2858,10 @@ def _index_request_run(
                 if blocks > 0 and owner >= 0 and owner < pl.tensor.dim(table, 0):
                     limit = pl.cast(pl.cast(blocks * CANDIDATE_BLOCK_SIZE, pl.INT32), pl.FP32)
                     valid = pl.tile.cmps(pl.cast(lanes, pl.FP32), limit, cmp_type=2)
+                    visible_count = pl.read(lengths, [row])
                     _store_index_rows_direct(
                         table, pool_ids, output, row, row, owner, pl.tensor.dim(cache, 0), lanes, valid,
-                        max_pages=TOPK_CACHED_PAGES, visible=pl.read(lengths, [row]),
+                        max_pages=TOPK_CACHED_PAGES, visible=visible_count,
                     )
                 else:
                     pl.store(pl.tile.full([1, INDEX_TOPK], dtype=pl.INT32, value=-1), [row, 0], output)
