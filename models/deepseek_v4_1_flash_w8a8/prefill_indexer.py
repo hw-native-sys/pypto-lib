@@ -417,9 +417,9 @@ def _publish_all_candidate_blocks(
 
 @pl.jit.inline(auto_scope=False)
 def _score_candidate_blocks(
-    index_scores: pl.Tensor[[T_DYN, INDEX_SCORE_POSITIONS_DYN], pl.FP32],
-    compressed_lens: pl.Tensor[[T_DYN], pl.INT32],
-    block_scores: pl.Tensor[[INDEX_BLOCK_SCORE_ROWS_DYN, INDEX_BLOCK_SCORE_COLS_DYN], pl.FP32],
+    index_scores: pl.Tensor,
+    compressed_lens: pl.Tensor,
+    block_scores: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
     positions: pl.Scalar[pl.INDEX],
     position_base: pl.Scalar[pl.INDEX],
@@ -471,10 +471,10 @@ def _score_candidate_blocks(
 
 @pl.jit.inline(auto_scope=False)
 def _select_candidate_blocks(
-    block_scores: pl.Tensor[[INDEX_BLOCK_SCORE_ROWS_DYN, INDEX_BLOCK_SCORE_COLS_DYN], pl.FP32],
-    compressed_lens: pl.Tensor[[T_DYN], pl.INT32],
-    pool_block_ids: pl.Tensor[[T_DYN, INDEX_POOL_BLOCKS_DYN], pl.INT32],
-    pool_block_counts: pl.Tensor[[T_DYN], pl.INT32],
+    block_scores: pl.Tensor,
+    compressed_lens: pl.Tensor,
+    pool_block_ids: pl.Tensor,
+    pool_block_counts: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
     positions: pl.Scalar[pl.INDEX],
     score_tid: pl.Scalar[pl.TASK_ID],
@@ -518,10 +518,10 @@ def _publish_pool_counts(
 
 @pl.jit.inline(auto_scope=False)
 def select_candidate_block_pool(
-    index_scores: pl.Tensor[[T_DYN, INDEX_SCORE_POSITIONS_DYN], pl.FP32],
-    compressed_lens: pl.Tensor[[T_DYN], pl.INT32],
-    pool_block_ids: pl.Tensor[[T_DYN, INDEX_POOL_BLOCKS_DYN], pl.INT32],
-    pool_block_counts: pl.Tensor[[T_DYN], pl.INT32],
+    index_scores: pl.Tensor,
+    compressed_lens: pl.Tensor,
+    pool_block_ids: pl.Tensor,
+    pool_block_counts: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
     scores_ready: pl.Scalar[pl.TASK_ID],
 ):
@@ -812,7 +812,7 @@ def prepare_prefill_index_query(
 @pl.jit.inline
 def _index_fp4_pairs():
     """Build one lookup of the two BF16 values in each signed cache byte."""
-    code = pl.cast(pl.tile.arange(-128, [1, 256], dtype=pl.INT32), pl.INT16, mode="rint")
+    code = pl.tile.cast(pl.tile.arange(-128, [1, 256], dtype=pl.INT32), pl.INT16, mode="rint")
     low = pl.cast(pl.cast(fp4_bf16_bits(code), pl.FP32), pl.INT32, mode="rint")
     high = pl.cast(pl.cast(fp4_bf16_bits(pl.shrs(code, 4)), pl.FP32), pl.INT32, mode="rint")
     low_bits = pl.sub(low, pl.mul(pl.shrs(low, 31), 65536))

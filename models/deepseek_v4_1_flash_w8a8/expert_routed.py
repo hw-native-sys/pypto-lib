@@ -11,19 +11,23 @@
 import argparse
 import json
 from pathlib import Path
+import sys
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 import torch
 import torch.nn.functional as F
 
-from config import EP_SIZE, N_LOCAL_EXPERTS, PACKED_ROUTED_WEIGHTS, ROUTE_T_DYN, TP_SIZE, FLASH as M
+from config import (
+    EP_SIZE, N_LOCAL_EXPERTS, PACKED_ROUTED_WEIGHTS, ROUTE_T_DYN, ROUTED_WEIGHT_DTYPE, TP_SIZE, FLASH as M,
+)
 from gemm import EXPERT_K_TILE, EXPERT_N_TILE, expert_down, expert_swiglu, gemm_int8_tiled_nz, golden_dynamic_int8
 from quant import VEC_M_TILE, _checkpoint_codes, _prefill_quant_params
 
 D = M.hidden_size
 MOE_INTER = M.moe_intermediate_size
 SWIGLU_LIMIT = M.swiglu_limit
+GROUPED_I4_ROW_TILE = 1024
 
 PREFILL_GATE_UP_N_TILE = 128
 PREFILL_GATE_UP_K_TILE = 512
@@ -849,10 +853,329 @@ def _make_expert_routed_compute(packed_weights):
 _expert_routed_nd = _make_expert_routed_compute(False)
 _expert_routed_nz = _make_expert_routed_compute(True)
 _target_expert = _expert_routed_nz if PACKED_ROUTED_WEIGHTS else _expert_routed_nd
+_USE_I4_GROUPED_SCATTER = (ROUTED_WEIGHT_DTYPE == "I4") and bool(PACKED_ROUTED_WEIGHTS)
+_W4_KERNELS_DIR = Path(__file__).resolve().parent / "kernels"
+
+if ROUTED_WEIGHT_DTYPE == "I4" or (__name__ == "__main__" and "--sim" not in sys.argv):
+    from utils import cann_include_dirs
+
+    _W4_INCLUDES = (_W4_KERNELS_DIR, *cann_include_dirs())
+
+    @pl.jit.extern(
+        core_type="aiv",
+        source=_W4_KERNELS_DIR / "w4a8_grouped_split_x1_aiv.cpp",
+        include_dirs=_W4_INCLUDES,
+    )
+    def w4a8_grouped_split_x1(
+        recv_x: pl.Tensor,
+        recv_count: pl.Tensor,
+        x1_s4: pl.Out[pl.Tensor],
+    ) -> None:
+        ...
+
+    @pl.jit.extern(
+        core_type="aic",
+        source=_W4_KERNELS_DIR / "w4a8_grouped_gate_up_aic.cpp",
+        include_dirs=_W4_INCLUDES,
+    )
+    def w4a8_grouped_gate_up(
+        x1_s4: pl.Tensor,
+        w1: pl.Tensor,
+        w3: pl.Tensor,
+        recv_count: pl.Tensor,
+        c13: pl.Out[pl.Tensor],
+    ) -> None:
+        ...
+
+    @pl.jit.extern(
+        core_type="aiv",
+        source=_W4_KERNELS_DIR / "w4a8_grouped_swiglu_quant_aiv.cpp",
+        include_dirs=_W4_INCLUDES,
+    )
+    def w4a8_grouped_swiglu_quant(
+        c13: pl.Tensor,
+        w1: pl.Tensor,
+        w3: pl.Tensor,
+        scale1: pl.Tensor,
+        scale3: pl.Tensor,
+        row_scale: pl.Tensor,
+        route_w: pl.Tensor,
+        recv_count: pl.Tensor,
+        x2_s4: pl.Out[pl.Tensor],
+        x2_scale: pl.Out[pl.Tensor],
+    ) -> None:
+        ...
+
+    @pl.jit.extern(
+        core_type="aic",
+        source=_W4_KERNELS_DIR / "w4a8_grouped_down_aic.cpp",
+        include_dirs=_W4_INCLUDES,
+    )
+    def w4a8_grouped_down(
+        x2_s4: pl.Tensor,
+        w2: pl.Tensor,
+        recv_count: pl.Tensor,
+        c2: pl.Out[pl.Tensor],
+    ) -> None:
+        ...
+
+    @pl.jit.extern(
+        core_type="aiv",
+        source=_W4_KERNELS_DIR / "w4a8_grouped_down_dequant_aiv.cpp",
+        include_dirs=_W4_INCLUDES,
+    )
+    def w4a8_grouped_down_dequant(
+        c2: pl.Tensor,
+        w2: pl.Tensor,
+        scale2: pl.Tensor,
+        x2_scale: pl.Tensor,
+        recv_count: pl.Tensor,
+        output: pl.Out[pl.Tensor],
+    ) -> None:
+        ...
 
 
 @pl.jit.inline(auto_scope=False)
-def expert_routed_scatter(
+def _plan_w4a8_grouped_batches(
+    recv_expert_count: pl.Tensor,
+    batch_plans: pl.Tensor,
+    num_batches: pl.Scalar[pl.INDEX],
+    dep: pl.Scalar[pl.TASK_ID],
+    local_experts: pl.constexpr = N_LOCAL_EXPERTS,
+):
+    """Slice 24-expert (count, src_off) ranges into bounded 16-row-aligned batches."""
+    batch_blocks = GROUPED_I4_ROW_TILE // 16
+    with pl.spmd(1, deps=[dep], name_hint="w4a8_plan_batches") as planned:
+        blk = pl.tile.get_block_idx()
+        for b in pl.range(blk, num_batches, 1):
+            b_blk0 = b * batch_blocks
+            b_blk1 = (b + 1) * batch_blocks
+            eb0 = pl.const(0, pl.INDEX)
+            for expert in pl.range(local_experts):
+                cnt = pl.cast(pl.read(recv_expert_count, [expert, 0]), pl.INDEX)
+                src_off = pl.cast(pl.read(recv_expert_count, [expert, 1]), pl.INDEX)
+                eb1 = eb0 + (cnt + 15) // 16
+                lo = pl.max(eb0, b_blk0)
+                hi = pl.min(eb1, b_blk1)
+                if hi > lo:
+                    r_start = (lo - eb0) * 16
+                    r_end = pl.min((hi - eb0) * 16, cnt)
+                    pl.write(batch_plans, [b, expert, 0], pl.cast(r_end - r_start, pl.INT32))
+                    pl.write(batch_plans, [b, expert, 1], pl.cast(src_off + r_start, pl.INT32))
+                else:
+                    pl.write(batch_plans, [b, expert, 0], pl.const(0, pl.INT32))
+                    pl.write(batch_plans, [b, expert, 1], pl.const(0, pl.INT32))
+                eb0 = eb1
+    return planned
+
+
+@pl.jit.inline(auto_scope=False)
+def _w4a8_grouped_batch_compute(
+    recv_x: pl.Tensor,
+    scales: pl.Tensor,
+    recv_weights: pl.Tensor,
+    batch_count: pl.Tensor,
+    batch_padded: pl.Scalar[pl.INDEX],
+    routed_w1: pl.Tensor,
+    routed_w1_scale: pl.Tensor,
+    routed_w3: pl.Tensor,
+    routed_w3_scale: pl.Tensor,
+    routed_w2: pl.Tensor,
+    routed_w2_scale: pl.Tensor,
+    output_batch: pl.Tensor,
+    dep: pl.Scalar[pl.TASK_ID],
+):
+    """Execute the five W4A8 grouped AIC/AIV stages on one bounded row batch."""
+    aiv_workers = pl.max(1, pl.min(batch_padded // 16, pl.system.available_aiv_count()))
+    aic_workers = pl.system.available_cluster_count()
+
+    x1_s4 = pl.create_tensor([2 * batch_padded, D // 2], dtype=pl.INT8)
+    with pl.spmd(aiv_workers, deps=[dep], name_hint="w4a8_grouped_split_x1") as split_done:
+        w4a8_grouped_split_x1(recv_x, batch_count, x1_s4)
+
+    c13 = pl.create_tensor([2 * batch_padded, 2 * MOE_INTER], dtype=pl.INT32)
+    with pl.spmd(aic_workers, deps=[split_done], name_hint="w4a8_grouped_gate_up") as mm1_done:
+        w4a8_grouped_gate_up(x1_s4, routed_w1, routed_w3, batch_count, c13)
+
+    x2_s4 = pl.create_tensor([2 * batch_padded, MOE_INTER // 2], dtype=pl.INT8)
+    x2_scale = pl.create_tensor([batch_padded, 1], dtype=pl.FP32)
+    with pl.spmd(aiv_workers, deps=[mm1_done], name_hint="w4a8_grouped_swiglu_quant") as sw_done:
+        w4a8_grouped_swiglu_quant(
+            c13,
+            routed_w1, routed_w3,
+            routed_w1_scale, routed_w3_scale,
+            scales, recv_weights, batch_count,
+            x2_s4, x2_scale,
+        )
+
+    c2 = pl.create_tensor([2 * batch_padded, D], dtype=pl.INT32)
+    with pl.spmd(aic_workers, deps=[sw_done], name_hint="w4a8_grouped_down") as mm2_done:
+        w4a8_grouped_down(x2_s4, routed_w2, batch_count, c2)
+
+    with pl.spmd(aiv_workers, deps=[mm2_done], name_hint="w4a8_grouped_down_dequant") as dq_done:
+        w4a8_grouped_down_dequant(c2, routed_w2, routed_w2_scale, x2_scale, batch_count, output_batch)
+    return dq_done
+
+
+@pl.jit.inline(auto_scope=False)
+def _w4a8_grouped_batch_return(
+    output_batch: pl.Tensor,
+    batch_count: pl.Tensor,
+    batch_padded: pl.Scalar[pl.INDEX],
+    recv_route: pl.Tensor,
+    routed_output: pld.DistributedTensor[[ROUTE_T_DYN, D], pl.BF16],
+    dep: pl.Scalar[pl.TASK_ID],
+    prefill: pl.constexpr,
+    routes_per_source: pl.constexpr,
+    combine_arrived: pld.DistributedTensor,
+    my_rank: pl.Scalar[pl.INT32],
+    moe_epoch: pl.Scalar[pl.INT32],
+    route_signals: pl.Scalar[pl.BOOL],
+    local_experts: pl.constexpr = N_LOCAL_EXPERTS,
+):
+    """Return one batch's compact BF16 expert outputs to distributed owners."""
+    ret_workers = pl.max(1, pl.min(batch_padded, pl.system.available_aiv_count()))
+    with pl.spmd(ret_workers, name_hint="w4a8_grouped_return", deps=[dep]) as returned:
+        worker = pl.tile.get_block_idx()
+        compact_off = pl.const(0, pl.INDEX)
+        global_start = pl.const(0, pl.INDEX)
+        for expert in pl.range(local_experts):
+            count = pl.cast(pl.read(batch_count, [expert, 0]), pl.INDEX)
+            if count > 0:
+                src_off = pl.cast(pl.read(batch_count, [expert, 1]), pl.INDEX)
+                rem = global_start % ret_workers
+                first_row = (worker + ret_workers - rem) % ret_workers
+                for row in pl.range(first_row, count, ret_workers):
+                    address = pl.cast(pl.read(recv_route, [0, src_off + row]), pl.INDEX)
+                    route = address % routes_per_source
+                    source_rank = address // routes_per_source
+                    pld.tensor.put(
+                        dst=routed_output, peer=source_rank, src=output_batch,
+                        dst_offsets=[route, 0], src_offsets=[compact_off + row, 0], shape=[1, D],
+                    )
+                    if not prefill and TP_SIZE == 1:
+                        if route_signals and source_rank != my_rank:
+                            pld.system.notify(
+                                target=combine_arrived, peer=source_rank,
+                                offsets=[my_rank, expert, 0], value=moe_epoch, op=pld.NotifyOp.Set,
+                            )
+                compact_off = compact_off + (count + 15) // 16 * 16
+                global_start = global_start + count
+    return returned
+
+
+@pl.jit.inline(auto_scope=False)
+def _w4a8_grouped_batch_local_store(
+    output_batch: pl.Tensor,
+    batch_count: pl.Tensor,
+    batch_padded: pl.Scalar[pl.INDEX],
+    recv_route: pl.Tensor,
+    output: pl.Tensor,
+    dep: pl.Scalar[pl.TASK_ID],
+    local_experts: pl.constexpr = N_LOCAL_EXPERTS,
+):
+    """Scatter one batch's compact BF16 expert outputs into a local L2 tensor."""
+    ret_workers = pl.max(1, pl.min(batch_padded, pl.system.available_aiv_count()))
+    with pl.spmd(ret_workers, name_hint="w4a8_grouped_local_store", deps=[dep]) as stored:
+        worker = pl.tile.get_block_idx()
+        compact_off = pl.const(0, pl.INDEX)
+        global_start = pl.const(0, pl.INDEX)
+        for expert in pl.range(local_experts):
+            count = pl.cast(pl.read(batch_count, [expert, 0]), pl.INDEX)
+            if count > 0:
+                src_off = pl.cast(pl.read(batch_count, [expert, 1]), pl.INDEX)
+                rem = global_start % ret_workers
+                first_row = (worker + ret_workers - rem) % ret_workers
+                for row in pl.range(first_row, count, ret_workers):
+                    dst_row = pl.cast(pl.read(recv_route, [0, src_off + row]), pl.INDEX)
+                    for col in pl.range(0, D, 1024):
+                        panel = pl.load(output_batch, [compact_off + row, col], [1, 1024])
+                        pl.store(panel, [dst_row, col], output)
+                compact_off = compact_off + (count + 15) // 16 * 16
+                global_start = global_start + count
+    return stored
+
+
+@pl.jit.inline(auto_scope=False)
+def _expert_routed_i4_grouped_scatter(
+    recv_x: pl.Tensor,
+    recv_mx_scale: pl.Tensor,
+    recv_weights: pl.Tensor,
+    recv_expert_count: pl.Tensor,
+    routed_w1: pl.Tensor,
+    routed_w1_scale: pl.Tensor,
+    routed_w3: pl.Tensor,
+    routed_w3_scale: pl.Tensor,
+    routed_w2: pl.Tensor,
+    routed_w2_scale: pl.Tensor,
+    recv_route: pl.Tensor,
+    routed_output: pld.DistributedTensor[[ROUTE_T_DYN, D], pl.BF16],
+    input_ready: pl.Scalar[pl.TASK_ID],
+    prefill: pl.constexpr,
+    routes_per_source: pl.constexpr,
+    recv_capacity: pl.constexpr,
+    combine_arrived: pld.DistributedTensor,
+    my_rank: pl.Scalar[pl.INT32],
+    moe_epoch: pl.Scalar[pl.INT32],
+    route_signals: pl.Scalar[pl.BOOL],
+    local_experts: pl.constexpr = N_LOCAL_EXPERTS,
+):
+    """Stream all 24 local W4A8 experts in bounded <=GROUPED_I4_ROW_TILE batches."""
+    done = pl.array.create(1, pl.TASK_ID)
+    done[0] = pl.system.task_dummy(deps=[input_ready])
+    total_blocks = pl.const(0, pl.INDEX)
+    for expert in pl.range(local_experts):
+        c = pl.cast(pl.read(recv_expert_count, [expert, 0]), pl.INDEX)
+        total_blocks = total_blocks + (c + 15) // 16
+    if total_blocks > 0:
+        scales = pl.reshape(recv_mx_scale, [recv_capacity, 1])
+        batch_blocks = GROUPED_I4_ROW_TILE // 16
+        if total_blocks <= batch_blocks:
+            with pl.scope():
+                total_padded = total_blocks * 16
+                single_out = pl.create_tensor([total_padded, D], dtype=pl.BF16)
+                single_dq = _w4a8_grouped_batch_compute(
+                    recv_x, scales, recv_weights, recv_expert_count, total_padded,
+                    routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
+                    routed_w2, routed_w2_scale, single_out, input_ready,
+                )
+                done[0] = _w4a8_grouped_batch_return(
+                    single_out, recv_expert_count, total_padded, recv_route, routed_output,
+                    single_dq, prefill, routes_per_source,
+                    combine_arrived, my_rank, moe_epoch, route_signals, local_experts=local_experts,
+                )
+        else:
+            num_batches = (total_blocks + batch_blocks - 1) // batch_blocks
+            batch_plans = pl.create_tensor([num_batches, local_experts, 2], dtype=pl.INT32)
+            planned = _plan_w4a8_grouped_batches(
+                recv_expert_count, batch_plans, num_batches, input_ready, local_experts=local_experts,
+            )
+            step_done = pl.array.create(1, pl.TASK_ID)
+            step_done[0] = planned
+            for b in pl.range(num_batches):
+                with pl.scope():
+                    b_blk0 = b * batch_blocks
+                    b_blk1 = pl.min((b + 1) * batch_blocks, total_blocks)
+                    b_padded = (b_blk1 - b_blk0) * 16
+                    b_slice = pl.slice(batch_plans, [1, local_experts, 2], [b, 0, 0])
+                    b_count = pl.reshape(b_slice, [local_experts, 2])
+                    chunk_out = pl.create_tensor([b_padded, D], dtype=pl.BF16)
+                    chunk_dq = _w4a8_grouped_batch_compute(
+                        recv_x, scales, recv_weights, b_count, b_padded,
+                        routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
+                        routed_w2, routed_w2_scale, chunk_out, step_done[0],
+                    )
+                    step_done[0] = _w4a8_grouped_batch_return(
+                        chunk_out, b_count, b_padded, recv_route, routed_output,
+                        chunk_dq, prefill, routes_per_source,
+                        combine_arrived, my_rank, moe_epoch, route_signals, local_experts=local_experts,
+                    )
+            done[0] = step_done[0]
+    return done[0]
+
+
+@pl.jit.inline(auto_scope=False)
+def _expert_routed_scatter_legacy(
     recv_x: pl.Tensor,
     recv_mx_scale: pl.Tensor,
     recv_weights: pl.Tensor,
@@ -924,6 +1247,56 @@ def expert_routed_scatter(
                             )
             completion[expert] = returned
     return pl.system.task_dummy(deps=[completion])
+
+
+if _USE_I4_GROUPED_SCATTER:
+    @pl.jit.inline(auto_scope=False)
+    def expert_routed_scatter(
+        recv_x: pl.Tensor,
+        recv_mx_scale: pl.Tensor,
+        recv_weights: pl.Tensor,
+        recv_expert_count: pl.Tensor,
+        routed_w1: pl.Tensor,
+        routed_w1_scale: pl.Tensor,
+        routed_w3: pl.Tensor,
+        routed_w3_scale: pl.Tensor,
+        routed_w2: pl.Tensor,
+        routed_w2_scale: pl.Tensor,
+        recv_route: pl.Tensor,
+        routed_output: pld.DistributedTensor[[ROUTE_T_DYN, D], pl.BF16],
+        input_ready: pl.Scalar[pl.TASK_ID],
+        prefill: pl.constexpr,
+        routes_per_source: pl.constexpr,
+        recv_capacity: pl.constexpr,
+        combine_arrived: pld.DistributedTensor,
+        my_rank: pl.Scalar[pl.INT32],
+        moe_epoch: pl.Scalar[pl.INT32],
+        route_signals: pl.Scalar[pl.BOOL],
+        local_experts: pl.constexpr = N_LOCAL_EXPERTS,
+    ):
+        """Dispatch Target W4A8 Zn experts to grouped mad_s4 and Drafter W8A8 ND experts to legacy scatter."""
+        done = pl.array.create(1, pl.TASK_ID)
+        if local_experts == N_LOCAL_EXPERTS:
+            done[0] = _expert_routed_i4_grouped_scatter(
+                recv_x, recv_mx_scale, recv_weights, recv_expert_count,
+                routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
+                routed_w2, routed_w2_scale, recv_route, routed_output, input_ready,
+                prefill, routes_per_source, recv_capacity,
+                combine_arrived, my_rank, moe_epoch, route_signals,
+                local_experts=local_experts,
+            )
+        else:
+            done[0] = _expert_routed_scatter_legacy(
+                recv_x, recv_mx_scale, recv_weights, recv_expert_count,
+                routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
+                routed_w2, routed_w2_scale, recv_route, routed_output, input_ready,
+                prefill, routes_per_source, recv_capacity,
+                combine_arrived, my_rank, moe_epoch, route_signals,
+                local_experts=local_experts,
+            )
+        return done[0]
+else:
+    expert_routed_scatter = _expert_routed_scatter_legacy
 
 
 GROUP_ROW_TILE = 16
@@ -1330,68 +1703,232 @@ def l2_expert_routed_nz(
     return output
 
 
-if __name__ == '__main__':
-    from functools import partial
-    from quant import pack_projection_int8_nz
-    from gemm import golden_activation_int8
+VALIDATION_I4_CAP = 2048
+W4_UP_ROWS = (MOE_INTER // 16) * (D // 64) * 2 + (MOE_INTER // 64)
+W4_DOWN_ROWS = (D // 16) * (MOE_INTER // 64) * 2 + (D // 64)
 
+
+def golden_l2_expert_routed_i4_grouped(tensors, *, matrices):
+    """Evaluate all 24 grouped W4A8 experts across non-compact slices and preserve inactive rows."""
+    counts = tensors["recv_expert_count"]
+    routes = tensors["recv_route"][0]
+    for e in range(N_LOCAL_EXPERTS):
+        cnt = int(counts[e, 0])
+        if cnt <= 0:
+            continue
+        off = int(counts[e, 1])
+        projected = golden_expert_routed(
+            tensors["recv_x"][off : off + cnt],
+            tensors["recv_mx_scale"][0, off : off + cnt],
+            tensors["recv_weights"][:, off : off + cnt],
+            matrices["w1"][e],
+            tensors["scale1"][e : e + 1],
+            matrices["w3"][e],
+            tensors["scale3"][e : e + 1],
+            matrices["w2"][e],
+            tensors["scale2"][e : e + 1],
+        )
+        dst_rows = routes[off : off + cnt].long()
+        tensors["output"][dst_rows] = projected
+
+
+if ROUTED_WEIGHT_DTYPE == "I4" or (__name__ == "__main__" and "--sim" not in sys.argv):
+    @pl.jit(auto_scope=False)
+    def l2_expert_routed_i4_grouped(
+        recv_x: pl.Tensor[[VALIDATION_I4_CAP, D], pl.INT8],
+        recv_mx_scale: pl.Tensor[[1, VALIDATION_I4_CAP], pl.FP32],
+        recv_weights: pl.Tensor[[1, VALIDATION_I4_CAP], pl.FP32],
+        recv_expert_count: pl.Tensor[[N_LOCAL_EXPERTS, 2], pl.INT32],
+        recv_route: pl.Tensor[[1, VALIDATION_I4_CAP], pl.INT32],
+        w1: pl.Tensor[[N_LOCAL_EXPERTS, W4_UP_ROWS, 256], pl.INT8, pl.ND],
+        scale1: pl.Tensor[[N_LOCAL_EXPERTS, MOE_INTER], pl.FP32],
+        w3: pl.Tensor[[N_LOCAL_EXPERTS, W4_UP_ROWS, 256], pl.INT8, pl.ND],
+        scale3: pl.Tensor[[N_LOCAL_EXPERTS, MOE_INTER], pl.FP32],
+        w2: pl.Tensor[[N_LOCAL_EXPERTS, W4_DOWN_ROWS, 256], pl.INT8, pl.ND],
+        scale2: pl.Tensor[[N_LOCAL_EXPERTS, D], pl.FP32],
+        output: pl.InOut[pl.Tensor[[VALIDATION_I4_CAP, D], pl.BF16]],
+    ):
+        ready = pl.system.task_dummy(deps=[])
+        total_blocks = pl.const(0, pl.INDEX)
+        for expert in pl.range(N_LOCAL_EXPERTS):
+            c = pl.cast(pl.read(recv_expert_count, [expert, 0]), pl.INDEX)
+            total_blocks = total_blocks + (c + 15) // 16
+        if total_blocks > 0:
+            scales = pl.reshape(recv_mx_scale, [VALIDATION_I4_CAP, 1])
+            batch_blocks = GROUPED_I4_ROW_TILE // 16
+            num_batches = (total_blocks + batch_blocks - 1) // batch_blocks
+            batch_plans = pl.create_tensor([num_batches, N_LOCAL_EXPERTS, 2], dtype=pl.INT32)
+            planned = _plan_w4a8_grouped_batches(
+                recv_expert_count, batch_plans, num_batches, ready, local_experts=N_LOCAL_EXPERTS,
+            )
+            step_done = pl.array.create(1, pl.TASK_ID)
+            step_done[0] = planned
+            for b in pl.range(num_batches):
+                with pl.scope():
+                    b_blk0 = b * batch_blocks
+                    b_blk1 = pl.min((b + 1) * batch_blocks, total_blocks)
+                    b_padded = (b_blk1 - b_blk0) * 16
+                    b_slice = pl.slice(batch_plans, [1, N_LOCAL_EXPERTS, 2], [b, 0, 0])
+                    b_count = pl.reshape(b_slice, [N_LOCAL_EXPERTS, 2])
+                    output_batch = pl.create_tensor([b_padded, D], dtype=pl.BF16)
+                    dq_done = _w4a8_grouped_batch_compute(
+                        recv_x, scales, recv_weights, b_count, b_padded,
+                        w1, scale1, w3, scale3, w2, scale2, output_batch, step_done[0],
+                    )
+                    step_done[0] = _w4a8_grouped_batch_local_store(
+                        output_batch, b_count, b_padded, recv_route, output, dq_done,
+                        local_experts=N_LOCAL_EXPERTS,
+                    )
+        return output
+
+
+if __name__ == "__main__":
+    from functools import partial
+    from gemm import golden_activation_int8
     from golden import ScalarSpec, TensorSpec, ratio_allclose, run
+    from quant import pack_projection_int4_zn, pack_projection_int8_nz
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('-p', '--platform', choices=['a2a3'], default='a2a3')
+    parser.add_argument("-p", "--platform", choices=["a2a3"], default="a2a3")
     parser.add_argument("--sim", action="store_true")
-    parser.add_argument('-d', '--device', type=int, default=0)
-    parser.add_argument('--num-tokens', type=int, choices=range(1, VALIDATION_ROWS + 1))
-    parser.add_argument('--compile-only', action='store_true')
-    parser.add_argument('--report', type=Path)
+    parser.add_argument("-d", "--device", type=int, default=0)
+    parser.add_argument("--num-tokens", type=int, choices=range(1, VALIDATION_ROWS + 1))
+    parser.add_argument("--i4", action="store_true", help="run only the 24-expert grouped W4A8 check")
+    parser.add_argument("--compile-only", action="store_true")
+    parser.add_argument("--report", type=Path)
     args = parser.parse_args()
+    if args.sim and args.i4:
+        parser.error("W4A8 grouped extern kernels require hardware execution (omit --sim)")
     gen = torch.Generator().manual_seed(41)
     hidden = torch.randn(VALIDATION_NZ_ROWS, D, generator=gen).bfloat16()
     hidden[0].zero_()
     source = golden_activation_int8(hidden)
     factor = (hidden.float().abs().amax(-1) / 127).clamp_min(1e-30).reshape(VALIDATION_NZ_ROWS, 1)
     reports = []
-    matrices = {}
-    for number, width, columns in ((1, D, MOE_INTER), (3, D, MOE_INTER), (2, MOE_INTER, D)):
-        weight = torch.randint(-127, 128, (columns, width), dtype=torch.int8, generator=gen)
-        scale = torch.full((1, columns), 0.02 / 127)
-        matrices[f'w{number}'], matrices[f'scale{number}'] = weight, scale
-    cases = [("decode", args.num_tokens or 17), ("prefill", args.num_tokens or 17)]
-    if args.num_tokens is None:
-        cases.extend((("prefill", PREFILL_FUSED_MAX_ROWS + 1), ("prefill", PREFILL_WIDE_GATE_MIN_ROWS),
-                      ("prefill-nz", PREFILL_FUSED_MAX_ROWS + 17), ("prefill-nz", PREFILL_NZ_WIDE_GATE_MIN_ROWS)))
-    for phase, count in cases:
-        capacity = VALIDATION_NZ_ROWS if phase == "prefill-nz" else VALIDATION_ROWS
-        route_weights = torch.zeros(1, capacity)
-        route_weights[0, :count] = torch.linspace(0, 1.5, count)
-        if count == 1:
-            route_weights[0, 0] = 1.0
-            source[0].fill_(1)
-            factor[0] = 0.01
-        values = dict(source=source[:capacity], source_scale=factor[:capacity], route_weights=route_weights, **matrices)
-        if phase == "prefill-nz":
-            for name in ("w1", "w3", "w2"):
-                logical = matrices[name].t()
-                values[name] = pack_projection_int8_nz(logical).reshape(logical.shape)
-        values["counts"] = torch.tensor([count], dtype=torch.int32)
-        inputs = [TensorSpec(name, list(value.shape), value.dtype, init_value=value) for name, value in values.items()]
-        specs = [
-            *inputs,
-            *([] if phase == "prefill-nz" else [ScalarSpec("prefill", torch.int32, int(phase == "prefill"))]),
-            TensorSpec("output", [capacity, D], torch.bfloat16, init_value=-1.0),
+
+    if not args.i4:
+        matrices = {}
+        for number, width, columns in ((1, D, MOE_INTER), (3, D, MOE_INTER), (2, MOE_INTER, D)):
+            weight = torch.randint(-127, 128, (columns, width), dtype=torch.int8, generator=gen)
+            scale = torch.full((1, columns), 0.02 / 127)
+            matrices[f"w{number}"], matrices[f"scale{number}"] = weight, scale
+        cases = [("decode", args.num_tokens or 17), ("prefill", args.num_tokens or 17)]
+        if args.num_tokens is None:
+            cases.extend((
+                ("prefill", PREFILL_FUSED_MAX_ROWS + 1),
+                ("prefill", PREFILL_WIDE_GATE_MIN_ROWS),
+                ("prefill-nz", PREFILL_FUSED_MAX_ROWS + 17),
+                ("prefill-nz", PREFILL_NZ_WIDE_GATE_MIN_ROWS),
+            ))
+        for phase, count in cases:
+            capacity = VALIDATION_NZ_ROWS if phase == "prefill-nz" else VALIDATION_ROWS
+            route_weights = torch.zeros(1, capacity)
+            route_weights[0, :count] = torch.linspace(0, 1.5, count)
+            if count == 1:
+                route_weights[0, 0] = 1.0
+                source[0].fill_(1)
+                factor[0] = 0.01
+            values = dict(
+                source=source[:capacity], source_scale=factor[:capacity], route_weights=route_weights, **matrices,
+            )
+            if phase == "prefill-nz":
+                for name in ("w1", "w3", "w2"):
+                    logical = matrices[name].t()
+                    values[name] = pack_projection_int8_nz(logical).reshape(logical.shape)
+            values["counts"] = torch.tensor([count], dtype=torch.int32)
+            inputs = [TensorSpec(name, list(value.shape), value.dtype, init_value=value) for name, value in values.items()]
+            specs = [
+                *inputs,
+                *([] if phase == "prefill-nz" else [ScalarSpec("prefill", torch.int32, int(phase == "prefill"))]),
+                TensorSpec("output", [capacity, D], torch.bfloat16, init_value=-1.0),
+            ]
+            target_fn = l2_expert_routed_nz if phase == "prefill-nz" else l2_expert_routed
+            print(f"A3_ROUTED_EXPERT phase={phase} i4=False", flush=True)
+            result = run(
+                fn=target_fn,
+                specs=specs,
+                golden_fn=partial(golden_l2_expert_routed, matrices=matrices),
+                compare_fn={"output": ratio_allclose(atol=0.003, rtol=0.03, max_error_ratio=0.005)},
+                config={"backend_type": args.platform, "execution_mode": args.sim, "device_id": args.device},
+                compile_only=args.compile_only,
+            )
+            reports.append(dict(phase=phase, count=count, passed=result.passed,
+                                compile_only=args.compile_only, build=str(result.work_dir)))
+            if args.report:
+                args.report.write_text(json.dumps(reports, indent=2) + "\n")
+            if not result.passed:
+                raise SystemExit(result.error or 1)
+
+    if not args.sim:
+        # 24-expert mixed counts (0, unaligned, non-compact src_off gaps, and >1024 padded rows
+        # so expert 11 straddles two streamed GROUPED_I4_ROW_TILE batches under default 256 MiB ring heap).
+        i4_counts = [
+            0, 1, 15, 16, 17, 0, 31, 33,
+            64, 65, 129, 590, 19, 0, 48, 50,
+            7, 257, 0, 12, 81, 3, 115, 102,
         ]
-        print(f"A3_ROUTED_EXPERT phase={phase}", flush=True)
-        result = run(
-            fn=l2_expert_routed_nz if phase == "prefill-nz" else l2_expert_routed,
-            specs=specs,
-            golden_fn=partial(golden_l2_expert_routed, matrices=matrices),
+        recv_x = torch.full((VALIDATION_I4_CAP, D), 127, dtype=torch.int8)
+        recv_mx_scale = torch.full((1, VALIDATION_I4_CAP), float("nan"), dtype=torch.float32)
+        recv_weights = torch.full((1, VALIDATION_I4_CAP), float("nan"), dtype=torch.float32)
+        recv_expert_count = torch.zeros((N_LOCAL_EXPERTS, 2), dtype=torch.int32)
+        recv_route = torch.full((1, VALIDATION_I4_CAP), -1, dtype=torch.int32)
+
+        total_live = sum(i4_counts)
+        perm_dst = torch.randperm(VALIDATION_I4_CAP, generator=gen)[:total_live].to(torch.int32)
+        cursor = 5
+        dst_cursor = 0
+        for e, cnt in enumerate(i4_counts):
+            if cnt == 0:
+                recv_expert_count[e, 0] = 0
+                recv_expert_count[e, 1] = cursor
+                continue
+            recv_expert_count[e, 0] = cnt
+            recv_expert_count[e, 1] = cursor
+            recv_x[cursor : cursor + cnt] = source[dst_cursor : dst_cursor + cnt]
+            recv_mx_scale[0, cursor : cursor + cnt] = factor[dst_cursor : dst_cursor + cnt, 0]
+            recv_weights[0, cursor : cursor + cnt] = torch.linspace(0.05, 1.45, cnt)
+            recv_route[0, cursor : cursor + cnt] = perm_dst[dst_cursor : dst_cursor + cnt]
+            cursor += cnt + (e % 4) * 3 + 2
+            dst_cursor += cnt
+
+        i4_logical = {}
+        i4_packed = {}
+        i4_scales = {}
+        for number, width, columns in ((1, D, MOE_INTER), (3, D, MOE_INTER), (2, MOE_INTER, D)):
+            raw_w = torch.randint(-8, 8, (N_LOCAL_EXPERTS, columns, width), dtype=torch.int8, generator=gen)
+            packed_w = torch.stack([pack_projection_int4_zn(raw_w[e]) for e in range(N_LOCAL_EXPERTS)], dim=0)
+            expert_factors = torch.linspace(0.014, 0.030, N_LOCAL_EXPERTS).unsqueeze(1) / 7.0
+            sc = expert_factors.expand(N_LOCAL_EXPERTS, columns).contiguous()
+            i4_logical[f"w{number}"] = raw_w
+            i4_packed[f"w{number}"] = packed_w
+            i4_scales[f"scale{number}"] = sc
+
+        i4_specs = [
+            TensorSpec("recv_x", [VALIDATION_I4_CAP, D], torch.int8, init_value=recv_x),
+            TensorSpec("recv_mx_scale", [1, VALIDATION_I4_CAP], torch.float32, init_value=recv_mx_scale),
+            TensorSpec("recv_weights", [1, VALIDATION_I4_CAP], torch.float32, init_value=recv_weights),
+            TensorSpec("recv_expert_count", [N_LOCAL_EXPERTS, 2], torch.int32, init_value=recv_expert_count),
+            TensorSpec("recv_route", [1, VALIDATION_I4_CAP], torch.int32, init_value=recv_route),
+            TensorSpec("w1", list(i4_packed["w1"].shape), torch.int8, init_value=i4_packed["w1"]),
+            TensorSpec("scale1", [N_LOCAL_EXPERTS, MOE_INTER], torch.float32, init_value=i4_scales["scale1"]),
+            TensorSpec("w3", list(i4_packed["w3"].shape), torch.int8, init_value=i4_packed["w3"]),
+            TensorSpec("scale3", [N_LOCAL_EXPERTS, MOE_INTER], torch.float32, init_value=i4_scales["scale3"]),
+            TensorSpec("w2", list(i4_packed["w2"].shape), torch.int8, init_value=i4_packed["w2"]),
+            TensorSpec("scale2", [N_LOCAL_EXPERTS, D], torch.float32, init_value=i4_scales["scale2"]),
+            TensorSpec("output", [VALIDATION_I4_CAP, D], torch.bfloat16, init_value=-1.0),
+        ]
+        print(f"A3_ROUTED_EXPERT phase=grouped-24x-stream i4=True rows={total_live}", flush=True)
+        i4_result = run(
+            fn=l2_expert_routed_i4_grouped,
+            specs=i4_specs,
+            golden_fn=partial(golden_l2_expert_routed_i4_grouped, matrices=i4_logical),
             compare_fn={"output": ratio_allclose(atol=0.003, rtol=0.03, max_error_ratio=0.005)},
-            config={"backend_type": args.platform, "execution_mode": args.sim, "device_id": args.device},
+            config={"backend_type": args.platform, "execution_mode": False, "device_id": args.device},
             compile_only=args.compile_only,
         )
-        reports.append(dict(phase=phase, count=count, passed=result.passed,
-                            compile_only=args.compile_only, build=str(result.work_dir)))
+        reports.append(dict(phase="grouped-24x-stream", count=total_live, passed=i4_result.passed,
+                            compile_only=args.compile_only, build=str(i4_result.work_dir)))
         if args.report:
             args.report.write_text(json.dumps(reports, indent=2) + "\n")
-        if not result.passed:
-            raise SystemExit(result.error or 1)
+        if not i4_result.passed:
+            raise SystemExit(i4_result.error or 1)

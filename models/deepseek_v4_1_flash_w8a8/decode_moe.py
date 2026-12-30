@@ -12,7 +12,6 @@
 import argparse
 import ctypes
 import math
-import os
 import re
 import shutil
 import statistics
@@ -35,6 +34,8 @@ if __name__ == "__main__":
                         help="live token rows per DP group (default 8; e.g. 6/12/24/48 for TP1 DSpark BS16/32/64/128)")
     parser.add_argument("--fused", action=argparse.BooleanOptionalAction, default=True,
                         help="use the fused 1C2V EP16 MoE kernel (default: enabled for CI validation)")
+    parser.add_argument("--routed-dtype", choices=["I8", "I4"], default="I8",
+                        help="routed expert HBM weight dtype (I8 or packed INT4 I4)")
     parser.add_argument("--repeat-experts", action="store_true", help="check upper expert slots and varied scales")
     parser.add_argument("--wait", action="store_true", help="wait for an idle 16-device A3 host")
     mode = parser.add_mutually_exclusive_group()
@@ -59,8 +60,6 @@ if __name__ == "__main__":
         cfg_text = (args.runtime_dir / "next_levels/l2_decode_moe/kernel_config.py").read_text()
         if ("fuseddeepmoe_aic" in cfg_text) != args.fused:
             parser.error("The selected artifact and --fused must match")
-        if not args.fused and ("dispatch_pair" in cfg_text) != (args.rows == 2 * args.tp):
-            parser.error("The selected artifact row mode and --rows must match")
     if args.wait and devices != list(range(C.EP_SIZE)):
         parser.error("--wait requires the full physical device range 0-15")
     dp = C.EP_SIZE // args.tp
@@ -72,9 +71,22 @@ if __name__ == "__main__":
     if capacity is None:
         parser.error(f"no Decode capacity in {C.DECODE_CAPACITIES} covers --rows {args.rows}")
     req_slots = 8 if (args.tp == 4 and args.rows <= 8) else 1
-    C.configure(tp=args.tp, dp=dp, ep=C.EP_SIZE, decode_capacity=capacity, request_slots=req_slots, fused_moe=args.fused)
+    C.configure(
+        tp=args.tp, dp=dp, ep=C.EP_SIZE, decode_capacity=capacity, request_slots=req_slots,
+        fused_moe=args.fused, routed_weight_dtype=args.routed_dtype,
+    )
+    if args.runtime_dir and not args.fused:
+        pair_expected = (
+            args.rows == 2 * C.TP_SIZE
+            and not C.ROUTED_INT4
+            and (C.TP_SIZE == 1 or C.PACKED_ROUTED_WEIGHTS)
+        )
+        if ("dispatch_pair" in cfg_text) != pair_expected:
+            parser.error("The selected artifact row mode and --rows must match")
+        if ("w4a8_grouped" in cfg_text) != C.ROUTED_INT4:
+            parser.error("The selected artifact and --routed-dtype must match")
 
-from config import DECODE_CAPACITY, FUSED_MOE, ROUTE_T_DYN, SLAB_T_DYN, T_DYN
+from config import DECODE_CAPACITY, FUSED_MOE, ROUTE_T_DYN, ROUTED_INT4, SLAB_T_DYN, T_DYN
 from gate import gate_from_fp32
 from hc import hc_ffn_decode_mixes
 from rmsnorm import _decode_rms_norm_owner_tile
@@ -100,23 +112,30 @@ FDM_WORDS = _FDM_ROW_KIB * _FDM_WORDS_PER_KIB
 _FDM_ROWS_PER_MIB = 1024 // _FDM_ROW_KIB
 
 
-def _fdm_window_mib(max_rows: int) -> tuple[int, int, int]:
+def _fdm_window_mib(max_rows: int, *, routed_int4: bool = False) -> tuple[int, int, int]:
     """Return (data_mib, scratch_mib, total_mib) for the FusedDeepMoE window; must match kernels/fuseddeepmoe.cpp."""
     mib = 1024 * 1024
     align512 = lambda n: (n + 511) // 512 * 512
     ceil_mib = lambda n: (n + mib - 1) // mib
     data_mib = ceil_mib(2 * N_EXPERTS * max_rows * D * 2 + EP_SIZE * 512)
     count = max_rows * EP_SIZE * TOPK + max_rows
+    if routed_int4:
+        # Native W4A8 mad_s4 keeps 2-row (hi/lo) INT32 GEMM outputs disjoint from FP32 SwiGLU output.
+        swap_bytes = 2 * count * (2 * MOE_INTER) * 4 + count * (2 * MOE_INTER) * 4
+        gmm2_c_bytes = 2 * count * D * 4
+    else:
+        swap_bytes = count * D * 4
+        gmm2_c_bytes = count * D * 4
     gmm2_c_off = (
         512 * 1024
         + count * D
         + align512(count * 4)
-        + count * D * 4
+        + swap_bytes
         + 512 + N_LOCAL_EXPERTS * 72 * 32
         + align512(max_rows * TOPK * 4)
         + N_EXPERTS * 4
     )
-    scratch_mib = ceil_mib(gmm2_c_off + count * D * 4)
+    scratch_mib = ceil_mib(gmm2_c_off + gmm2_c_bytes)
     return data_mib, scratch_mib, data_mib + 2 + scratch_mib + 2
 
 
@@ -132,7 +151,7 @@ def validate_fused_rows(rows: int, tp: int = TP_SIZE, max_owned: int = 64) -> No
         )
 
 
-FDM_DATA_MIB, FDM_SCRATCH_MIB, FDM_TOTAL_MIB = _fdm_window_mib(FDM_MAX_OWNED)
+FDM_DATA_MIB, FDM_SCRATCH_MIB, FDM_TOTAL_MIB = _fdm_window_mib(FDM_MAX_OWNED, routed_int4=ROUTED_INT4)
 _FDM_STATE_ROW = FDM_DATA_MIB * _FDM_ROWS_PER_MIB
 META_ROWS, META_COLS = (FDM_TOTAL_MIB * _FDM_ROWS_PER_MIB, FDM_WORDS) if FUSED_MOE else (EP_SIZE, N_LOCAL_EXPERTS)
 
@@ -197,36 +216,13 @@ def _clear_fdm_workspace(window: pld.DistributedTensor):
                       [FDM_SOFT_SYNC_ROW, FDM_SOFT_SYNC_COL], window)
 
 
-_CANN_INCLUDE_SUBDIRS = (
-    "include",
-    "asc",
-    "asc/impl",
-    "asc/include",
-    "asc/include/basic_api",
-    "asc/include/adv_api",
-    "asc/include/utils",
-    "asc/include/c_api",
-    "asc/include/simt_api",
-    "asc/impl/basic_api",
-    "asc/impl/adv_api",
-    "asc/impl/utils",
-    "ascendc/include/highlevel_api",
-    "tikcpp/tikcfw",
-    "tikcpp/tikcfw/interface",
-    "tikcpp/tikcfw/impl",
-)
-
-
 def _fuseddeepmoe_kernel():
     """Bind kernels/fuseddeepmoe.cpp as a mixed 1C2V external kernel using standard CANN headers."""
+    from utils import cann_include_dirs
+
     kernel = Path(__file__).parent / "kernels" / "fuseddeepmoe.cpp"
-    cann = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/latest")).resolve()
-    bases = (cann / f"{os.uname().machine}-linux", cann)
-    includes = tuple(base / part for base in bases for part in _CANN_INCLUDE_SUBDIRS if (base / part).is_dir())
-    if not includes:
-        raise RuntimeError(f"No CANN devkit include directories found under ASCEND_HOME_PATH={cann}")
     return pl.jit.extern(core_type="mixed", aic_source=kernel, aiv_source=kernel,
-                         dual_aiv_dispatch=True, include_dirs=includes)
+                         dual_aiv_dispatch=True, include_dirs=cann_include_dirs())
 
 
 if FUSED_MOE:
@@ -369,8 +365,8 @@ def _fused_moe_sublayer(
         fuseddeepmoe(
             local_ffn_normed, route_ids, route_weights,             # slots 0..2  : x, compact ids, compact weights
             routed_w1, routed_w3, s13, routed_w2, routed_w2_scale,  # slots 3..7  : routed W1/W3/s13/W2/s2
-            shared_w13, ss13, shared_w2, shared_w2_scale,        # slots 8..11 : shared W13/ss13/W2/ss2
-            recv_meta, routed, shared, actual_rows, max_rows,    # slots 12..16: window, outs, scalars (+17 ctx)
+            shared_w13, ss13, shared_w2, shared_w2_scale,           # slots 8..11 : shared W13/ss13/W2/ss2
+            recv_meta, routed, shared, actual_rows, max_rows,       # slots 12..16: window, outs, scalars (+17 ctx)
         )
 
     release_workers = pl.min(EP_SIZE, pl.system.available_aiv_count())
@@ -704,6 +700,19 @@ def pack_routed(weight):
     return packed
 
 
+def pack_routed_i4(weight):
+    """Pack [E, L, N, K] signed INT4 weights into L0B Zn fractals + trailing FP32 bias."""
+    from quant import pack_projection_int4_zn
+
+    ranks, experts, n, k = weight.shape
+    rows = (n // 16) * (k // 64) * 2 + (n // 64)
+    packed = weight.new_empty(ranks, experts, rows, 256).share_memory_()
+    for rank in range(ranks):
+        for expert in range(experts):
+            packed[rank, expert] = pack_projection_int4_zn(weight[rank, expert])
+    return packed
+
+
 def build_specs(data, rounds=2):
     """Build Golden TensorSpecs and ScalarSpecs for l3_decode_moe."""
     import torch
@@ -713,6 +722,12 @@ def build_specs(data, rounds=2):
         return TensorSpec(name, shape, dtype, init_value=data.get(name), resident="stacked")
 
     def routed(name, k, n):
+        if C.ROUTED_WEIGHT_DTYPE == "I4":
+            return TensorSpec(
+                name, [E, L, n, k], torch.int8, init_value=data.get(name), resident="stacked",
+                pack_for_upload=lambda tensors: pack_routed_i4(tensors[name]),
+                upload_shape=[E, L, (n // 16) * (k // 64) * 2 + (n // 64), 256],
+            )
         if C.PACKED_ROUTED_WEIGHTS:
             return TensorSpec(
                 name, [E, L, n, k], torch.int8, init_value=data.get(name), resident="stacked",
