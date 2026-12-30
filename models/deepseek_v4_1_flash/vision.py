@@ -28,9 +28,10 @@ ALIGNED_ROWS = pl.dynamic("VISION_ALIGNED_ROWS")
 INPUT = pl.dynamic("VISION_INPUT")
 
 # tiling
-M_TILE = 16
-N_TILE = 64
-K_TILE = 64
+M_TILE = 128
+N_TILE = 128
+K_TILE = 128
+ROPE_TILE = 16
 ATTENTION_TILE = 64
 _QK_SCALE_32 = 32 ** -0.25
 _QK_SCALE_64 = 64 ** -0.25
@@ -50,6 +51,12 @@ class VisionConfig:
     language_dim: int = 5120
     downsample: int = 3
     rope_theta: float = 10000.0
+
+    @staticmethod
+    def attention_scratch_bytes(rows: int) -> int:
+        """FP32 score workspace for the 32 attention workers."""
+        padded = (rows + ATTENTION_TILE - 1) // ATTENTION_TILE * ATTENTION_TILE
+        return 4 * 32 * M_TILE * padded
 
     def __post_init__(self):
         values = (self.dim, self.layers, self.heads, self.intermediate,
@@ -80,13 +87,15 @@ def vision_rope(n_h, n_w, cfg=VisionConfig()):
     return angles.cos().contiguous(), angles.sin().contiguous()
 
 
+# Each projection needs its own JIT specialization because the input and output widths differ.
 @pl.jit.inline(auto_scope=False)
 def linear_inline(
     x: pl.Tensor,
     weight: pl.Tensor,
     bias: pl.Tensor,
     output: pl.Tensor,
-    has_bias: pl.Scalar[pl.INT32],
+    has_bias: pl.constexpr,
+    projection: pl.constexpr,
 ):
     rows = pl.tensor.dim(x, 0)
     width = pl.tensor.dim(x, 1)
@@ -102,11 +111,13 @@ def linear_inline(
             for k0 in pl.range(0, width, K_TILE):
                 nk = pl.min(K_TILE, width - k0)
                 a = pl.slice(x, [M_TILE, K_TILE], [r0, k0], valid_shape=[nr, nk])
-                a_fillpad = pl.fillpad(a, pad_value=pl.PadValue.zero)
-                a = pl.set_validshape(a_fillpad, M_TILE, K_TILE)
                 b = pl.slice(weight, [K_TILE, N_TILE], [k0, c0], valid_shape=[nk, nc])
-                b_fillpad = pl.fillpad(b, pad_value=pl.PadValue.zero)
-                b = pl.set_validshape(b_fillpad, K_TILE, N_TILE)
+                # Only padding on the reduction axis can affect valid output elements.
+                if weight.shape[0] % K_TILE != 0:
+                    a = pl.fillpad(a, pad_value=pl.PadValue.zero)
+                    b = pl.fillpad(b, pad_value=pl.PadValue.zero)
+                a = pl.set_validshape(a, M_TILE, K_TILE)
+                b = pl.set_validshape(b, K_TILE, N_TILE)
                 acc = pl.matmul_acc(acc, a, b, init_cond=(k0 == 0))
             if has_bias == 1:
                 bias_slice = pl.slice(bias, [N_TILE], [c0], valid_shape=[nc])
@@ -201,20 +212,26 @@ def vision_attention(
         qk_scale = _QK_SCALE_96
     else:
         qk_scale = _QK_SCALE_128
-    q = pl.create_tensor([output.shape[1] // (2 * cos.shape[1]), rows, 2 * cos.shape[1]], dtype=pl.BF16)
-    k = pl.create_tensor([output.shape[1] // (2 * cos.shape[1]), rows, 2 * cos.shape[1]], dtype=pl.BF16)
-    v = pl.create_tensor([output.shape[1] // (2 * cos.shape[1]), rows, 2 * cos.shape[1]], dtype=pl.BF16)
+    # Flatten (head, row) so the last RoPE tile can mask rows with 2D valid_shape.
+    q = pl.create_tensor([output.shape[1] // (2 * cos.shape[1]) * rows, 2 * cos.shape[1]], dtype=pl.BF16)
+    k = pl.create_tensor([output.shape[1] // (2 * cos.shape[1]) * rows, 2 * cos.shape[1]], dtype=pl.BF16)
+    v = pl.create_tensor([output.shape[1] // (2 * cos.shape[1]) * rows, 2 * cos.shape[1]], dtype=pl.BF16)
     for worker in pl.spmd(32, name_hint="vision_split_half_rope"):
-        for block in pl.range(worker, heads * rows, 32):
-            r = block // heads
+        for block in pl.range(worker, heads * ((rows + ROPE_TILE - 1) // ROPE_TILE), 32):
+            r = block // heads * ROPE_TILE
+            nr = pl.min(ROPE_TILE, rows - r)
             h = block % heads
-            c = cos[r:r + 1, :]
-            s = sin[r:r + 1, :]
+            c = pl.slice(cos, [ROPE_TILE, cos.shape[1]], [r, 0], valid_shape=[nr, cos.shape[1]])
+            s = pl.slice(sin, [ROPE_TILE, cos.shape[1]], [r, 0], valid_shape=[nr, cos.shape[1]])
             col0 = h * (2 * cos.shape[1])
-            qa = pl.cast(qkv[r:r + 1, col0:col0 + cos.shape[1]], pl.FP32)
-            qb = pl.cast(qkv[r:r + 1, col0 + cos.shape[1]:col0 + 2 * cos.shape[1]], pl.FP32)
-            ka = pl.cast(qkv[r:r + 1, width + col0:width + col0 + cos.shape[1]], pl.FP32)
-            kb = pl.cast(qkv[r:r + 1, width + col0 + cos.shape[1]:width + col0 + 2 * cos.shape[1]], pl.FP32)
+            qa_tile = pl.slice(qkv, [ROPE_TILE, cos.shape[1]], [r, col0], valid_shape=[nr, cos.shape[1]])
+            qa = pl.cast(qa_tile, pl.FP32)
+            qb_tile = pl.slice(qkv, [ROPE_TILE, cos.shape[1]], [r, col0 + cos.shape[1]], valid_shape=[nr, cos.shape[1]])
+            qb = pl.cast(qb_tile, pl.FP32)
+            ka_tile = pl.slice(qkv, [ROPE_TILE, cos.shape[1]], [r, width + col0], valid_shape=[nr, cos.shape[1]])
+            ka = pl.cast(ka_tile, pl.FP32)
+            kb_tile = pl.slice(qkv, [ROPE_TILE, cos.shape[1]], [r, width + col0 + cos.shape[1]], valid_shape=[nr, cos.shape[1]])
+            kb = pl.cast(kb_tile, pl.FP32)
             q_left_mul = pl.mul(qa, c)
             q_left_mul_1 = pl.mul(qb, s)
             q_left_sub = pl.sub(q_left_mul, q_left_mul_1)
@@ -231,12 +248,13 @@ def vision_attention(
             k_right_mul_1 = pl.mul(ka, s)
             k_right_add = pl.add(k_right_mul, k_right_mul_1)
             k_right = pl.cast(k_right_add, pl.BF16, mode='rint')
-            q[h:h + 1, r:r + 1, :cos.shape[1]] = pl.reshape(q_left, [1, 1, cos.shape[1]])
-            q[h:h + 1, r:r + 1, cos.shape[1]:] = pl.reshape(q_right, [1, 1, cos.shape[1]])
-            k[h:h + 1, r:r + 1, :cos.shape[1]] = pl.reshape(k_left, [1, 1, cos.shape[1]])
-            k[h:h + 1, r:r + 1, cos.shape[1]:] = pl.reshape(k_right, [1, 1, cos.shape[1]])
-            values_row = qkv[r:r + 1, 2 * width + col0:2 * width + col0 + 2 * cos.shape[1]]
-            v[h:h + 1, r:r + 1, :] = pl.reshape(values_row, [1, 1, 2 * cos.shape[1]])
+            dst = h * rows + r
+            q[dst:dst + ROPE_TILE, :cos.shape[1]] = pl.set_validshape(q_left, nr, cos.shape[1])
+            q[dst:dst + ROPE_TILE, cos.shape[1]:] = pl.set_validshape(q_right, nr, cos.shape[1])
+            k[dst:dst + ROPE_TILE, :cos.shape[1]] = pl.set_validshape(k_left, nr, cos.shape[1])
+            k[dst:dst + ROPE_TILE, cos.shape[1]:] = pl.set_validshape(k_right, nr, cos.shape[1])
+            values_row = pl.slice(qkv, [ROPE_TILE, 2 * cos.shape[1]], [r, 2 * width + col0], valid_shape=[nr, 2 * cos.shape[1]])
+            v[dst:dst + ROPE_TILE, :] = pl.set_validshape(values_row, nr, 2 * cos.shape[1])
     scratch_width = (rows + ATTENTION_TILE - 1) // ATTENTION_TILE * ATTENTION_TILE
     scratch = pl.create_tensor([32 * M_TILE, scratch_width], dtype=pl.FP32)
     for worker in pl.spmd(32, name_hint="vision_attention"):
@@ -245,8 +263,7 @@ def vision_attention(
             r0 = block % ((rows + M_TILE - 1) // M_TILE) * M_TILE
             nr = pl.min(M_TILE, rows - r0)
             scratch_row = worker * M_TILE
-            query_slice = pl.slice(q, [1, M_TILE, 2 * cos.shape[1]], [h, r0, 0], valid_shape=[1, nr, 2 * cos.shape[1]])
-            query = pl.reshape(query_slice, [M_TILE, 2 * cos.shape[1]])
+            query = pl.slice(q, [M_TILE, 2 * cos.shape[1]], [h * rows + r0, 0], valid_shape=[nr, 2 * cos.shape[1]])
             query_fillpad = pl.fillpad(query, pad_value=pl.PadValue.zero)
             query = pl.set_validshape(query_fillpad, M_TILE, 2 * cos.shape[1])
             query_cast = pl.cast(query, pl.FP32)
@@ -254,8 +271,7 @@ def vision_attention(
             maximum = pl.full([1, M_TILE], dtype=pl.FP32, value=-1e30)
             for t0 in pl.range(0, rows, ATTENTION_TILE):
                 nt = pl.min(ATTENTION_TILE, rows - t0)
-                key_slice = pl.slice(k, [1, ATTENTION_TILE, 2 * cos.shape[1]], [h, t0, 0], valid_shape=[1, nt, 2 * cos.shape[1]])
-                keys = pl.reshape(key_slice, [ATTENTION_TILE, 2 * cos.shape[1]])
+                keys = pl.slice(k, [ATTENTION_TILE, 2 * cos.shape[1]], [h * rows + t0, 0], valid_shape=[nt, 2 * cos.shape[1]])
                 keys_fillpad = pl.fillpad(keys, pad_value=pl.PadValue.zero)
                 keys = pl.set_validshape(keys_fillpad, ATTENTION_TILE, 2 * cos.shape[1])
                 keys_cast = pl.cast(keys, pl.FP32)
@@ -287,8 +303,7 @@ def vision_attention(
                 nt = pl.min(ATTENTION_TILE, rows - t0)
                 probability = scratch[scratch_row:scratch_row + M_TILE, t0:t0 + ATTENTION_TILE]
                 probability = pl.row_expand_mul(probability, inverse_column)
-                value_slice = pl.slice(v, [1, ATTENTION_TILE, 2 * cos.shape[1]], [h, t0, 0], valid_shape=[1, nt, 2 * cos.shape[1]])
-                values = pl.reshape(value_slice, [ATTENTION_TILE, 2 * cos.shape[1]])
+                values = pl.slice(v, [ATTENTION_TILE, 2 * cos.shape[1]], [h * rows + t0, 0], valid_shape=[nt, 2 * cos.shape[1]])
                 values_fillpad = pl.fillpad(values, pad_value=pl.PadValue.zero)
                 values = pl.set_validshape(values_fillpad, ATTENTION_TILE, 2 * cos.shape[1])
                 values = pl.cast(values, pl.FP32)
@@ -350,7 +365,7 @@ def vit(
     l = norm1_w.shape[0]
     rows = pl.tensor.dim(patches, 0)
     x = pl.create_tensor([rows, patch_w.shape[1]], dtype=pl.BF16)
-    linear_inline(patches, patch_w, patch_b, x, 1)
+    linear_inline(patches, patch_w, patch_b, x, 1, 0)
     next_x = pl.create_tensor([rows, patch_w.shape[1]], dtype=pl.BF16)
     for layer in pl.range(l):
         normalized = pl.create_tensor([rows, patch_w.shape[1]], dtype=pl.BF16)
@@ -362,7 +377,7 @@ def vit(
         wqkv = pl.reshape(wqkv_slice, [patch_w.shape[1], 3 * patch_w.shape[1]])
         bqkv_slice = qkv_b[layer:layer + 1, :]
         bqkv = pl.reshape(bqkv_slice, [3 * patch_w.shape[1]])
-        linear_inline(normalized, wqkv, bqkv, qkv, 1)
+        linear_inline(normalized, wqkv, bqkv, qkv, 1, 1)
         attn_out = pl.create_tensor([rows, patch_w.shape[1]], dtype=pl.BF16)
         vision_attention(qkv, cos, sin, attn_out)
         projected = pl.create_tensor([rows, patch_w.shape[1]], dtype=pl.BF16)
@@ -370,7 +385,7 @@ def vit(
         wo = pl.reshape(wo_slice, [patch_w.shape[1], patch_w.shape[1]])
         bo_slice = out_b[layer:layer + 1, :]
         bo = pl.reshape(bo_slice, [patch_w.shape[1]])
-        linear_inline(attn_out, wo, bo, projected, 1)
+        linear_inline(attn_out, wo, bo, projected, 1, 2)
         residual = pl.create_tensor([rows, patch_w.shape[1]], dtype=pl.BF16)
         add_inline(projected, x, residual)
         mlp_input = pl.create_tensor([rows, patch_w.shape[1]], dtype=pl.BF16)
@@ -380,13 +395,13 @@ def vit(
         gate_up = pl.create_tensor([rows, 2 * mlp2_w.shape[1]], dtype=pl.BF16)
         w1_slice = mlp1_w[layer:layer + 1, :, :]
         w1 = pl.reshape(w1_slice, [patch_w.shape[1], 2 * mlp2_w.shape[1]])
-        linear_inline(mlp_input, w1, patch_b, gate_up, 0)
+        linear_inline(mlp_input, w1, patch_b, gate_up, 0, 3)
         activated = pl.create_tensor([rows, mlp2_w.shape[1]], dtype=pl.BF16)
         vision_swiglu(gate_up, activated)
         mlp_output = pl.create_tensor([rows, patch_w.shape[1]], dtype=pl.BF16)
         w2_slice = mlp2_w[layer:layer + 1, :, :]
         w2 = pl.reshape(w2_slice, [mlp2_w.shape[1], patch_w.shape[1]])
-        linear_inline(activated, w2, patch_b, mlp_output, 0)
+        linear_inline(activated, w2, patch_b, mlp_output, 0, 4)
         add_inline(mlp_output, residual, next_x)
         x = next_x
     vision_norm(x, norm_w, features)
@@ -452,7 +467,7 @@ def aligner(
             unshuffled = pl.store(unshuffled_set_validshape, [row * d + c0, 0], unshuffled)
     hidden = pl.create_tensor([total, w2.shape[0]], dtype=pl.BF16)
     unshuffled_rows = pl.reshape(unshuffled, [total, w1.shape[0]])
-    linear_inline(unshuffled_rows, w1, b1, hidden, 1)
+    linear_inline(unshuffled_rows, w1, b1, hidden, 1, 5)
     activated = pl.create_tensor([total, w2.shape[0]], dtype=pl.BF16)
     for worker in pl.spmd(32, name_hint="vision_gelu"):
         for block in pl.range(worker, (total + 7) // 8, 32):
@@ -493,7 +508,7 @@ def aligner(
                 activated_set_validshape = pl.set_validshape(activated_cast, nt, nc)
                 activated = pl.store(activated_set_validshape, [t0, c0], activated)
     destination = pl.reshape(embeddings, [total, w2.shape[0]])
-    linear_inline(activated, w2, b2, destination, 1)
+    linear_inline(activated, w2, b2, destination, 1, 6)
     return embeddings
 
 
@@ -533,6 +548,8 @@ def l2_vision(
     sin.bind_dynamic(0, ROWS)
     features.bind_dynamic(0, ROWS)
     embeddings.bind_dynamic(0, ALIGNED_ROWS)
+    # Equal patch counts can have different spatial layouts and aligner tails.
+    pl.system.set_outer_calendar_hash(pl.cast(n_h, pl.INT64) * 2147483647 + n_w)
     vit(
         patches, patch_w, patch_b,
         norm1_w, qkv_w, qkv_b, out_w, out_b,

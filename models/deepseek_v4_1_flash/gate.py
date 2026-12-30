@@ -1348,6 +1348,19 @@ def _route_logical(
 
 
 @pl.jit.inline(auto_scope=False)
+def prefill_layer_bias(
+    correction_bias: pl.Tensor, weight_layer: pl.Scalar[pl.INDEX], stage: pl.Scalar[pl.INDEX],
+    stage_size: pl.constexpr, balanced: pl.constexpr,
+):
+    bias_offset = weight_layer * stage_size
+    if balanced:
+        # The fixture packs bias in each stage's CP-local token order.
+        bias_offset = (2 * weight_layer + stage) * stage_size
+    layer_bias = pl.slice(correction_bias, [stage_size], [bias_offset])
+    return layer_bias
+
+
+@pl.jit.inline(auto_scope=False)
 def mega_gate(
     xg_buf: pl.Tensor,
     gate_w: pl.Tensor,
@@ -1776,11 +1789,12 @@ def _golden_active_routes(tensors, *, topk=None):
 
 def _route_specs(
     num_tokens, capacity, experts, topk, *, token_bias, score_extremes=False, short_bias=False, output_width=None,
+    bias_layers=1,
 ):
     from golden import ScalarSpec, TensorSpec
 
     width = topk if output_width is None else output_width
-    bias_rows = capacity if token_bias else 1
+    bias_rows = capacity * bias_layers if token_bias else 1
     if short_bias:
         bias_rows = num_tokens // 2 + 1
 
@@ -1831,6 +1845,46 @@ def _route_specs(
         TensorSpec("indices", [capacity, width], torch.int32, init_value=-1),
         TensorSpec("weights", [capacity, width], torch.float32, init_value=-1.0),
     ]
+
+
+def _check_vision_routes(run_config, compile_only=False):
+    """Check the forward bias slice before zero routed weights can hide a wrong expert."""
+    from golden import run
+
+    rows = 16
+    experts = _PREFILL_VALIDATION_EXPERTS
+
+    @pl.jit
+    def vision_routes(
+        x_normed: pl.Tensor[[rows, D], pl.BF16],
+        gate_w: pl.Tensor[[experts, D], pl.BF16],
+        gate_bias: pl.Tensor[[2 * rows * experts], pl.FP32],
+        num_tokens: pl.Scalar[pl.INT32],
+        indices: pl.InOut[pl.Tensor[[rows, TOPK], pl.INT32]],
+        weights: pl.InOut[pl.Tensor[[rows, TOPK], pl.FP32]],
+    ):
+        pl.system.set_outer_calendar_hash(pl.cast(num_tokens, pl.INT64))
+        bias = prefill_layer_bias(gate_bias, 1, 0, rows * experts, False)
+        mega_gate(x_normed, gate_w, bias, num_tokens, indices, weights, experts, TOPK, rows, True, rows)
+        return indices, weights
+
+    def golden_vision_routes(tensors):
+        # Each row in both layers selects a disjoint set of experts.
+        _golden_active_routes({**tensors, "gate_bias": tensors["gate_bias"].chunk(2)[1]})
+
+    result = run(
+        a5_default_runtime="host_build_graph",
+        fn=vision_routes,
+        specs=_route_specs(rows, rows, experts, TOPK, token_bias=True, bias_layers=2),
+        golden_fn=golden_vision_routes,
+        compile_only=compile_only,
+        config=run_config,
+        rtol=1e-3,
+        atol=1e-3,
+        compare_fn={"indices": gate_indices_compare(exact=True), "weights": _route_weights_compare},
+    )
+    if not result.passed:
+        raise SystemExit(result.error or 1)
 
 
 # The equivalent EP64 draft has two logical experts per rank and one extra slot.
@@ -2296,6 +2350,7 @@ if __name__ == "__main__":
                 raise SystemExit(result.error or 1)
             eplb_runtime = str(result.work_dir)
 
+        _check_vision_routes(run_config, args.compile_only)
         prefill_counts = [280] if args.compile_only else [280, 512, 513, PREFILL_MAX_TOKENS - 1, PREFILL_MAX_TOKENS]
         prefill_cases = [(PREFILL_MAX_TOKENS, active, "per-token") for active in prefill_counts]
         if not args.compile_only:
