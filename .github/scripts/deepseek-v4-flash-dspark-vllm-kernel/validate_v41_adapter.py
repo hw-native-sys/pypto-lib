@@ -566,8 +566,15 @@ def test_prefill_hands_off_one_sample_and_reserves_dummy_drafts(scheduler_worker
     assert worker.execute_model(batch) is None
     with pytest.raises(RuntimeError, match="retired sampler"):
         worker.finish_v41()
-    assert worker.sample_tokens(None).sampled_token_ids == [[18, 19, 20, 21]]
-    assert worker.phases == [1, 2, ("r", 17)]
+    ids = worker.sample_tokens(None).sampled_token_ids[0]
+    assert ids == [18, 19, 20, 21][:reserved + 1]
+    while len(ids) < 4:
+        worker.execute_model(batch)
+        chunk = worker.sample_tokens(None).sampled_token_ids[0]
+        assert 0 < len(chunk) <= reserved + 1
+        ids.extend(chunk)
+    assert ids == [18, 19, 20, 21]
+    assert worker.phases == [1, 2, ("r", 17)] + [0] * (3 // (reserved + 1))
     assert worker.finish_v41() == "retired"
     assert not worker.active and worker.request is None
 
@@ -866,3 +873,50 @@ def test_scheduler_reserves_selected_width(scheduler_worker, monkeypatch, width)
     assert worker.execute_model(batch) is None
     assert worker.sample_tokens(None).sampled_token_ids == [list(range(width + 1))]
     assert worker.finish_v41() == "retired"
+
+
+def test_async_context_limit_preserves_surplus_without_extra_replay(scheduler_worker):
+    worker = scheduler_worker
+    batch = _batch()
+    req = batch.scheduled_new_reqs[0]
+    req.prompt_token_ids = [5] * 192
+    batch.num_scheduled_tokens["r"] = 192
+    worker.fused.limit = req.sampling_params.max_tokens = 64
+    worker.execute_model(batch)
+    ids = worker.sample_tokens(None).sampled_token_ids[0]
+    batch.scheduled_new_reqs.clear()
+    counts = iter([2] + [4] * 14 + [1, 2, 1] + [1])
+    tokens = iter(range(18, 81))
+    worker.fused.step = lambda: [next(tokens) for _ in range(next(counts))]
+    # With one pending async sample the scheduler reserves only the anchor
+    # on step 17. The second accepted ID must survive until the next call.
+    for step in range(1, 21):
+        budget = 4 if step <= 16 else 1
+        batch.num_scheduled_tokens["r"] = budget
+        batch.scheduled_spec_decode_tokens["r"] = [-1] * (budget - 1)
+        worker.execute_model(batch)
+        chunk = worker.sample_tokens(None).sampled_token_ids[0]
+        assert 0 < len(chunk) <= budget
+        ids.extend(chunk)
+        if len(ids) == 64:
+            break
+    assert ids == list(range(17, 81))
+    assert worker.phases.count(2) == 19
+    assert worker.phases.count(0) == 1
+    assert worker.finish_v41() == "retired"
+
+
+def test_partial_async_result_drains_before_next_graph(scheduler_worker):
+    from concurrent.futures import Future
+
+    worker = scheduler_worker
+    result = Future()
+    result.set_result((18, 19, 20, 21))
+    calls = []
+    worker._step = lambda: calls.append(1) or result
+    assert worker._deliver(1).result() == (18,)
+    assert worker._deliver(2).result() == (19, 20)
+    assert worker._deliver(4).result() == (21,)
+    assert calls == [1]
+    assert worker._deliver(4) is result
+    assert calls == [1, 1]

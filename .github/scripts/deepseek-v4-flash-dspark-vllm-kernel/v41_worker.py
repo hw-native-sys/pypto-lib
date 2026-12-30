@@ -9,6 +9,8 @@
 
 """vLLM Ascend owns prefill and the first sample. PyPTO owns the full DSpark step."""
 
+from concurrent.futures import Future
+
 import torch
 import torch.distributed as dist
 from v41_rank import DecodeRank
@@ -44,6 +46,7 @@ class V41Worker(NPUWorker):
         if self.active or self.pending is not None:
             raise RuntimeError("Finish the previous request before starting a new one")
         self.fused.start(limit)
+        self.surplus = []
         self.request = self.request_id = self.anchor = None
         self.active = True
 
@@ -101,6 +104,24 @@ class V41Worker(NPUWorker):
                 self.fused.handoff(self, self.request, self.anchor)
             return self.fused.step()
 
+    def _deliver(self, budget):
+        if self.surplus:
+            ids = self.surplus
+        else:
+            result = self._step()
+            if budget == ROWS:
+                return result
+            # Only a partial reservation needs the result before the next
+            # phase decision. Preserve the async worker's Future interface.
+            self.async_delivery = isinstance(result, Future)
+            ids = result.result() if self.async_delivery else result
+        self.surplus = ids[budget:]
+        if self.async_delivery:
+            ready = Future()
+            ready.set_result(ids[:budget])
+            return ready
+        return ids[:budget]
+
     def _output(self, result):
         return ModelRunnerOutput(req_ids=[self.request_id], sampled_token_ids=[result], pooler_output=[])
 
@@ -117,11 +138,14 @@ class V41Worker(NPUWorker):
         except Exception:
             self._phase(_REJECT)
             raise
-        self._phase(phase)
+        # A prior graph already advanced the recurrent state for buffered IDs.
+        # Keep the peers in the phase broadcast but skip the entire EP replay.
+        self._phase(_IDLE if self.surplus else phase)
         if phase == _PREFILL:
             self.pending = self._native_sample(super().execute_model(scheduler_output))
         else:
-            self.pending = self._output(self._step())
+            budget = scheduler_output.num_scheduled_tokens[self.request_id]
+            self.pending = self._output(self._deliver(budget))
         # The scheduler calls sample_tokens separately even if execute_model
         # already produced an output. Keep exactly one output per invocation.
         return None
