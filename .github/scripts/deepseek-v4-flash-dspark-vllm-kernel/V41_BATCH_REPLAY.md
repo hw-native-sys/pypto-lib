@@ -16,7 +16,8 @@ module does not register a worker or change the default executor.
   Use fixed greedy decoding with EOS ignored, no early stop, logprobs,
   grammar, KV transfer or dynamic batch changes. Limit the interval to
   complete steps that all ranks can schedule. End it before a change
-  of pages, requests or speculative width.
+  of pages, requests or graph shape. A predeclared first step can have
+  rows without proposals, as described below.
 - The captured graph must update its own inputs, proposals, positions and
   KV state on device. Only the placeholder width goes back to vLLM for
   drafts. A replay that needs a fresh host token cannot use this path.
@@ -25,7 +26,7 @@ module does not register a worker or change the default executor.
   `replay()` method before launching the graph.
 - Keep the graph and tensors alive. The output mapping holds contiguous
   NPU int32 tensors `accepted_counts[B]`, `active_widths[B]` and
-  `accepted_ids[B, W]`. Each request reserves W tokens, including
+  `accepted_ids[B, W]`. By default each request reserves W tokens, including
   W - 1 proposals. For BS5 and DSpark5, B is 5 and W is 6.
 - Set `stop_before` to an exclusive output bound safe for every request.
   Include the first token. For a 128-token output cap and 128 writable KV
@@ -62,6 +63,59 @@ uncollected placeholders. If any request could reach the exclusive bound,
 all ranks stop submitting. For example, one delivered token and width four
 allow one replay before a bound of nine. The second reservation would
 reach nine, so the caller collects the first result without scheduling again.
+
+## First replay after refill
+
+Finish prefill, bind the new request and its KV pages, and retire the old
+generation before opening a new window. All rows must already be cached
+requests. To start four existing rows with five drafts each and one new
+row without drafts, pass their logical widths in request order.
+
+```python
+window = PipelinedWorker(
+    graph, values, request_ids,
+    stop_before=124, group=cpu_group,
+    first_widths=(6, 6, 6, 6, 1),
+)
+# During coordinated setup, if the async scheduler has not already
+# installed these placeholder lengths, do so before the first schedule.
+engine_core.scheduler.update_draft_token_ids(window.take_draft_token_ids())
+```
+
+Use the same `run_replay_window` entry point after setup succeeds on all
+ranks. Async V1 does not pull the initial placeholders in post_step.
+Keep the next draft count fixed at five. The first V1
+schedule must reserve 25 positions. Omit the fifth ID from
+`scheduled_spec_decode_tokens`. Subsequent schedules reserve all 30
+positions. The worker checks these reservations without modifying the
+scheduler. The graph owner supplies the matching controls on the replay
+stream, masks inactive lanes and leaves the physical B × W collective
+shape unchanged. Every rank participates in both CPU votes. The next
+schedule, admission vote and replay can then precede the first event wait.
+Retirement checks `active_widths` against the plan for the submitted step.
+
+### Optional device-enforced output budgets
+
+Pass `device_remaining=(8, 32, 32, 32, 32)` only if **both** conditions hold.
+
+- The scheduler permits full reservations and the KV allocation covers
+  all speculative reads and writes. The independent `stop_before` bound
+  still applies at full width, including outstanding placeholders.
+- The graph tracks each row's remaining output tokens on device. It clips
+  accepted tokens and the corresponding state updates before the next
+  replay can read them. The host verifies cumulative counts at retirement
+  and aborts on overflow. This check cannot prevent a device overrun.
+
+This option caps the window at two submissions. Zero remaining tokens on
+any row skip the window. The second submission requires each initial
+balance to exceed its first width. With eight left, accepting six leaves
+room for at most two more, even when the next verification width is six.
+With six left, all ranks drain after the first step. An exhausted row
+must go through the tail owner before another window. If either guarantee
+is unavailable, omit this option and keep the actual output limit in
+`stop_before`. A short budget then prevents a second full reservation.
+
+## Drain and recovery
 
 The V1 queue collects the oldest future after the second submission. Each
 slot owns pinned host buffers and one event. When the window ends, the
@@ -103,6 +157,7 @@ python -m torch.distributed.run --standalone --nproc-per-node 2 validate_v41_que
 
 The queue tests use V1 EngineCore queue logic, UniProcExecutor, real output
 classes and scheduler placeholder accounting. They supply synthetic schedules
-and simulate NPU commands. They cover B8/W4 and B5/W6, rank disagreement,
-ordered delivery, one-sided failures and the tail handoff. A device trace
-is still required to measure overlap.
+and simulate NPU commands. They cover B8/W4 and B5/W6, a mixed first step,
+collective drain on a short peer budget, ordered delivery, one-sided
+failures and the tail handoff. A device trace is still required to
+measure overlap.

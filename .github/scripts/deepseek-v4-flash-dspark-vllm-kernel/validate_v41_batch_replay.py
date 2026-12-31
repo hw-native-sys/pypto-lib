@@ -17,6 +17,7 @@ from unittest.mock import Mock, patch
 import torch
 
 _EMPTY = torch.empty
+REFILL_WIDTHS = (6, 6, 6, 6, 1)
 
 if __name__ == "__main__":
     # The standalone delayed-copy checks need only PyTorch.
@@ -139,9 +140,17 @@ class ReplayFixture(unittest.TestCase):
             scheduled_spec_decode_tokens=dict.fromkeys(self.ids, [-1] * (width - 1)),
         )
 
-    def open(self, stop_before=128, group=None):
+    def set_reservations(self, batch, widths):
+        batch.total_num_scheduled_tokens = sum(widths)
+        batch.num_scheduled_tokens = dict(zip(self.ids, widths, strict=True))
+        batch.scheduled_spec_decode_tokens = {
+            rid: [-1] * (w - 1) for rid, w in zip(self.ids, widths, strict=True) if w > 1
+        }
+
+    def open(self, stop_before=128, group=None, *, first_widths=None, device_remaining=None):
         self.graph = Mock()
         self.graph.replay.side_effect = self.enqueue_step
+        self.first_widths = tuple(first_widths) if first_widths is not None else (self.width,) * len(self.ids)
         with patch.object(torch, "empty", side_effect=self.pinned):
             return replay.PipelinedWorker(
                 self.graph,
@@ -149,6 +158,8 @@ class ReplayFixture(unittest.TestCase):
                 self.ids,
                 stop_before=stop_before,
                 group=object() if group is None else group,
+                first_widths=first_widths,
+                device_remaining=device_remaining,
             )
 
     def pinned(self, shape, **kwargs):
@@ -161,8 +172,9 @@ class ReplayFixture(unittest.TestCase):
 
     def compute(self, step):
         for index in range(len(self.ids)):
-            self.values["active_widths"].data[index] = self.width
-            self.values["accepted_counts"].data[index] = 1 + (step + index) % self.width
+            width = self.first_widths[index] if step == 0 else self.width
+            self.values["active_widths"].data[index] = width
+            self.values["accepted_counts"].data[index] = 1 + (step + index) % width
             self.values["accepted_ids"].data[index] = torch.arange(self.width) + 100 * step + 10 * index
 
     def submit(self, worker):
@@ -193,6 +205,117 @@ class BatchReplayTests(ReplayFixture):
         worker.close()
         self.assertEqual(self.stream.trace.count("wait"), 3)
         self.assertNotIn("drain", self.stream.trace)
+
+    def test_refill_votes_and_enqueues_full_step_before_first_wait(self):
+        widths = list(REFILL_WIDTHS)
+        worker = self.open(first_widths=widths)
+        widths[-1] = 6  # The caller can reuse its plan storage.
+        self.assertEqual(worker.take_draft_token_ids()[1][-1], [])
+        self.set_reservations(self.batch, REFILL_WIDTHS)
+        first = self.submit(worker)
+        self.assertEqual(worker.take_draft_token_ids()[1][-1], [-1] * 5)
+        self.set_reservations(self.batch, (6,) * 5)
+        self.batch.scheduled_cached_reqs.num_output_tokens = [7, 7, 7, 7, 2]
+        second = self.submit(worker)
+        self.assertEqual(replay.dist.all_reduce.call_count, 2)
+        self.assertEqual(self.stream.trace, ["replay", "record", "replay", "record"])
+        self.assertEqual(first.get_output().sampled_token_ids[-1], [40])
+        self.assertEqual(second.get_output().sampled_token_ids[-1], list(range(140, 146)))
+        worker.close()
+
+    def test_mixed_reservations_only_allowed_on_declared_first_step(self):
+        for change in ("default", "extra_draft", "wrong_total", "repeat"):
+            with self.subTest(change=change):
+                self.set_batch(5, 6)
+                self.set_reservations(self.batch, REFILL_WIDTHS)
+                worker = self.open(first_widths=None if change == "default" else REFILL_WIDTHS)
+                if change == "extra_draft":
+                    self.batch.scheduled_spec_decode_tokens["req4"] = [-1]
+                elif change == "wrong_total":
+                    self.batch.total_num_scheduled_tokens = 30
+                elif change == "repeat":
+                    self.submit(worker)
+                with self.assertRaisesRegex(ValueError, "same requests"):
+                    self.submit(worker)
+                self.assertEqual(int(replay.dist.all_reduce.call_args.args[0][0]), 0)
+                self.assertEqual(self.graph.replay.call_count, int(change == "repeat"))
+                worker.close(abort=True)
+
+    def test_mixed_output_checks_issued_width_during_retirement(self):
+        self.set_reservations(self.batch, REFILL_WIDTHS)
+        worker = self.open(first_widths=REFILL_WIDTHS)
+        first = self.submit(worker)
+        self.set_reservations(self.batch, (6,) * 5)
+        self.submit(worker)
+        self.first_widths = (6,) * 5  # Simulate graph controls overwritten before execution.
+        with self.assertRaisesRegex(ValueError, "width"):
+            first.get_output()
+        worker.close(abort=True)
+
+    def test_invalid_widths_and_device_budgets(self):
+        for widths in [(6,), (6, 6, 6, 6, 2), (True,) * 5, (0,) * 5, (7,) * 5]:
+            with self.assertRaisesRegex(ValueError, "first_widths"):
+                self.open(first_widths=widths)
+        for remaining in [(8,), (-1,) * 5, (False,) * 5, (1.5,) * 5]:
+            with self.assertRaisesRegex(ValueError, "device_remaining"):
+                self.open(device_remaining=remaining)
+
+    def scheduler(self, placeholders):
+        return NS(
+            running=[
+                NS(request_id=rid, num_output_tokens=1, num_output_placeholders=n)
+                for rid, n in zip(self.ids, placeholders, strict=True)
+            ]
+        )
+
+    def test_device_budget_checks_actual_total_and_caps_window_at_two(self):
+        original = self.compute
+        for accepted, valid in [((6, 2), True), ((2, 6), True), ((6, 3), False)]:
+            with self.subTest(accepted=accepted):
+                worker = self.open(first_widths=REFILL_WIDTHS, device_remaining=(8, 32, 32, 32, 32))
+
+                def compute(step):
+                    original(step)
+                    self.values["accepted_counts"].data[0] = accepted[step]
+
+                with patch.object(self, "compute", side_effect=compute):
+                    self.set_reservations(self.batch, REFILL_WIDTHS)
+                    self.assertTrue(worker.can_schedule(self.scheduler((0,) * 5), 10))
+                    first = self.submit(worker)
+                    self.set_reservations(self.batch, (6,) * 5)
+                    self.assertTrue(worker.can_schedule(self.scheduler(REFILL_WIDTHS), 10))
+                    second = self.submit(worker)
+                    self.assertEqual(len(first.get_output().sampled_token_ids[0]), accepted[0])
+                    if valid:
+                        self.assertEqual(len(second.get_output().sampled_token_ids[0]), accepted[1])
+                        self.assertFalse(worker.can_schedule(self.scheduler((0,) * 5), 10))
+                        with self.assertRaisesRegex(ValueError, "boundary"):
+                            self.submit(worker)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "remaining budget"):
+                            second.get_output()
+                self.assertEqual(self.graph.replay.call_count, 2)
+                worker.close(abort=True)
+
+    def test_device_budget_drains_and_never_weakens_physical_boundary(self):
+        for old, fresh, bound in [(0, 32, 128), (6, 32, 128), (8, 1, 128), (8, 32, 13)]:
+            with self.subTest(old=old, fresh=fresh, bound=bound):
+                self.set_batch(5, 6)
+                worker = self.open(
+                    stop_before=bound, first_widths=REFILL_WIDTHS, device_remaining=(old, 32, 32, 32, fresh)
+                )
+                self.set_reservations(self.batch, REFILL_WIDTHS)
+                pending = (0,) * 5
+                if old:
+                    self.submit(worker)
+                    pending = REFILL_WIDTHS
+                    self.set_reservations(self.batch, (6,) * 5)
+                    self.batch.scheduled_cached_reqs.num_output_tokens = [7, 7, 7, 7, 2]
+                self.assertFalse(worker.can_schedule(self.scheduler(pending), 10))
+                with self.assertRaisesRegex(ValueError, "boundary"):
+                    self.submit(worker)
+                self.assertEqual(self.graph.replay.call_count, int(bool(old)))
+                worker.close(abort=True)
 
     def test_single_step_and_other_graph_widths(self):
         for size, width in [(1, 2), (8, 4)]:

@@ -53,10 +53,16 @@ class PipelinedWorker:
     The owner keeps the graph, input addresses and KV pages fixed. All ranks
     enter execute_model in the same order on a dedicated CPU process group.
     Each instance owns one batch generation and cannot be reopened.
+
+    first_widths identifies already-bound rows without drafts on step zero.
+    Pass device_remaining only when the scheduler authorizes both reservations
+    and the graph itself clips token and state updates to each row's budget.
     """
 
     @torch.inference_mode(False)
-    def __init__(self, graph, values, request_ids, *, stop_before, group):
+    def __init__(
+        self, graph, values, request_ids, *, stop_before, group, first_widths=None, device_remaining=None
+    ):
         self.ids = tuple(request_ids)
         batch = len(self.ids)
         if (
@@ -74,6 +80,26 @@ class PipelinedWorker:
         self.width = self.sources[2].size(-1)
         if self.device.type != "npu" or self.width < 2:
             raise ValueError("Expected an NPU DSpark graph with at least one draft token")
+        self._full_widths = (self.width,) * batch
+        self._first_widths = self._full_widths if first_widths is None else tuple(first_widths)
+        if len(self._first_widths) != batch or any(
+            type(w) is not int or w not in (1, self.width) for w in self._first_widths
+        ):
+            raise ValueError("Expected first_widths of 1 or the graph width for each request")
+        self._remaining = None
+        self._device_steps = None
+        if device_remaining is not None:
+            self._remaining = tuple(device_remaining)
+            if len(self._remaining) != batch or any(type(n) is not int or n < 0 for n in self._remaining):
+                raise ValueError("Expected nonnegative integer device_remaining for each request")
+            # Reserve the worst case before any results are available. Only
+            # the last replay in this two-step window may exhaust a row.
+            if not all(self._remaining):
+                self._device_steps = 0
+            elif all(n > w for n, w in zip(self._remaining, self._first_widths, strict=True)):
+                self._device_steps = 2
+            else:
+                self._device_steps = 1
         self.shapes = ((batch,), (batch,), (batch, self.width))
         self.addresses = tuple(t.data_ptr() for t in self.sources)
         self.owner = threading.get_ident()
@@ -126,6 +152,18 @@ class PipelinedWorker:
             ):
                 raise ValueError(f"Invalid or rebound captured output {name}")
 
+    def _widths(self, step):
+        return self._first_widths if step == 0 else self._full_widths
+
+    def _fits(self, counts):
+        # The physical KV / scheduler bound still needs full-width space.
+        # V1 already counts placeholders for any prior uncollected step.
+        return (
+            (self._device_steps is None or self.issued < self._device_steps)
+            and len(counts) == len(self.ids)
+            and all(0 <= n and n + self.width < self.stop_before for n in counts)
+        )
+
     def can_schedule(self, scheduler, max_steps):
         """Agree on the boundary before V1 reserves another batch of placeholders."""
         error = None
@@ -135,7 +173,7 @@ class PipelinedWorker:
             if tuple(req.request_id for req in scheduler.running) != self.ids:
                 raise RuntimeError("Replay request order changed before scheduling")
             counts = [req.num_output_tokens + req.num_output_placeholders for req in scheduler.running]
-            decision = self.issued < max_steps and max(counts) + self.width < self.stop_before
+            decision = self.issued < max_steps and self._fits(counts)
         except BaseException as exc:
             error = exc
         return self._agree(decision, error)
@@ -157,11 +195,12 @@ class PipelinedWorker:
             raise RuntimeError("Replay window closed, sample pending or both slots in use")
         self._check_outputs()
         cached = batch.scheduled_cached_reqs
+        reservations = dict(zip(self.ids, self._widths(self.issued), strict=True))
         if (
             batch.preempted_req_ids
             or batch.finished_req_ids
             or batch.scheduled_new_reqs
-            or batch.total_num_scheduled_tokens != len(self.ids) * self.width
+            or batch.total_num_scheduled_tokens != sum(reservations.values())
             or batch.scheduled_encoder_inputs
             or batch.has_structured_output_requests
             or batch.kv_connector_metadata is not None
@@ -174,13 +213,12 @@ class PipelinedWorker:
             or cached.new_token_ids
             or len(cached.new_block_ids) != len(self.ids)
             or any(cached.new_block_ids)
-            or batch.num_scheduled_tokens != dict.fromkeys(self.ids, self.width)
-            or batch.scheduled_spec_decode_tokens != dict.fromkeys(self.ids, [-1] * (self.width - 1))
+            or batch.num_scheduled_tokens != reservations
+            or batch.scheduled_spec_decode_tokens
+            != {rid: [-1] * (w - 1) for rid, w in reservations.items() if w > 1}
         ):
-            raise ValueError("Expected the same requests, KV pages and full draft reservations")
-        # V1 counts already include placeholders for any prior uncollected step.
-        counts = cached.num_output_tokens
-        if len(counts) != len(self.ids) or any(n < 0 or n + self.width >= self.stop_before for n in counts):
+            raise ValueError("Expected the same requests, KV pages and planned draft reservations")
+        if not self._fits(cached.num_output_tokens):
             raise ValueError("Replay might reach the stop or KV boundary")
 
     def _vote_admission(self, error):
@@ -227,7 +265,7 @@ class PipelinedWorker:
         if self.closed or self.failed:
             raise RuntimeError("No active replay window")
         # The proposals stay on device. vLLM only needs the number of placeholders.
-        return DraftTokenIds(list(self.ids), [[-1] * (self.width - 1) for _ in self.ids])
+        return DraftTokenIds(list(self.ids), [[-1] * (w - 1) for w in self._widths(self.issued)])
 
     def _retire(self, step):
         self._check_device()
@@ -238,13 +276,18 @@ class PipelinedWorker:
         slot.ready.synchronize()
         counts, widths, tokens = (t.tolist() for t in slot.host)
         rows = []
-        for count, width, ids in zip(counts, widths, tokens, strict=True):
-            if width != self.width or not 1 <= count <= width:
+        for count, width, ids, expected in zip(counts, widths, tokens, self._widths(step), strict=True):
+            if width != expected or not 1 <= count <= width:
                 raise ValueError("Invalid DSpark width or acceptance count")
             row = ids[:count]
             if any(token < 0 or token >= _VOCAB_SIZE for token in row):
                 raise ValueError("Invalid DSpark token")
             rows.append(row)
+        if self._remaining is not None:
+            remaining = tuple(n - count for n, count in zip(self._remaining, counts, strict=True))
+            if any(n < 0 for n in remaining):
+                raise ValueError("Device accepted more tokens than the remaining budget")
+            self._remaining = remaining
         output = ModelRunnerOutput(req_ids=list(self.ids), sampled_token_ids=rows, pooler_output=[])
         self.retired += 1
         self.failed = False
