@@ -7,12 +7,19 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-
-"""Keep the original #2208 compilation command working after the V4.1 move."""
+"""Forward legacy compilation imports and CLI calls to the V4.1 recipe."""
 
 import runpy
 from pathlib import Path
 
+_recipe = Path(__file__).resolve().parents[1] / "deepseek-v4-1-flash-dspark-vllm-kernel"
+_impl = runpy.run_path(str(_recipe / "prepare_v41.py"))
+MODEL_DIR = _impl["MODEL_DIR"]
+LAYOUTS = _impl["LAYOUTS"]
+specialize = _impl["specialize"]
+check_layout = _impl["check_layout"]
+compile_kernel = _impl["compile_kernel"]
+main = _impl["main"]
+
 if __name__ == "__main__":
-    recipe = Path(__file__).resolve().parents[1] / "deepseek-v4-1-flash-dspark-vllm-kernel"
-    runpy.run_path(str(recipe / "prepare_v41.py"), run_name="__main__")
+    main()

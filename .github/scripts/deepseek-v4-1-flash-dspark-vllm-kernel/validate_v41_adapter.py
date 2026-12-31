@@ -697,7 +697,6 @@ def test_output_cannot_replace_any_prompt(tmp_path, monkeypatch, alias):
 
 @pytest.mark.parametrize("error", ["prompt", "initialization", "generation", "shutdown"])
 def test_failed_rerun_preserves_success_and_first_error(tmp_path, monkeypatch, caplog, error):
-    import json
     import sys
 
     import smoke_v41 as smoke
@@ -770,7 +769,6 @@ def test_only_leader_publishes_and_failed_write_keeps_previous_report(tmp_path, 
 
 
 def test_missing_decode_directory_preserves_previous_report(tmp_path, monkeypatch):
-    import json
     import sys
 
     from smoke_v41 import main
@@ -927,3 +925,19 @@ def test_partial_async_result_drains_before_next_graph(scheduler_worker):
     assert calls == [1]
     assert worker._deliver(4) is result
     assert calls == [1, 1]
+
+
+def test_legacy_compiler_exports_v41_entry_points():
+    import inspect
+    import runpy
+    from pathlib import Path
+
+    import prepare_v41
+
+    legacy = Path(__file__).resolve().parents[1] / "deepseek-v4-flash-dspark-vllm-kernel" / "prepare_v41.py"
+    exports = runpy.run_path(str(legacy))
+    for name in ("specialize", "check_layout", "compile_kernel", "main"):
+        assert inspect.signature(exports[name]) == inspect.signature(getattr(prepare_v41, name))
+        assert Path(inspect.getfile(exports[name])).resolve() == Path(__file__).resolve().with_name("prepare_v41.py")
+    with pytest.raises(ValueError, match="Unknown routed W13 layout"):
+        exports["specialize"]("invalid")
