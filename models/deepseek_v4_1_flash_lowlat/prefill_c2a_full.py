@@ -254,7 +254,7 @@ def prefill_c2a_full(
         num_tokens,
     )
     rows = pl.tensor.dim(output, 0)
-    qb_payload, qb_scales = project_window(
+    qb_payload, qb_scales, window_done = project_window(
         mhc_payload,
         mhc_scales,
         wq_a,
@@ -278,6 +278,7 @@ def prefill_c2a_full(
         num_tokens,
         rank,
         attn_epoch,
+        published,
     )
 
     main_offset = pl.tensor.dim(history_slots, 0) + num_tokens
@@ -339,6 +340,7 @@ def prefill_c2a_full(
         local_tokens,
         rank,
         attn_epoch,
+        window_done,
     )
     return output, attn_epoch
 

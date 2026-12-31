@@ -30,13 +30,13 @@ from golden import TensorSpec, ratio_allclose, run
 
 from .config import FLASH, LOCAL_H, LOCAL_O_WIDTH, TP_SIZE, D
 from .prefill_cp_allgather import (
-    _acquire,
+    _acquire_after,
+    _reduce_scatter_after,
     golden_tp_reduce_scatter,
     golden_ulysses_o_all2all,
     golden_ulysses_q_all2all,
     prefill_cp_ready,
     prefill_gather_attn_sink,
-    prefill_tp_reduce_scatter,
     prefill_ulysses_o_all2all,
     prefill_ulysses_q_all2all,
     retire_prefill_signals,
@@ -107,7 +107,6 @@ WORK_ROWS = HISTORY + TOKENS + LIMIT
 
 # Tiling.
 LATENT_TILE = 16
-Q_TILE = 16384 // H_LOCAL
 
 
 @pl.jit.inline(auto_scope=False)
@@ -135,12 +134,13 @@ def project_window(
     num_tokens: pl.Scalar[pl.INT32],
     rank: pl.Scalar[pl.INT32],
     attn_epoch: pl.Scalar[pl.INT32],
+    after: pl.Scalar[pl.TASK_ID],
 ):
     """Share the local QA/KV projection between the two normalizations."""
     padded = (rows + 255) // 256 * 256
     projected = pl.create_tensor([padded, 1792], dtype=pl.BF16)
     prefill_qa_kv_proj(mhc_payload, mhc_scales, wq_a, wq_a_scale, wkv, wkv_scale, projected, local_tokens, 32)
-    prefill_window_kv_lowlat(
+    window_done = prefill_window_kv_lowlat(
         projected,
         local_tokens,
         rows,
@@ -159,9 +159,10 @@ def project_window(
         rank,
         attn_epoch,
         q_positions,
+        after,
     )
     _latent, payload, scales = prefill_q_norm(projected, wq_norm, 0, local_tokens, False)
-    return payload, scales
+    return payload, scales, window_done
 
 
 @pl.jit.inline(auto_scope=False)
@@ -175,9 +176,10 @@ def gather_q_latent(
     local_tokens: pl.Scalar[pl.INT32],
     rank: pl.Scalar[pl.INT32],
     epoch: pl.Scalar[pl.INT32],
+    after: pl.Scalar[pl.TASK_ID],
 ):
     """Exchange entire M16 boxes of MX_A_ZZ bytes under one ready/consumed handshake."""
-    free = _acquire(arrived, epoch, P)
+    free = _acquire_after(arrived, epoch, P, after)
     boxes = pitch // LATENT_TILE
     # Each 640-byte MX_A_ZZ box spans 16 logical rows. Only UB tiles pad the 40-byte stride.
     local_scales = pl.reshape(scales, [pl.tensor.dim(payload, 0), 40])
@@ -185,7 +187,7 @@ def gather_q_latent(
     with pl.spmd(workers, name_hint="prefill_send_q_latent", deps=[free]) as sent:
         for task in pl.range(pl.tile.get_block_idx(), boxes * P, workers):
             row = task // P * LATENT_TILE
-            peer = task % P
+            peer = (rank + 1 + task % P) % P
             dest = rank * pitch + row
             if row < local_tokens:
                 values = pl.load(payload, [row, 0], [LATENT_TILE, Q_LORA])
@@ -212,8 +214,8 @@ def gather_q_latent(
             pairs = pl.load(scale_window, [start, 0], [LATENT_TILE, 64], valid_shape=[LATENT_TILE, 40])
             pl.store(data_fp8, [start, 0], gathered)
             pl.store(pl.reinterpret_view(pairs, pl.FP8E8M0), [start, 0], gathered_scales)
-    prefill_cp_ready(arrived, 0, rank, copied, P, 2 * epoch)
-    return gathered, gathered_scales
+    done = prefill_cp_ready(arrived, 0, rank, copied, P, 2 * epoch)
+    return gathered, gathered_scales, done
 
 
 @pl.jit.inline(auto_scope=False)
@@ -231,12 +233,14 @@ def _project_queries(
     local_tokens: pl.Scalar[pl.INT32],
     rank: pl.Scalar[pl.INT32],
     epoch: pl.Scalar[pl.INT32],
+    after: pl.Scalar[pl.TASK_ID],
 ):
     rows = pl.tensor.dim(q_full, 0)
     pitch = (rows + 15) // 16 * 16
     shard = pl.create_tensor([P * pitch, H_LOCAL], dtype=pl.BF16)
+    latent_completion = pl.array.create(1, pl.TASK_ID)
     with pl.scope():
-        x, scales = gather_q_latent(
+        x, scales, latent_done = gather_q_latent(
             qb_payload,
             qb_scales,
             q_latent_window,
@@ -246,23 +250,11 @@ def _project_queries(
             local_tokens,
             rank,
             epoch,
+            after,
         )
+        latent_completion[0] = latent_done
         prefill_tp_qb_proj(x, scales, wq_b, wq_b_scale, shard, pl.cast(P * pitch, pl.INT32))
-    if pitch == rows:
-        prefill_ulysses_q_all2all(shard, q_window, q_arrived, q_full, rank, epoch)
-    else:
-        compact = pl.create_tensor([P * rows, H_LOCAL], dtype=pl.BF16)
-        blocks = (rows + Q_TILE - 1) // Q_TILE
-        workers = pl.min(P * blocks, pl.system.available_aiv_count())
-        with pl.spmd(workers, name_hint="prefill_compact_query"):
-            for task in pl.range(pl.tile.get_block_idx(), P * blocks, workers):
-                source = task // blocks
-                row = task % blocks * Q_TILE
-                n = pl.min(Q_TILE, rows - row)
-                tile = pl.load(shard, [source * pitch + row, 0], [Q_TILE, H_LOCAL], valid_shape=[n, H_LOCAL])
-                pl.store(tile, [source * rows + row, 0], compact)
-        prefill_ulysses_q_all2all(compact, q_window, q_arrived, q_full, rank, epoch)
-    return q_full
+    return prefill_ulysses_q_all2all(shard, q_window, q_arrived, q_full, rank, epoch, latent_completion[0])
 
 
 @pl.jit.inline(auto_scope=False)
@@ -297,13 +289,17 @@ def ulysses_attention(
     local_tokens: pl.Scalar[pl.INT32],
     rank: pl.Scalar[pl.INT32],
     epoch: pl.Scalar[pl.INT32],
+    after: pl.Scalar[pl.TASK_ID],
 ):
     """Transpose sequence ownership to heads for Q-B and O-A/O-B, and back for MLA and the residual."""
     rows = pl.tensor.dim(output, 0)
     pitch = (rows + 15) // 16 * 16
     sink = pl.create_tensor([64], dtype=pl.FP32)
-    prefill_gather_attn_sink(attn_sink, sink_window, sink_arrived, sink, rank, epoch)
+    # Chain the consumed waits, leaving restore_window and Q-B free to run concurrently.
+    sink, sink_done = prefill_gather_attn_sink(attn_sink, sink_window, sink_arrived, sink, rank, epoch, after)
     partial = pl.create_tensor([C, D], dtype=pl.BF16)
+    # Carry only the consumed TaskIds across the Q and O workspace scopes.
+    completion = pl.array.create(2, pl.TASK_ID)
     with pl.scope():
         shard = pl.create_tensor([C, H_LOCAL], dtype=pl.FP8E4M3FN)
         pairs = pl.create_tensor([H_LOCAL // 64, P * pitch], dtype=pl.INT16)
@@ -312,7 +308,7 @@ def ulysses_attention(
             mla_scales = pl.create_tensor([512, pitch], dtype=pl.INT16)
             with pl.scope():
                 q_full = pl.create_tensor([rows, Q_WIDTH], dtype=pl.BF16)
-                _project_queries(
+                q_full, q_done = _project_queries(
                     qb_payload,
                     qb_scales,
                     wq_b,
@@ -326,11 +322,13 @@ def ulysses_attention(
                     local_tokens,
                     rank,
                     epoch,
+                    sink_done,
                 )
+                completion[0] = q_done
                 prefill_mla(
                     q_full, indices, kv_work, sink, cos, sin, positions, mla_payload, mla_scales, local_tokens
                 )
-            prefill_ulysses_o_all2all(
+            shard, pairs, o_done = prefill_ulysses_o_all2all(
                 mla_payload,
                 mla_scales,
                 o_window,
@@ -340,9 +338,13 @@ def ulysses_attention(
                 pairs,
                 rank,
                 epoch,
+                completion[0],
             )
+            completion[1] = o_done
         prefill_tp_o_proj(shard, pairs, wo_a, wo_a_scale, wo_b, wo_b_scale, partial)
-    reduced, done = prefill_tp_reduce_scatter(partial, reduce_window, reduce_arrived, output, rank, epoch)
+    reduced, done = _reduce_scatter_after(
+        partial, reduce_window, reduce_arrived, output, rank, epoch, completion[1]
+    )
     return reduced, done
 
 
@@ -395,7 +397,7 @@ def prefill_swa(
 ):
     """Attend only to the staged causal sliding window."""
     rows = pl.tensor.dim(output, 0)
-    qb_payload, qb_scales = project_window(
+    qb_payload, qb_scales, window_done = project_window(
         mhc_payload,
         mhc_scales,
         wq_a,
@@ -419,6 +421,7 @@ def prefill_swa(
         num_tokens,
         rank,
         attn_epoch,
+        pl.system.task_invalid(),
     )
     ulysses_attention(
         qb_payload,
@@ -451,6 +454,7 @@ def prefill_swa(
         local_tokens,
         rank,
         attn_epoch,
+        window_done,
     )
     return output, attn_epoch
 

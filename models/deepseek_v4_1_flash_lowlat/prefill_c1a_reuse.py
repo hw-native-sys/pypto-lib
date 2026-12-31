@@ -94,7 +94,7 @@ def prefill_c1a_reuse(
 ):
     """Update only the sliding window of a resident C1A or C2A attention workspace."""
     rows = pl.tensor.dim(output, 0)
-    qb_payload, qb_scales = project_window(
+    qb_payload, qb_scales, window_done = project_window(
         mhc_payload,
         mhc_scales,
         wq_a,
@@ -118,6 +118,7 @@ def prefill_c1a_reuse(
         num_tokens,
         rank,
         attn_epoch,
+        pl.system.task_invalid(),
     )
     ulysses_attention(
         qb_payload,
@@ -150,6 +151,7 @@ def prefill_c1a_reuse(
         local_tokens,
         rank,
         attn_epoch,
+        window_done,
     )
     return output, attn_epoch
 

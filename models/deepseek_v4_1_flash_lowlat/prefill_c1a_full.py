@@ -259,8 +259,9 @@ def prefill_c1a_full(
     publish_compressed: pl.constexpr = False,
 ):
     """Gather both key scale layouts and produce the initial C1A selection."""
+    published = pl.system.task_invalid()
     if publish_compressed:
-        prefill_publish_decoder(
+        published = prefill_publish_decoder(
             q_hidden,
             compressor_wkv,
             compressor_norm_weight,
@@ -281,7 +282,7 @@ def prefill_c1a_full(
             cmp_epoch,
         )
     rows = pl.tensor.dim(output, 0)
-    qb_payload, qb_scales = project_window(
+    qb_payload, qb_scales, window_done = project_window(
         mhc_payload,
         mhc_scales,
         wq_a,
@@ -305,6 +306,7 @@ def prefill_c1a_full(
         num_tokens,
         rank,
         attn_epoch,
+        published,
     )
 
     main_offset = pl.tensor.dim(history_slots, 0) + num_tokens
@@ -378,6 +380,7 @@ def prefill_c1a_full(
         local_tokens,
         rank,
         attn_epoch,
+        window_done,
     )
     return output, attn_epoch
 

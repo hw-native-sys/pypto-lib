@@ -37,7 +37,7 @@ from .config import (
     WINDOW_CACHE_BYTES,
 )
 from .gemm import golden_mxfp8_linear_grouped_sum
-from .prefill_cp_allgather import prefill_cp_gather_rows
+from .prefill_cp_allgather import _gather_rows_after
 from .prefill_indexer import (
     FLASH_KERNELS_DIR,
     LI_INCLUDES,
@@ -1651,6 +1651,7 @@ def prefill_window_kv_lowlat(
     cp_rank: pl.Scalar[pl.INT32],
     epoch: pl.Scalar[pl.INT32],
     rope_positions: pl.Tensor,
+    after: pl.Scalar[pl.TASK_ID],
 ):
     """Snapshot history, gather packed local rows and publish only final SWA writers."""
     history = pl.tensor.dim(history_slots, 0)
@@ -1688,7 +1689,7 @@ def prefill_window_kv_lowlat(
                 pl.store(pl.set_validshape(zero, padding, WINDOW_CACHE_BYTES), [row + live, 0], local)
     total = capacity * TP_SIZE
     storage = pl.create_tensor([total, WINDOW_CACHE_BYTES], dtype=pl.UINT8)
-    packed, gathered = prefill_cp_gather_rows(
+    packed, gathered = _gather_rows_after(
         local,
         cp_window,
         cp_arrived,
@@ -1699,10 +1700,11 @@ def prefill_window_kv_lowlat(
         epoch,
         TP_SIZE,
         WINDOW_CACHE_BYTES,
+        after,
     )
     flat = pl.reshape(window_cache, [pl.tensor.dim(window_cache, 0) * BLOCK_SIZE, WINDOW_CACHE_BYTES])
     writers = pl.max(1, pl.min(kv_active, pl.system.available_aiv_count()))
-    with pl.spmd(writers, name_hint="prefill_restore_window", deps=[snapshot, gathered]) as published:
+    with pl.spmd(writers, name_hint="prefill_restore_window", deps=[snapshot, gathered]) as _restored:
         for row in pl.range(pl.tile.get_block_idx(), kv_active, writers):
             source = pl.cast(pl.read(restore, [row]), pl.INDEX)
             if source >= 0:
@@ -1715,7 +1717,7 @@ def prefill_window_kv_lowlat(
                 kv_work[history + row : history + row + 1, :] = pl.full(
                     [1, HEAD_DIM], dtype=pl.BF16, value=0.0
                 )
-    return published
+    return gathered
 
 
 @pl.jit.inline(auto_scope=False)
@@ -1756,7 +1758,7 @@ def _gather_compressed(
     with pl.spmd(writers, name_hint="prefill_local_index_pack") as ready:
         publish_index_rows(projection, index_norm, cos, sin, identity, positions, codes, keys, active, 64, 0)
     records = pl.create_tensor([rows, COMPRESSED_RECORD_BYTES], dtype=pl.UINT8)
-    with pl.spmd(writers, name_hint="prefill_coalesce_kv", deps=[ready]):
+    with pl.spmd(writers, name_hint="prefill_coalesce_kv", deps=[ready]) as coalesced:
         for row in pl.range(pl.tile.get_block_idx() * 16, rows, writers * 16):
             live = pl.min(16, rows - row)
             data = pl.load(packed, [row, 0], [16, 320], valid_shape=[live, 320])
@@ -1767,7 +1769,7 @@ def _gather_compressed(
             pl.store(key, [row, 320], records)
             pl.store(pl.set_validshape(sf_pad, live, 32), [row, 384], records)
     storage = pl.create_tensor([TP_SIZE * rows, COMPRESSED_RECORD_BYTES], dtype=pl.UINT8)
-    gathered, complete = prefill_cp_gather_rows(
+    gathered, complete = _gather_rows_after(
         records,
         window,
         arrived,
@@ -1778,6 +1780,7 @@ def _gather_compressed(
         epoch,
         TP_SIZE,
         COMPRESSED_RECORD_BYTES,
+        coalesced,
     )
     cache_rows = pl.tensor.dim(cache, 0) * pl.tensor.dim(cache, 1)
     flat = pl.reshape(cache, [cache_rows, COMPRESSED_CACHE_BYTES])
@@ -1938,7 +1941,9 @@ def prefill_c2a_compressor_lowlat(
     c1a_compressor_project(hidden, wkv, values, local_count, 32, 64, pl.CachePolicy.DEFAULT)
     c1a_compressor_project(hidden, wgate, scores, local_count, 32, 64, pl.CachePolicy.DEFAULT)
     local_tails = pl.create_tensor([2 * STATE_CAPACITY, 4 * HEAD_DIM], dtype=pl.BF16)
-    with pl.spmd(pl.min(2 * STATE_CAPACITY, pl.system.available_aiv_count()), name_hint="c2a_pack_cp_tails"):
+    with pl.spmd(
+        pl.min(2 * STATE_CAPACITY, pl.system.available_aiv_count()), name_hint="c2a_pack_cp_tails"
+    ) as tails_packed:
         worker = pl.tile.get_block_idx()
         for slot in pl.range(worker, 2 * STATE_CAPACITY, pl.tile.get_block_num()):
             row = head - STATE_CAPACITY + slot
@@ -1954,7 +1959,7 @@ def prefill_c2a_compressor_lowlat(
             else:
                 local_tails[slot : slot + 1, :] = pl.full([1, 4 * HEAD_DIM], dtype=pl.BF16, value=0.0)
     tail_storage = pl.create_tensor([TP_SIZE * 2 * STATE_CAPACITY, 4 * HEAD_DIM], dtype=pl.BF16)
-    tails, tails_ready = prefill_cp_gather_rows(
+    tails, tails_ready = _gather_rows_after(
         local_tails,
         tail_window,
         tail_arrived,
@@ -1965,6 +1970,7 @@ def prefill_c2a_compressor_lowlat(
         epoch,
         TP_SIZE,
         4 * HEAD_DIM,
+        tails_packed,
     )
     local = pl.create_tensor([2 * half, HEAD_DIM], dtype=pl.BF16)
     packed = pl.create_tensor([2 * half, COMPRESSED_CACHE_BYTES], dtype=pl.UINT8)

@@ -202,7 +202,7 @@ def prefill_c1a_reindex(
 ):
     """Refresh selection from the retained candidate pool without touching resident main KV."""
     rows = pl.tensor.dim(output, 0)
-    qb_payload, qb_scales = project_window(
+    qb_payload, qb_scales, window_done = project_window(
         mhc_payload,
         mhc_scales,
         wq_a,
@@ -226,6 +226,7 @@ def prefill_c1a_reindex(
         num_tokens,
         rank,
         attn_epoch,
+        pl.system.task_invalid(),
     )
 
     if local_tokens > 0:
@@ -286,6 +287,7 @@ def prefill_c1a_reindex(
         local_tokens,
         rank,
         attn_epoch,
+        window_done,
     )
     return output, attn_epoch
 

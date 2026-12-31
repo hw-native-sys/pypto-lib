@@ -39,7 +39,7 @@ from .config import (
 )
 from .hc import golden_hc_mixes, golden_hc_norm
 from .moe_tp import golden_moe_partial, golden_routes
-from .prefill_cp_allgather import prefill_cp_ready, prefill_tp_reduce_scatter
+from .prefill_cp_allgather import _acquire_after, _publish_ready, _wait_peers, prefill_cp_ready
 from .prefill_utils import (
     FLASH_KERNELS_DIR,
     INCLUDES,
@@ -75,12 +75,17 @@ if not 1 <= TOKENS <= PREFILL_MAX_TOKENS:
     raise ValueError(f"--tokens must be in [1, {PREFILL_MAX_TOKENS}]")
 
 # Rank-major storage with a global active prefix and complete MX scale blocks.
+# Retain the caller's M64 upper bound for descriptors and scale padding.
 M_TILE = 64
-ROUTE_TILE = 16 * TOPK
+GATHER_TILE = 8
+ROUTE_TILE = GATHER_TILE * TOPK
+ROUND_TILE = 4
+REDUCE_TILE = 2
+SHARED_ROWS = 128
+# The composed caller owns the compact FP32 buffer and rounds directly into the TP window.
+SCATTER_FP32 = 2
 T_LOCAL = max(M_TILE // TP_SIZE, (TOKENS + 16 * TP_SIZE - 1) // (16 * TP_SIZE) * 16)
 C = TP_SIZE * T_LOCAL
-SHARED_K_TILE = 64 if W2_K == 320 else 192
-SHARED_M_TILE = M_TILE if C % M_TILE == 0 else 32
 ROUTE_SHARDS = min(64, (C + 31) // 32)
 BINS = (N_EXPERTS + 63) // 64 * 64
 MAX_TILES = (C * TOPK + M_TILE - 1) // M_TILE + N_EXPERTS
@@ -106,6 +111,8 @@ def _extern(stage, *, mixed=False):
         KERNELS / "prefill_tp_moe.cpp",
         KERNELS / "routed_nz_vf.hpp",
     )
+    if stage == "SHARED_W2":
+        return pl.jit.extern(core_type="aic", aic_source=source, include_dirs=INCLUDES)
     if mixed:
         return pl.jit.extern(
             core_type="mixed",
@@ -248,6 +255,17 @@ def _shared_w13_swiglu(
 ): ...
 
 
+@_extern("SHARED_W2")
+def prefill_shared_w2(
+    hidden: pl.Tensor,
+    codes: pl.Tensor,
+    w2: pl.Tensor,
+    s2: pl.Tensor,
+    partial: pl.Out[pl.Tensor],
+    active: pl.Scalar[pl.INT32],
+): ...
+
+
 @pl.jit.inline(auto_scope=False)
 def _shared_expert(
     x: pl.Tensor,
@@ -264,36 +282,50 @@ def _shared_expert(
 ):
     """Fuse gate and up with the OCP epilogue and initialize FP32 partials with shared W2."""
     clusters = pl.min(pl.system.available_cluster_count(), pl.system.available_aiv_count() // 2)
-    workers = pl.max(1, pl.min((active + M_TILE - 1) // M_TILE, clusters))
+    blocks = pl.max(1, (active + SHARED_ROWS - 1) // SHARED_ROWS)
+    workers = pl.min(blocks, clusters)
     hidden = pl.create_tensor([C, W2_K], dtype=pl.FP8E4M3FN)
     codes = pl.create_tensor([C, W2_K // 32], dtype=pl.FP8E8M0)
-    with pl.spmd(workers, name_hint="prefill_shared_w13", deps=[ready], sync_start=True):
+    with pl.spmd(workers, name_hint="prefill_shared_w13", deps=[ready]):
         _shared_w13_swiglu(x, row_scales, w1, s1, w3, s3, hidden, codes, active)
 
-    down_nz: pl.Tensor[w2.shape, pl.FP8E4M3FN, pl.NZ] = w2[:]
-    down_jobs = pl.max(1, (active + SHARED_M_TILE - 1) // SHARED_M_TILE) * (D // 128)
-    for worker in pl.spmd(pl.min(down_jobs, clusters), name_hint="prefill_shared_w2"):
-        for job in pl.range(worker, down_jobs, pl.tile.get_block_num()):
-            row = job // (D // 128) * SHARED_M_TILE
-            col = job % (D // 128) * 128
-            scales = pl.tensor.view(codes, [C, W2_K // 32], layout=pl.MX_A_ZZ)
-            weight_scales = pl.tensor.view(s2, [W2_K // 32, D], layout=pl.MX_B_NN)
-            acc = pl.tile.create([SHARED_M_TILE, 128], pl.FP32, target_memory=pl.Mem.Acc)
-            for k in pl.pipeline(0, W2_K, SHARED_K_TILE, stage=2):
-                a = pl.load(hidden, [row, k], [SHARED_M_TILE, SHARED_K_TILE], target_memory=pl.Mem.Mat)
-                sa = pl.load(
-                    scales, [row, k // 32], [SHARED_M_TILE, SHARED_K_TILE // 32], target_memory=pl.Mem.Mat
-                )
-                b = pl.load(down_nz, [k, col], [SHARED_K_TILE, 128], target_memory=pl.Mem.Mat)
-                sb = pl.load(
-                    weight_scales, [k // 32, col], [SHARED_K_TILE // 32, 128], target_memory=pl.Mem.Mat
-                )
-                if k == 0:
-                    acc = pl.matmul_mx(a, sa, b, sb)
-                else:
-                    acc = pl.matmul_mx_acc(acc, a, sa, b, sb)
-            pl.store(acc, [row, col], partial)
+    down_jobs = blocks * (D // 256)
+    with pl.spmd(pl.min(down_jobs, pl.system.available_cluster_count()), name_hint="prefill_shared_w2"):
+        prefill_shared_w2(hidden, codes, w2, s2, partial, active)
     return partial
+
+
+@pl.jit.inline(auto_scope=False)
+def _round_partial(
+    moe_partial_fp32: pl.Tensor,
+    partial_bf16: pl.Tensor,
+    active: pl.Scalar[pl.INT32],
+    rows: pl.constexpr,
+    restore_sp: pl.constexpr,
+):
+    """Round standalone partials and zero padding at the requested SP stride."""
+    blocks = (rows // ROUND_TILE) * TP_SIZE
+    workers = pl.min(blocks, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="prefill_moe_round") as done:
+        for block in pl.range(pl.tile.get_block_idx(), blocks, workers):
+            row = block * ROUND_TILE
+            if restore_sp:
+                owner = pl.cast(row // rows, pl.INT32)
+                source = _shard_offset(active, owner) + row % rows
+                remaining = local_active_rows(active, owner) - row % rows
+            else:
+                source = row
+                remaining = active - row
+            if remaining > 0:
+                live = pl.min(ROUND_TILE, remaining)
+                value = pl.load(moe_partial_fp32, [source, 0], [ROUND_TILE, D], valid_shape=[live, D])
+                rounded = pl.cast(value, pl.BF16, mode="rint")
+                padded = pl.fillpad(pl.set_validshape(rounded, live, D), pad_value=pl.PadValue.zero)
+                pl.store(pl.set_validshape(padded, ROUND_TILE, D), [row, 0], partial_bf16)
+            else:
+                zero = pl.tile.full([ROUND_TILE, D], dtype=pl.BF16, value=0.0)
+                pl.store(zero, [row, 0], partial_bf16)
+    return done
 
 
 @pl.jit.inline(auto_scope=False)
@@ -317,7 +349,7 @@ def prefill_moe_compute(
     ready: pl.Scalar[pl.TASK_ID],
     restore_sp: pl.constexpr = False,
 ):
-    """Read rank-major FP8 rows, row-major scale pairs and flat Top6 routes. Return the rounding task."""
+    """Produce compact or SP-restored BF16 partials, or hand compact FP32 directly to ReduceScatter."""
     vectors = pl.min(ROUTE_SHARDS, pl.system.available_aiv_count())
     counts = pl.create_tensor([ROUTE_SHARDS, BINS], dtype=pl.INT32)
     with pl.spmd(vectors, name_hint="prefill_moe_histogram", deps=[ready]):
@@ -340,7 +372,10 @@ def prefill_moe_compute(
             ROUTE_SHARDS,
         )
 
-    moe_partial_fp32 = pl.create_tensor([C, D], dtype=pl.FP32)
+    if restore_sp == SCATTER_FP32:
+        moe_partial_fp32 = partial_bf16
+    else:
+        moe_partial_fp32 = pl.create_tensor([C, D], dtype=pl.FP32)
     moe_partial_fp32 = _shared_expert(
         x_fp8,
         x_scale,
@@ -370,7 +405,7 @@ def prefill_moe_compute(
             inter_fp8,
             inter_scale,
         )
-    with pl.spmd(workers, name_hint="prefill_moe_w2_scatter", sync_start=True):
+    with pl.spmd(workers, name_hint="prefill_moe_w2_scatter", sync_start=True) as scattered:
         prefill_moe_w2_scatter(
             inter_fp8,
             inter_scale,
@@ -382,22 +417,11 @@ def prefill_moe_compute(
             moe_partial_fp32,
         )
 
-    with pl.spmd(pl.min(C, pl.system.available_aiv_count()), name_hint="prefill_moe_round") as rounded:
-        for row in pl.range(pl.tile.get_block_idx(), C, pl.tile.get_block_num()):
-            if restore_sp:
-                owner = pl.cast(row // T_LOCAL, pl.INT32)
-                source = _shard_offset(active, owner) + row % T_LOCAL
-                valid = row % T_LOCAL < local_active_rows(active, owner)
-            else:
-                source = row
-                valid = row < active
-            if valid:
-                value = pl.load(moe_partial_fp32, [source, 0], [1, D])
-                pl.store(pl.cast(value, pl.BF16, mode="rint"), [row, 0], partial_bf16)
-            else:
-                zero = pl.tile.full([1, D], dtype=pl.BF16, value=0.0)
-                pl.store(zero, [row, 0], partial_bf16)
-    return rounded
+    if restore_sp == SCATTER_FP32:
+        done = scattered
+    else:
+        done = _round_partial(moe_partial_fp32, partial_bf16, active, T_LOCAL, restore_sp)
+    return done
 
 
 @pl.jit.inline(auto_scope=False)
@@ -425,32 +449,101 @@ def _gather(
     weight_window = pl.tensor.view(weights, [1, C * TOPK])
     local = local_active_rows(active, rank)
     base = _shard_offset(active, rank)
-    workers = pl.max(1, pl.min(local, pl.system.available_aiv_count()))
+    blocks = (local + GATHER_TILE - 1) // GATHER_TILE
+    workers = pl.max(1, pl.min(blocks, pl.system.available_aiv_count()))
     with pl.spmd(workers, name_hint="prefill_moe_allgather", deps=[free]) as sent:
-        for first in pl.range(pl.tile.get_block_idx(), local, workers):
+        for block in pl.range(pl.tile.get_block_idx(), blocks, workers):
+            first = block * GATHER_TILE
             target = base + first
-            # Flash HC emits upward-rounded FP8. Quantize its BF16 router input once per
-            # row with decode's OCP rule and send the raw row-major E8M0 pairs.
-            row = pl.load(normalized, [first, 0], [1, D])
-            maxima = pl.create_tile([1, 256], dtype=pl.BF16)
-            inverse = pl.create_tile([1, 256], dtype=pl.BF16)
-            packed, codes = pl.tile.quant_mx_raw(row, maxima, inverse, group_axis=1, quant_scale_alg="ocp")
-            raw = pl.reinterpret_view(packed, pl.UINT8)
-            for peer in pl.range(TP_SIZE):
+            live = pl.min(GATHER_TILE, local - first)
+            width = live * TOPK
+            rows = pl.load(normalized, [first, 0], [GATHER_TILE, D], valid_shape=[live, D])
+            # Zero rows outside the live shape before raw TQUANT reads the full tile.
+            padded = pl.fillpad(rows, pad_value=pl.PadValue.zero)
+            tile = pl.set_validshape(padded, GATHER_TILE, D)
+            maxima = pl.create_tile([1, GATHER_TILE * GROUPS], dtype=pl.BF16)
+            inverse = pl.create_tile([1, GATHER_TILE * GROUPS], dtype=pl.BF16)
+            packed, codes = pl.tile.quant_mx_raw(tile, maxima, inverse, group_axis=1, quant_scale_alg="ocp")
+            raw = pl.set_validshape(pl.reinterpret_view(packed, pl.UINT8), live, D)
+            scales = pl.set_validshape(pl.reshape(codes, [GATHER_TILE, GROUPS]), live, GROUPS)
+            route_ids = pl.load(routes, [0, first * TOPK], [1, ROUTE_TILE], valid_shape=[1, width])
+            route_weights = pl.load(values, [0, first * TOPK], [1, ROUTE_TILE], valid_shape=[1, width])
+            live_ids = pl.set_validshape(route_ids, 1, width)
+            live_weights = pl.set_validshape(route_weights, 1, width)
+            pl.store(raw, [target, 0], x)
+            pl.store(scales, [target, 0], sx)
+            pl.store(live_ids, [0, target * TOPK], id_window)
+            pl.store(live_weights, [0, target * TOPK], weight_window)
+            # Stagger the first link across workers as well as ranks.
+            for hop in pl.range(TP_SIZE - 1):
+                step = 1 + (block + hop) % (TP_SIZE - 1)
+                peer = (rank + step) % TP_SIZE
                 pld.tile.remote_store(raw, x, peer, [target, 0])
-                pld.tile.remote_store(codes, sx, peer, [target, 0])
-            if first % 16 == 0:
-                live = pl.min(local - first, 16)
-                # The A5 single-tile TPUT path copies the staging tile's full valid width.
-                # Set the width on both tiles so a short shard cannot overwrite the next rank.
-                width = live * TOPK
-                route_ids = pl.load(routes, [0, first * TOPK], [1, ROUTE_TILE], valid_shape=[1, width])
-                route_weights = pl.load(values, [0, first * TOPK], [1, ROUTE_TILE], valid_shape=[1, width])
-                for peer in pl.range(TP_SIZE):
-                    pld.tile.remote_store(route_ids, id_window, peer, [0, target * TOPK])
-                    pld.tile.remote_store(route_weights, weight_window, peer, [0, target * TOPK])
+                pld.tile.remote_store(scales, sx, peer, [target, 0])
+                pld.tile.remote_store(live_ids, id_window, peer, [0, target * TOPK])
+                pld.tile.remote_store(live_weights, weight_window, peer, [0, target * TOPK])
         pl.system.fence()
     return prefill_cp_ready(arrived, 0, rank, sent, TP_SIZE, epoch * 2 - 1)
+
+
+@pl.jit.inline(auto_scope=False)
+def _round_scatter(
+    partial: pl.Tensor,
+    window: pld.DistributedTensor,
+    arrived: pld.DistributedTensor,
+    output: pl.Tensor,
+    active: pl.Scalar[pl.INT32],
+    rank: pl.Scalar[pl.INT32],
+    epoch: pl.Scalar[pl.INT32],
+    arrived_done: pl.Scalar[pl.TASK_ID],
+    rows: pl.constexpr,
+):
+    """Round live compact rows into their owner's window and sum senders in logical rank order."""
+    free = _acquire_after(arrived, epoch, TP_SIZE, arrived_done)
+    # Two mirrored chunks bound every owner's live count, independent of physical capacity.
+    max_live = 2 * ((active + 2 * TP_SIZE - 1) // (2 * TP_SIZE))
+    blocks = ((max_live + ROUND_TILE - 1) // ROUND_TILE) * TP_SIZE
+    senders = pl.max(1, pl.min(blocks, pl.system.available_aiv_count()))
+    with pl.spmd(senders, name_hint="prefill_moe_round_put", deps=[free]) as sent:
+        for block in pl.range(pl.tile.get_block_idx(), blocks, senders):
+            peer = pl.cast((rank + 1 + block % TP_SIZE) % TP_SIZE, pl.INT32)
+            row = block // TP_SIZE * ROUND_TILE
+            remaining = local_active_rows(active, peer) - row
+            if remaining > 0:
+                source = _shard_offset(active, peer) + row
+                live = pl.min(ROUND_TILE, remaining)
+                data = pl.load(partial, [source, 0], [ROUND_TILE, D], valid_shape=[live, D])
+                rounded = pl.set_validshape(pl.cast(data, pl.BF16, mode="rint"), live, D)
+                if peer == rank:
+                    pl.store(rounded, [rank * rows + row, 0], window)
+                else:
+                    pld.tile.remote_store(rounded, window, peer, [rank * rows + row, 0])
+        pl.system.fence()
+    ready = prefill_cp_ready(arrived, 0, rank, sent, TP_SIZE, 2 * epoch - 1)
+    local = local_active_rows(active, rank)
+    tasks = rows // REDUCE_TILE
+    workers = pl.min(tasks, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="prefill_moe_sum", deps=[ready]) as reduced:
+        for block in pl.range(pl.tile.get_block_idx(), tasks, workers):
+            row = block * REDUCE_TILE
+            total = pl.tile.full([REDUCE_TILE, D], dtype=pl.FP32, value=0.0)
+            if row < local:
+                live = pl.min(REDUCE_TILE, local - row)
+                for sender in pl.range(TP_SIZE):
+                    offset = sender * rows + row
+                    part = pl.load(window, [offset, 0], [REDUCE_TILE, D], valid_shape=[live, D])
+                    values = pl.fillpad(part, pad_value=pl.PadValue.zero)
+                    total = pl.add(total, pl.cast(pl.set_validshape(values, REDUCE_TILE, D), pl.FP32))
+            pl.store(pl.cast(total, pl.BF16, mode="rint"), [row, 0], output)
+    published = _publish_ready(arrived, 0, rank, reduced, TP_SIZE)
+    with pl.at(
+        level=pl.Level.CORE_GROUP, name_hint="cp_wait_ready", deps=[published], allow_early_resolve=False
+    ) as done:
+        _wait_peers(arrived, 0, rank, TP_SIZE, 2 * epoch)
+        # Keep downstream HC reads ordered after the consumed handshake.
+        anchor = pl.load(output, [0, 0], [1, 16])
+        pl.store(anchor, [0, 0], output)
+    return done
 
 
 @pl.jit.inline(auto_scope=False)
@@ -547,8 +640,8 @@ def prefill_moe(
                 0,
             )
     received = _gather(normalized, ids, coeff, x, sx, indices, weights, arrived, rank, epoch, active)
-    partial = pl.create_tensor([C, D], dtype=pl.BF16)
-    rounded = prefill_moe_compute(
+    partial = pl.create_tensor([C, D], dtype=pl.FP32)
+    computed = prefill_moe_compute(
         x,
         sx,
         indices,
@@ -566,11 +659,12 @@ def prefill_moe(
         partial,
         active,
         received,
-        restore_sp=True,
+        restore_sp=SCATTER_FP32,
     )
-    prefill_cp_ready(arrived, 0, rank, rounded, TP_SIZE, epoch * 2)
-    output, done = prefill_tp_reduce_scatter(partial, scatter_window, scatter_arrived, output, rank, epoch)
-    return done
+    arrived_done = prefill_cp_ready(arrived, 0, rank, computed, TP_SIZE, epoch * 2)
+    return _round_scatter(
+        partial, scatter_window, scatter_arrived, output, active, rank, epoch, arrived_done, T_LOCAL
+    )
 
 
 @pl.jit
