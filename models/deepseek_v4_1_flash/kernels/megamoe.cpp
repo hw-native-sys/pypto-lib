@@ -4222,7 +4222,8 @@ __aicore__ __attribute__((always_inline)) inline void run_variant(
         native_w13 != (dimension(args, kFirstWeightArg + 2, 1) == 1))
         trap();
     if (native_w13) {
-        if (layer > 40 || kNumTopk != 6 || num_ranks != 8 || local_experts != 48 || max_tokens != 64 ||
+        if (layer > 40 || kNumTopk != 6 || num_ranks != 8 || local_experts != 48 ||
+            max_tokens < 32 || max_tokens > 128 || max_tokens % 16 != 0 ||
             dimension(args, kFirstWeightArg + 2, 0) != 48 ||
             dimension(args, kFirstWeightArg, 2) != 128 || dimension(args, kFirstWeightArg + 2, 2) != 128)
             trap();

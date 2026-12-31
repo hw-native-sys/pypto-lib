@@ -22,7 +22,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import torch
 
-from config import EP_SIZE, FLASH as M, RANKS_DYN, T_DYN
+from config import DECODE_MAX_TOKENS, EP_SIZE, FLASH as M, RANKS_DYN, T_DYN
 
 
 # Dynamic shape variables.
@@ -2067,7 +2067,7 @@ def engram_dual_project(
 @pl.jit.inline(auto_scope=False)
 def _gather_native_panels(
     ids: pl.Tensor, table: pl.Tensor, table_scales: pl.Tensor, payload: pl.Tensor, scales: pl.Tensor,
-    layer: pl.constexpr, tokens: pl.Scalar[pl.INDEX], m: pl.constexpr,
+    layer: pl.constexpr, scale_base: pl.constexpr, tokens: pl.Scalar[pl.INDEX], m: pl.constexpr,
     chunks: pl.constexpr, chunk: pl.Scalar[pl.INDEX],
     worker: pl.Scalar[pl.INDEX], workers: pl.Scalar[pl.INDEX],
 ):
@@ -2093,7 +2093,7 @@ def _gather_native_panels(
                     codes = pl.tile.assemble(codes, exponents, [head, 0])
         packed, scale_row = _pack_table_panel(raw, codes)
         payload = pl.store(packed, [layer * m + row, first_head * HEAD_DIM], payload)
-        scales = pl.store(scale_row, [chunk * m + row, tile * GROUPS_PER_TILE], scales)
+        scales = pl.store(scale_row, [scale_base + chunk * m + row, tile * GROUPS_PER_TILE], scales)
     return payload, scales
 
 
@@ -2121,14 +2121,14 @@ def _native_lookup_aiv(
     for chunk in pl.unroll(k_chunks_l0):
         payload_both, scales_l0 = _gather_native_panels(
             ids, table, table_scales, payload_both, scales_l0,
-            0, tokens, m, k_chunks_l0, chunk, vector_worker, vector_workers,
+            0, 0, tokens, m, k_chunks_l0, chunk, vector_worker, vector_workers,
         )
         pl.system.syncall(core_type=pl.KernelType.AIV)
         pl.system.set_intra_block(pl.cast(chunk, pl.INT32), pipe=pl.PipeType.MTE3)
     for chunk in pl.unroll(k_chunks_l1):
         payload_both, scales_l1 = _gather_native_panels(
             ids, table_layer14, table_scales_layer14, payload_both, scales_l1,
-            1, tokens, m, k_chunks_l1, chunk, vector_worker, vector_workers,
+            1, 0, tokens, m, k_chunks_l1, chunk, vector_worker, vector_workers,
         )
         pl.system.syncall(core_type=pl.KernelType.AIV)
         pl.system.set_intra_block(pl.cast(k_chunks_l0 + chunk, pl.INT32), pipe=pl.PipeType.MTE3)
@@ -2165,6 +2165,43 @@ def _native_mix_group(
     return payload_both, scales_l0, scales_l1, kv0, kv1
 
 
+@pl.jit.incore(level=pl.Level.AIV)
+def _native_lookup_128(
+    ids: pl.Tensor, table: pl.Tensor, table_scales: pl.Tensor,
+    table14: pl.Tensor, scales14: pl.Tensor,
+    values: pl.InOut[pl.Tensor], codes: pl.InOut[pl.Tensor], rows: pl.Scalar[pl.INDEX],
+):
+    """Pack two chunks per table into the contiguous 128-row projection layout."""
+    pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
+    worker = pl.tile.get_block_idx() * 2 + pl.tile.get_subblock_idx()
+    workers = pl.tile.get_block_num() * 2
+    for chunk in pl.unroll(2):
+        values, codes = _gather_native_panels(
+            ids, table, table_scales, values, codes, 0, 0, rows, 128, 2, chunk, worker, workers,
+        )
+        pl.system.syncall(core_type=pl.KernelType.AIV)
+        pl.system.set_intra_block(pl.cast(chunk, pl.INT32), pipe=pl.PipeType.MTE3)
+    for chunk in pl.unroll(2):
+        values, codes = _gather_native_panels(
+            ids, table14, scales14, values, codes, 1, 256, rows, 128, 2, chunk, worker, workers,
+        )
+        pl.system.syncall(core_type=pl.KernelType.AIV)
+        pl.system.set_intra_block(pl.cast(2 + chunk, pl.INT32), pipe=pl.PipeType.MTE3)
+    return values, codes
+
+
+@pl.jit.incore(level=pl.Level.CORE_GROUP)
+def _native_mix_128(
+    ids: pl.Tensor, table: pl.Tensor, table_scales: pl.Tensor,
+    table14: pl.Tensor, scales14: pl.Tensor, wkv: pl.Tensor, wkv_scale: pl.Tensor,
+    values: pl.InOut[pl.Tensor], codes: pl.InOut[pl.Tensor],
+    kv0: pl.InOut[pl.Tensor], kv1: pl.InOut[pl.Tensor], rows: pl.Scalar[pl.INDEX],
+):
+    values, codes = _native_lookup_128(ids, table, table_scales, table14, scales14, values, codes, rows)
+    kv0, kv1 = engram_mxfp8_project_dual_aic(values, codes, wkv, wkv_scale, kv0, kv1, 0, rows, 128, 3, 2, 2)
+    return values, codes, kv0, kv1
+
+
 @pl.jit.inline(auto_scope=False)
 def _native_project_tile(
     ids: pl.Tensor, payload: pl.Tensor, scales: pl.Tensor, payload14: pl.Tensor, scales14: pl.Tensor,
@@ -2188,12 +2225,22 @@ def engram_native_project(
     ids: pl.Tensor, payload: pl.Tensor, scales: pl.Tensor, payload14: pl.Tensor, scales14: pl.Tensor,
     wkv: pl.Tensor, wkv_scale: pl.Tensor, kv0: pl.Tensor, kv1: pl.Tensor, tokens: pl.Scalar[pl.INDEX],
 ):
-    """Project both native tables for the 16 x 4 rank kernel using the shared AIC implementation."""
+    """Project both native tables for the rank-local decode graph using the shared AIC implementation."""
     weights = pl.reshape(wkv, [ENGRAM_K, 2 * ENGRAM_WEIGHT_N])
     codes = pl.reshape(wkv_scale, [ENGRAM_K // 32, 2 * ENGRAM_WEIGHT_N])
-    done = _native_project_tile(
-        ids, payload, scales, payload14, scales14, weights, codes, kv0, kv1, tokens, 64, 3, 3,
-    )
+    if DECODE_MAX_TOKENS > 64:
+        workers = pl.system.available_cluster_count()
+        values = pl.create_tensor([2 * 128, ENGRAM_K], dtype=pl.FP8E4M3FN)
+        both_codes = pl.create_tensor([4 * 128, ENGRAM_K // MX_GROUP // 2], dtype=pl.FP8E8M0)
+        with pl.spmd(workers, sync_start=True, name_hint="engram_native_m128") as done_128:
+            _native_mix_128(
+                ids, payload, scales, payload14, scales14, weights, codes, values, both_codes, kv0, kv1, tokens,
+            )
+        done = done_128
+    else:
+        done = _native_project_tile(
+            ids, payload, scales, payload14, scales14, weights, codes, kv0, kv1, tokens, 64, 3, 3,
+        )
     return done
 
 
