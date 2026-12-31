@@ -9,7 +9,7 @@
 
 """Optional pre-recorded and asynchronous variants of the V4.1 worker."""
 
-from v41_pipeline import AsyncRank, PreRecordedRank
+from v41_pipeline import AsyncRank
 from v41_worker import V41Worker
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
@@ -28,11 +28,12 @@ class _DecodeOutput(AsyncModelRunnerOutput):
 
 
 class PreRecordedWorker(V41Worker):
-    rank_type = PreRecordedRank
+    pre_record = True
 
 
 class AsyncWorker(V41Worker):
     rank_type = AsyncRank
+    pre_record = True
 
     def _output(self, result):
         return _DecodeOutput(self.request_id, result)

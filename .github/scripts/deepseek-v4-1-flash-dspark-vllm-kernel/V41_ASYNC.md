@@ -8,11 +8,23 @@ This branch includes the synchronous worker and launch scripts from
 #2209. Run the [synchronous setup and reference](V41.md) from this
 checkout before comparing the two optional workers.
 
-| Worker | First recording | Result delivery |
+Choose the worker for result delivery. For capture, use `--pre-record`
+to record after native warmup, or `--no-pre-record` to record at the
+first decode step. With no override the existing worker presets apply.
+`--eager` submits the kernel directly on each step and skips recording
+for either delivery mode. It cannot be combined with `--pre-record`.
+
+| Mixed decode | Synchronous | Asynchronous |
 | --- | --- | --- |
-| `v41_worker.V41Worker` | First decode step | Synchronous |
-| `v41_async_worker.PreRecordedWorker` | Engine initialization | Synchronous |
-| `v41_async_worker.AsyncWorker` | Engine initialization | One outstanding result |
+| First decode capture | Default | `--worker-class v41_async_worker.AsyncWorker --no-pre-record` |
+| Warmup capture | `--pre-record` | `--worker-class v41_async_worker.AsyncWorker` |
+| Eager | `--eager` | `--worker-class v41_async_worker.AsyncWorker --eager` |
+
+The default worker is `v41_worker.V41Worker`. The existing
+`v41_async_worker.PreRecordedWorker` preset still selects synchronous
+delivery with warmup capture. The recording override is passed through
+vLLM's `additional_config["dspark_pre_record"]`. It only affects PyPTO
+decode. Native prefill and first-token sampling are unchanged.
 
 Start with `native.json` and `sync.json` from the synchronous example.
 Use the same `PYPTO_V41_DSPARK_K` for compilation, all runs and comparison.
@@ -29,8 +41,10 @@ bash "$recipe/run_v41_smoke.sh" "${mixed[@]}" \
   --worker-class v41_async_worker.AsyncWorker --output "$out/async.json"
 ```
 
-Both workers require capture. If you enable lossy KV conversion, add
-`--allow-requantize` to **all three mixed** commands. Preserve each
+To measure eager delivery, run the two eager commands from the table
+in separate allocations and compare the two reports together. Never mix
+eager and captured reports in the same comparison. If you enable lossy KV
+conversion, add `--allow-requantize` to all mixed commands. Preserve each
 report. Run the comparison and host tests outside the allocation.
 
 ```bash
@@ -46,9 +60,10 @@ Each mixed report must have `native_match` set to true. Regenerate
 older reports with `--reference` using the current synchronous recipe.
 The comparison rejects different checkpoint fingerprints, graph
 digests, package versions, KV budgets, conversion policies, prompts,
-IDs or rank receipts. Compare
-the first two modes to isolate early recording. Compare the last two
-to isolate asynchronous delivery. Keep the devices and cache state
+IDs or rank receipts. A null `pre_record_override` means the worker
+preset applies. Compare `sync.json` with `pre.json` to isolate early
+recording, then `pre.json` with `async.json` to isolate asynchronous
+delivery. Keep the devices and cache state
 comparable and repeat each run. Report the sample count with the median.
 
 Each result includes engine initialization time, time to first token,
@@ -75,9 +90,11 @@ Source `vllm_kernel_env.sh` with the new recipe and model. Import
 `vllm_common/vllm_async_results.py` using the module name `vllm_async_results`.
 The shared module imports only Torch and the Python standard library.
 
-1. Pass the capture flag, verification and recording callbacks and a
-   collective error context to `pre_record`. Create the result group on
-   all ranks in the same order. The caller owns that group.
+1. For warmup capture only, call `pre_record` in the engine warmup hook
+   after constructing the rank and binding buffers. Supply verification
+   and recording callbacks and a collective error context. For asynchronous
+   delivery, create a result group on all ranks in the same order,
+   including in eager mode. The caller owns that group.
 2. Construct `AsyncResults(device, group, stage, make_slot)` under a
    coordinated initialization stage. The factory allocates two independent
    host destinations, one per call. Pin buffers used for asynchronous D2H.

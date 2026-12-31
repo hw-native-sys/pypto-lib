@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Compare matched V4.1 capture runs at the offline engine boundary."""
+"""Compare matching V4.1 runs within one decode mode at the offline engine boundary."""
 
 import argparse
 import json
@@ -37,7 +37,7 @@ def compare(runs):
     from v41_state import ROWS
 
     if len(runs) < 2 or not runs[0]["results"]:
-        raise ValueError("Expected at least two nonempty capture reports")
+        raise ValueError("Expected at least two nonempty reports")
     first = runs[0]
     length = len(first["results"][0]["token_ids"])
     for run in runs:
@@ -50,8 +50,10 @@ def compare(runs):
             raise ValueError("Run DSpark width does not match the selected configuration")
         if run.get("kv_conversion") != first.get("kv_conversion"):
             raise ValueError("Cannot compare different KV conversion policies")
-        if run["mode"] != "capture" or not run["sha256"]:
-            raise ValueError("Expected a pinned capture run")
+        if run["mode"] not in ("capture", "eager") or run["mode"] != first["mode"] or not run["sha256"]:
+            raise ValueError("Expected pinned runs with the same decode mode")
+        if run["mode"] == "eager" and run.get("pre_record_override"):
+            raise ValueError("Eager runs cannot pre-record a graph")
         previous = run["init_seconds"]
         if not isfinite(previous) or previous < 0:
             raise ValueError("Invalid initialization times")
@@ -66,7 +68,9 @@ def compare(runs):
                     raise ValueError(f"Cannot compare different {field}")
     return [
         {
-            "worker": run["worker"], "init_ms": run["init_seconds"] * 1000,
+            "worker": run["worker"], "mode": run["mode"],
+            "pre_record_override": run.get("pre_record_override"),
+            "init_ms": run["init_seconds"] * 1000,
             "requests": [_measure(item) for item in run["results"]],
         }
         for run in runs

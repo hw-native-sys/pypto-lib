@@ -28,6 +28,10 @@ from v41_state import RANKS, ROWS, check_request
 def _arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--worker-class", default="v41_worker.V41Worker", help="Mixed decode worker")
+    parser.add_argument(
+        "--pre-record", action=argparse.BooleanOptionalAction,
+        help="Record during engine warmup or on first decode (default: worker preset)",
+    )
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--prompt", type=Path, action="append", required=True, help="One JSON array of token IDs")
     parser.add_argument("--repeat", type=int, default=1)
@@ -55,9 +59,11 @@ def _arguments():
         ):
             parser.error(f"--output must not overwrite input {path}")
     if args.native:
-        if args.eager or args.allow_requantize or args.exact_kv or args.sha256:
+        if args.eager or args.pre_record is not None or args.allow_requantize or args.exact_kv or args.sha256:
             parser.error("PyPTO graph options require --decode")
     else:
+        if args.eager and args.pre_record:
+            parser.error("--pre-record is incompatible with --eager")
         if not args.sha256 or not re.fullmatch("[0-9a-f]{64}", args.sha256):
             parser.error("Mixed mode requires an independent --sha256")
     args.worker = "auto" if args.native else args.worker_class
@@ -79,6 +85,7 @@ def _model(args):
         speculative_config={"model": model, "method": "dspark", "num_speculative_tokens": ROWS - 1},
         engram_config={"cpu_offload": True, "dp_shared_memory": True},
         additional_config={
+            **({"dspark_pre_record": args.pre_record} if args.pre_record is not None else {}),
             "enable_flashcomm1": True, "enable_shared_expert_dp": True,
             "multistream_engram_overlap": False, "multistream_dsv4_dsa_overlap": False,
         },
@@ -328,6 +335,7 @@ def main():
         report = {
             "checkpoint": args.checkpoint, "draft_tokens": ROWS - 1,
             "worker": args.worker, "sha256": args.sha256, "allow_requantize": args.allow_requantize,
+            "pre_record_override": args.pre_record,
             "kv_conversion": None if args.native else os.environ["DSPARK_V41_REQUANTIZE"],
             "mode": "native" if args.native else os.environ["DSPARK_V41_MODE"],
             "results": results, "versions": _versions(), "init_seconds": ready, "kv_bytes": args.kv_bytes,

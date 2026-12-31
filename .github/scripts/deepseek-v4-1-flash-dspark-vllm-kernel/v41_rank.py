@@ -115,6 +115,12 @@ class DecodeRank:
             self.request.begin(prompt, anchor, pages, allow_requantize=self.allow_requantize)
             torch.npu.synchronize()
 
+    def prepare_graph(self):
+        """Record the decode graph during engine warmup, before any request."""
+        from vllm_async_results import pre_record
+
+        pre_record(self.capture, self.verify, self.record, rank_local_stage(self.group, "verify V4.1 recording"))
+
     def record(self):
         if self.graph is None:
             with rank_local_stage(self.group, "capture V4.1 decode"):

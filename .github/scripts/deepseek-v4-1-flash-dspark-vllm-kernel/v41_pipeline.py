@@ -16,22 +16,10 @@ import torch.distributed as dist
 from dspark_kernel import rank_local_stage
 from v41_rank import DecodeRank
 from v41_state import ROWS
-from vllm_async_results import AsyncResults, pre_record, result_group
+from vllm_async_results import AsyncResults, result_group
 
 
-class PreRecordedRank(DecodeRank):
-    """Use the synchronous result path to isolate the cost of lazy recording."""
-
-    def __init__(self, group, worker):
-        super().__init__(group, worker)
-        try:
-            pre_record(self.capture, self.verify, self.record, rank_local_stage(group, "verify V4.1 recording"))
-        except BaseException:
-            self.close()
-            raise
-
-
-class AsyncRank(PreRecordedRank):
+class AsyncRank(DecodeRank):
     delivery = None
     results = None
 

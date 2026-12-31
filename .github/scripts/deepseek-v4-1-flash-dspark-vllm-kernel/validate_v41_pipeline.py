@@ -156,49 +156,167 @@ def test_result_thread_rejects_wrong_device(local_rank, monkeypatch):
     assert local_rank.delivered == 1
 
 
-def test_async_worker_publishes_only_the_completed_ids(monkeypatch):
+@pytest.fixture
+def workers(monkeypatch):
     import importlib
     import sys
-    from concurrent.futures import Future
+
+    class NativeWorker:
+        def compile_or_warm_up_model(self):
+            return "native ready"
 
     def output(**fields):
         return SimpleNamespace(kv_connector_output=None, **fields)
 
-    monkeypatch.setitem(sys.modules, "v41_worker", SimpleNamespace(V41Worker=object))
-    monkeypatch.setitem(sys.modules, "vllm.v1.outputs", SimpleNamespace(
-        AsyncModelRunnerOutput=object, ModelRunnerOutput=output,
+    monkeypatch.setitem(sys.modules, "vllm_ascend.worker.worker", SimpleNamespace(NPUWorker=NativeWorker))
+    monkeypatch.setitem(sys.modules, "vllm.distributed", SimpleNamespace(
+        get_dp_group=lambda: SimpleNamespace(cpu_group=None),
     ))
-    monkeypatch.delitem(sys.modules, "v41_async_worker", raising=False)
+    monkeypatch.setitem(sys.modules, "vllm.v1.outputs", SimpleNamespace(
+        AsyncModelRunnerOutput=object, ModelRunnerOutput=output, DraftTokenIds=object, EMPTY_MODEL_RUNNER_OUTPUT=None,
+    ))
+    for name in ("v41_worker", "v41_async_worker"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
     try:
-        module = importlib.import_module("v41_async_worker")
-        worker = module.AsyncWorker()
-        worker.request_id = "first"
-        future = Future()
-        envelope = worker._output(future)
-        worker.request_id = "next"
-        assert envelope.get_kv_connector_output() is None and not future.done()
-        future.set_result((91, 87))
-        result = envelope.get_output()
-        assert result.req_ids == ["first"] and result.sampled_token_ids == [[91, 87]]
-        failed = Future()
-        failed.set_exception(RuntimeError("completion failed"))
-        with pytest.raises(RuntimeError, match="completion failed"):
-            worker._output(failed).get_output()
+        yield importlib.import_module("v41_async_worker")
     finally:
-        sys.modules.pop("v41_async_worker", None)
+        for name in ("v41_worker", "v41_async_worker"):
+            sys.modules.pop(name, None)
 
 
-def test_record_once_before_first_request(monkeypatch):
+def test_async_worker_publishes_only_the_completed_ids(workers):
+    from concurrent.futures import Future
+
+    worker = workers.AsyncWorker()
+    worker.request_id = "first"
+    future = Future()
+    envelope = worker._output(future)
+    worker.request_id = "next"
+    assert envelope.get_kv_connector_output() is None and not future.done()
+    future.set_result((91, 87))
+    result = envelope.get_output()
+    assert result.req_ids == ["first"] and result.sampled_token_ids == [[91, 87]]
+    failed = Future()
+    failed.set_exception(RuntimeError("completion failed"))
+    with pytest.raises(RuntimeError, match="completion failed"):
+        worker._output(failed).get_output()
+
+
+@pytest.mark.parametrize("worker_name,eager,override,early", [
+    ("V41Worker", False, None, False),
+    ("V41Worker", False, True, True),
+    ("PreRecordedWorker", False, None, True),
+    ("AsyncWorker", False, None, True),
+    ("AsyncWorker", False, False, False),
+    ("V41Worker", True, None, False),
+    ("AsyncWorker", True, None, False),
+])
+def test_recording_and_delivery_are_independent(workers, monkeypatch, worker_name, eager, override, early):
+    import sys
+
+    import smoke_v41
+    import v41_rank
+
+    argv = ["smoke", "--model", ".", "--prompt", "p", "--decode", ".", "--sha256", "a" * 64, "--output", "out"]
+    if worker_name != "V41Worker":
+        argv += ["--worker-class", "v41_async_worker." + worker_name]
+    if override is not None:
+        argv.append("--pre-record" if override else "--no-pre-record")
+    if eager:
+        argv.append("--eager")
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(LLM=lambda **kwargs: SimpleNamespace(**kwargs)))
+    config = smoke_v41._model(smoke_v41._arguments())
+    assert config.worker_cls.rsplit(".", 1)[1] == worker_name
     calls = []
+    graph = SimpleNamespace(replay=lambda: calls.append("replay"))
+    npu = _fake_npu(0)
+    npu.empty_cache = npu.synchronize = lambda: None
+    npu.NPUGraph = lambda: graph
+    npu.graph = lambda g: nullcontext()
+    monkeypatch.setattr(torch, "npu", npu, raising=False)
+    monkeypatch.setattr(v41_rank, "rank_local_stage", lambda *args: nullcontext())
     monkeypatch.setattr(pipeline, "rank_local_stage", lambda *args: nullcontext())
-    monkeypatch.setattr(DecodeRank, "__init__", lambda self, group, worker: setattr(self, "capture", worker))
-    monkeypatch.setattr(DecodeRank, "record", lambda self: calls.append("record"))
-    monkeypatch.setattr(DecodeRank, "verify", lambda self: calls.append("verify"))
-    monkeypatch.setattr(DecodeRank, "close", lambda self: calls.append("close"))
-    pipeline.PreRecordedRank(None, True)
-    with pytest.raises(ValueError, match="capture"):
-        pipeline.PreRecordedRank(None, False)
-    assert calls == ["verify", "record", "close"]
+    monkeypatch.setattr(pipeline, "result_group", lambda group: None)
+    monkeypatch.setattr(dist, "broadcast", lambda *args, **kwargs: None)
+    monkeypatch.setattr(pipeline.AsyncRank, "_slot", lambda self: torch.empty(ROWS + 1, dtype=torch.int32))
+
+    def init(rank, group, worker):
+        rank.group, rank.device, rank.capture = group, SimpleNamespace(index=0), not eager
+        rank.graph, rank.limit = None, None
+        rank.runtime = SimpleNamespace(drain=lambda: calls.append("drain"))
+        rank.kernel = SimpleNamespace(submit=lambda values: calls.append("submit"))
+        rank.rank = rank.leader = 0
+        rank.request = SimpleNamespace(active=False, generation=1, values={
+            "accepted_counts": torch.tensor([1]),
+            "accepted_ids": torch.arange(1, ROWS + 1, dtype=torch.int32).unsqueeze(0),
+        })
+        rank.verify = lambda: calls.append("verify")
+
+    monkeypatch.setattr(DecodeRank, "__init__", init)
+    monkeypatch.setattr(DecodeRank, "close", lambda self: None)
+    original_init = pipeline.AsyncRank.__init__
+
+    def checked_init(*args):
+        original_init(*args)
+        assert not calls
+
+    monkeypatch.setattr(pipeline.AsyncRank, "__init__", checked_init)
+    worker = getattr(workers, worker_name)()
+    worker.vllm_config = config
+    assert worker.compile_or_warm_up_model() == "native ready"
+    rank = worker.fused
+    try:
+        assert isinstance(rank, pipeline.AsyncRank) == (worker_name == "AsyncWorker")
+        assert calls == (["verify", "drain", "submit"] if early else [])
+        rank.start(3)
+        rank.request.active = True
+        for i in range(2):
+            rank.request.values["accepted_ids"][0, 0] = 71 + i
+            result = rank.step()
+            if worker_name == "AsyncWorker":
+                assert not result.done()
+                rank.delivery.events[i].ready.set()
+                result = result.result(timeout=10)
+            assert list(result) == [71 + i]
+        assert rank.delivered_ids == [71, 72]
+        assert calls.count("submit") == (2 if eager else 1)
+        assert calls.count("replay") == (0 if eager else 2)
+        assert (rank.graph is None) == eager
+    finally:
+        rank.close()
+
+
+def test_prepare_error_releases_unpublished_worker(workers, monkeypatch):
+    calls = []
+    npu = _fake_npu(0)
+    npu.empty_cache = lambda: None
+    monkeypatch.setattr(torch, "npu", npu, raising=False)
+
+    def fail():
+        raise RuntimeError("record failed")
+
+    worker = workers.PreRecordedWorker()
+    worker.vllm_config = SimpleNamespace(additional_config={})
+    worker.rank_type = lambda *args: SimpleNamespace(
+        capture=True, prepare_graph=fail, close=lambda: calls.append("close"),
+    )
+    with pytest.raises(RuntimeError, match="record failed"):
+        worker.compile_or_warm_up_model()
+    assert calls == ["close"] and not hasattr(worker, "fused")
+
+
+@pytest.mark.parametrize("mode", [["--native"], ["--decode", ".", "--sha256", "a" * 64, "--eager"]])
+def test_reject_recording_without_capture(monkeypatch, mode):
+    import sys
+
+    from smoke_v41 import _arguments
+
+    monkeypatch.setattr(sys, "argv", ["smoke", "--model", ".", "--prompt", "p", "--output", "out",
+                                      *mode, "--pre-record"])
+    with pytest.raises(SystemExit) as exc:
+        _arguments()
+    assert exc.value.code == 2
 
 
 def _distributed(rank, rendezvous):
@@ -252,6 +370,12 @@ def test_timing_requires_identical_work_and_counts_all_intervals():
     after = deepcopy(before)
     after["worker"] = "async"
     report = compare([before, after])
+    eager = dict(before, mode="eager")
+    assert compare([eager, dict(after, mode="eager")])[1]["mode"] == "eager"
+    with pytest.raises(ValueError, match="decode mode"):
+        compare([eager, after])
+    with pytest.raises(ValueError, match="pre-record"):
+        compare([eager, dict(eager, pre_record_override=True)])
     assert report[0]["requests"][0] == {
         "ttft_ms": 2000, "first_to_second_ms": 2000, "after_second_ms_per_token": 2000,
         "request_ms": 9000, "start_to_last_ms": 11000,
