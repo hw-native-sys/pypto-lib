@@ -10,12 +10,18 @@
 # ci: no-sim
 """Validate one sequence-parallel C1A reuse attention and its grouped TP MoE."""
 
-if __name__ == "__main__" and not __package__:
+if __name__ == "__main__":
     import sys
-    from pathlib import Path
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    __package__ = "models.deepseek_v4_1_flash_lowlat"
+    if not __package__:
+        from pathlib import Path
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        __package__ = "models.deepseek_v4_1_flash_lowlat"
+
+    # Match the standalone MoE smoke shape before config and the externs bind their expert counts.
+    if not any(arg.partition("=")[0] in ("--tokens", "--num-routed-experts") for arg in sys.argv[1:]):
+        sys.argv.extend(("--num-routed-experts", "12"))
 
 import argparse
 
