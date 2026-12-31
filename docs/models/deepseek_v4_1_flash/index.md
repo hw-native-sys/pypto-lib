@@ -166,13 +166,15 @@ in recurrent state. Markov confidence weights use BF16.
 
 To admit joining requests without draining an asynchronous decode pipeline,
 `l3_decode_fwd_dspark` and `l2_decode_fwd_dspark` also accept per-step slot
-initialization tensors (`init_slot_mask` of shape `[B]` `INT32`,
-`init_state_tokens` of shape `[B, K + 1]` `INT64`, and `init_state_meta` of
-shape `[B, 16]` `INT32`, with a leading `EP_SIZE` dimension on L3). Before the
-drafter reads recurrent state, any slot with `init_slot_mask[slot] != 0` copies
-its staged token row and 9-element metadata header into the resident
-`state_tokens` and `state_meta` buffers; zero entries leave resident state
-untouched.
+initialization tensors sized to the dynamic resident state-table capacity `S`
+(`STATE_SLOTS_DYN >= B`, matching `state_tokens` and `state_meta`):
+`init_slot_mask` of shape `[S]` `INT32`, `init_state_tokens` of shape
+`[S, K + 1]` `INT64`, and `init_state_meta` of shape `[S, 16]` `INT32` (with a
+leading `EP_SIZE` dimension on L3). Before the drafter reads recurrent state,
+any slot with `init_slot_mask[slot] != 0` copies its staged token row and
+9-element metadata header into the resident `state_tokens` and `state_meta`
+buffers (clearing `STATE_DRAFT_COUNT` to `0`); zero entries leave resident
+state untouched.
 
 Set `--decode-batch` to the request capacity **per rank**. Supported
 capacities are 1 through 64, 128 and 256. Each request has space for `K + 1`
@@ -181,8 +183,9 @@ verification rows. In the standalone `decode_fwd_dspark.py` fixture,
 With `--decode-batch 256 --active-requests 256` on eight physical cards,
 one call submits 2,048 requests with 8,192 rows at K=3 or 12,288 rows at K=5.
 
-The per-rank persistent MTP pool uses `max(65, B + 1)` slots, including
-reserved slot 0. Each slot has K rows. The row count is `P = max(65, B + 1) * K`.
+The per-rank compact MTP pool is scratch storage scoped to a single decode step
+and uses `max(65, B + 1)` slots, including reserved slot 0. Each slot has K
+rows. The row count is `P = max(65, B + 1) * K`.
 
 | Tensor | Shape | Dtype |
 |---|---|---|
@@ -191,11 +194,14 @@ reserved slot 0. Each slot has K rows. The row count is `P = max(65, B + 1) * K`
 | `mtp_logprobs_index_pool` | `[P, 1024]` | INT32 |
 | `mtp_logprobs_pool` | `[P, 1024]` | FP32 |
 
-Logical slot `s` maps to physical slot `s+1`; zero-based proposal `j` is stored
-at row `(s+1)*K+j`. Initialize each reserved slot-0 row with token
-`vocab_size-1`, confidence 1, candidate IDs `[vocab_size-1, 1, ..., 1023]`,
-and log probabilities `[0, -inf, ...]`. Other rows hold the proposal
-tokens, confidence scores, unsorted candidate IDs, and normalized log probabilities.
+Each active batch row `req` (`0 <= req < B`) that owns a fresh proposal writes
+to physical pool slot `req + 1`; zero-based proposal `j` is stored at row
+`(req + 1) * K + j` and read back by `decode_prepare` / `sample` via the
+winning batch-row owner in the same step. Initialize each reserved slot-0 row
+with token `vocab_size-1`, confidence 1, candidate IDs
+`[vocab_size-1, 1, ..., 1023]`, and log probabilities `[0, -inf, ...]`. Other
+rows hold the current step's proposal tokens, confidence scores, unsorted
+candidate IDs, and normalized log probabilities.
 
 The distributed entry adds an `EP_SIZE` leading dimension to the per-rank
 shapes. Recompile the model and reinitialize the MTP state when migrating

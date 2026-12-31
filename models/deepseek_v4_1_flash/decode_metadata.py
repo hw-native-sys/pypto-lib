@@ -21,6 +21,7 @@ ROPE_ROWS_DYN = pl.dynamic("DECODE_DSPARK_ROPE_ROWS_DYN")
 WINDOW_TABLE_DYN = pl.dynamic("DSPARK_WINDOW_TABLE_DYN")
 C2A_TABLE_DYN = pl.dynamic("DECODE_C2A_TABLE_DYN")
 C1A_TABLE_DYN = pl.dynamic("DECODE_C1A_TABLE_DYN")
+STATE_SLOTS_DYN = pl.dynamic("DSPARK_STATE_SLOTS_DYN")
 
 # model config
 STATE_VALID = 0
@@ -47,43 +48,55 @@ MAX_TOKEN_PADDED = (MAX_TOKEN + 15) // 16 * 16
 PACK_X_HC_TILE = D if MAX_TOKEN_PADDED >= 64 else D // 2 if MAX_TOKEN_PADDED >= 32 else D // 4
 PREPARE_STARTS = DECODE_BATCH + 1
 REQUEST_TILE = (DECODE_BATCH + 7) // 8 * 8
+INIT_MASK_TILE = 64
 PUBLISH_META_TILE = 8
 
 
 @pl.jit.inline(auto_scope=False)
 def apply_dspark_slot_inits(
-    init_slot_mask: pl.Tensor[[DECODE_BATCH], pl.INT32],
-    init_state_tokens: pl.Tensor[[DECODE_BATCH, STATE_TOKEN_WIDTH], pl.INT64],
-    init_state_meta: pl.Tensor[[DECODE_BATCH, REJECTION_STATE_META_WIDTH], pl.INT32],
-    state_tokens: pl.InOut[pl.Tensor[[DECODE_BATCH, STATE_TOKEN_WIDTH], pl.INT64]],
-    state_meta: pl.InOut[pl.Tensor[[DECODE_BATCH, REJECTION_STATE_META_WIDTH], pl.INT32]],
+    init_slot_mask: pl.Tensor[[STATE_SLOTS_DYN], pl.INT32],
+    init_state_tokens: pl.Tensor[[STATE_SLOTS_DYN, STATE_TOKEN_WIDTH], pl.INT64],
+    init_state_meta: pl.Tensor[[STATE_SLOTS_DYN, REJECTION_STATE_META_WIDTH], pl.INT32],
+    state_tokens: pl.InOut[pl.Tensor[[STATE_SLOTS_DYN, STATE_TOKEN_WIDTH], pl.INT64]],
+    state_meta: pl.InOut[pl.Tensor[[STATE_SLOTS_DYN, REJECTION_STATE_META_WIDTH], pl.INT32]],
 ):
     """Apply per-step staged DSpark slot headers into resident decode state."""
-    flat_init_mask = pl.reshape(init_slot_mask, [1, DECODE_BATCH])
+    init_slot_mask.bind_dynamic(0, STATE_SLOTS_DYN)
+    init_state_tokens.bind_dynamic(0, STATE_SLOTS_DYN)
+    init_state_meta.bind_dynamic(0, STATE_SLOTS_DYN)
+    state_tokens.bind_dynamic(0, STATE_SLOTS_DYN)
+    state_meta.bind_dynamic(0, STATE_SLOTS_DYN)
+    state_slots = pl.tensor.dim(state_tokens, 0)
+    flat_init_mask = pl.reshape(init_slot_mask, [1, state_slots])
     for _core in pl.spmd(1, name_hint="apply_dspark_slot_inits"):
-        mask_tile = pl.load(flat_init_mask, [0, 0], [1, REQUEST_TILE], [1, DECODE_BATCH])
-        for slot in pl.range(DECODE_BATCH):
-            if pl.tile.read(mask_tile, [0, slot]) != 0:
-                tokens_tile = pl.load(init_state_tokens, [slot, 0], [1, 8], [1, STATE_TOKEN_WIDTH])
-                pl.store(
-                    pl.set_validshape(tokens_tile, 1, STATE_TOKEN_WIDTH),
-                    [slot, 0],
-                    state_tokens,
-                )
-                meta_tile = pl.load(init_state_meta, [slot, 0], [1, 16], [1, STATE_META_WIDTH])
-                pl.store(
-                    pl.set_validshape(meta_tile, 1, STATE_META_WIDTH),
-                    [slot, 0],
-                    state_meta,
-                )
+        for base in pl.range(0, state_slots, INIT_MASK_TILE):
+            chunk = pl.min(INIT_MASK_TILE, state_slots - base)
+            mask_tile = pl.load(flat_init_mask, [0, base], [1, INIT_MASK_TILE], [1, chunk])
+            for offset in pl.range(chunk):
+                if pl.tile.read(mask_tile, [0, offset]) != 0:
+                    slot = base + offset
+                    tokens_tile = pl.load(init_state_tokens, [slot, 0], [1, 8], [1, STATE_TOKEN_WIDTH])
+                    pl.store(
+                        pl.set_validshape(tokens_tile, 1, STATE_TOKEN_WIDTH),
+                        [slot, 0],
+                        state_tokens,
+                    )
+                    meta_tile = pl.load(init_state_meta, [slot, 0], [1, 16], [1, STATE_META_WIDTH])
+                    # Compact MTP pool rows are batch-row-indexed per step; clear any staged draft count.
+                    pl.tile.write(meta_tile, [0, STATE_DRAFT_COUNT], pl.cast(0, pl.INT32))
+                    pl.store(
+                        pl.set_validshape(meta_tile, 1, STATE_META_WIDTH),
+                        [slot, 0],
+                        state_meta,
+                    )
 
 
 @pl.jit.inline(auto_scope=False)
 def decode_prepare(
     slot_ids: pl.Tensor[[DECODE_BATCH], pl.INT32],
     generations: pl.Tensor[[DECODE_BATCH], pl.INT32],
-    state_tokens: pl.InOut[pl.Tensor[[DECODE_BATCH, STATE_TOKEN_WIDTH], pl.INT64]],
-    state_meta: pl.InOut[pl.Tensor[[DECODE_BATCH, REJECTION_STATE_META_WIDTH], pl.INT32]],
+    state_tokens: pl.InOut[pl.Tensor[[STATE_SLOTS_DYN, STATE_TOKEN_WIDTH], pl.INT64]],
+    state_meta: pl.InOut[pl.Tensor[[STATE_SLOTS_DYN, REJECTION_STATE_META_WIDTH], pl.INT32]],
     draft_ids: pl.Tensor[[DECODE_BATCH, DSPARK_QUERY_WIDTH], pl.INT32],
     proposal_owner: pl.Tensor[[DECODE_BATCH], pl.INT32],
     committed: pl.Out[pl.Tensor[[DECODE_BATCH], pl.INT32]],
@@ -109,10 +122,13 @@ def decode_prepare(
 ):
     """Publish the draft block and prepare its target verification rows."""
     embedding_weight.bind_dynamic(0, VOCAB_DYN)
+    state_tokens.bind_dynamic(0, STATE_SLOTS_DYN)
+    state_meta.bind_dynamic(0, STATE_SLOTS_DYN)
     window_table.bind_dynamic(1, WINDOW_TABLE_DYN)
     c2a_table.bind_dynamic(1, C2A_TABLE_DYN)
     c1a_table.bind_dynamic(1, C1A_TABLE_DYN)
     padded_ids = pl.create_tensor([MAX_TOKEN_PADDED], dtype=pl.INT64)
+    state_slots = pl.tensor.dim(state_tokens, 0)
     table_pages = pl.tensor.dim(window_table, 1)
     c2a_pages = pl.tensor.dim(c2a_table, 1)
     c1a_pages = pl.tensor.dim(c1a_table, 1)
@@ -147,7 +163,7 @@ def decode_prepare(
                 width = pl.cast(0, pl.INT32)
                 published = pl.cast(0, pl.INT32)
                 slot = pl.read(slot_ids, [request])
-                if request < local_batch and slot >= 0 and slot < DECODE_BATCH:
+                if request < local_batch and slot >= 0 and slot < state_slots:
                     header = pl.load(state_meta, [slot, 0], [1, 16], [1, STATE_META_WIDTH])
                     valid = pl.tile.read(header, [0, STATE_VALID])
                     generation = pl.tile.read(header, [0, STATE_GENERATION])
@@ -155,11 +171,10 @@ def decode_prepare(
                     anchor = pl.tile.read(header, [0, STATE_ANCHOR])
                     limit = pl.tile.read(header, [0, STATE_LIMIT])
                     if valid == 1 and generation == expected and anchor < limit:
-                        owner = pl.tile.read(owners, [0, slot])
-                        count = pl.tile.read(header, [0, STATE_DRAFT_COUNT])
+                        owner = pl.tile.read(owners, [0, request])
+                        count = pl.cast(0, pl.INT32)
                         if owner >= 0:
                             count = pl.cast(DSPARK_QUERY_WIDTH, pl.INT32)
-                        count = pl.max(pl.min(count, DSPARK_QUERY_WIDTH), 0)
                         width = pl.cast(1, pl.INT32)
                         if anchor + count < limit:
                             width = pl.cast(count + 1, pl.INT32)
@@ -175,13 +190,13 @@ def decode_prepare(
                                 token = pl.tile.read(tokens, [0, offset])
                             position = pl.cast(anchor + offset, pl.INT32)
                             mapped_request = pl.cast(request, pl.INT32)
-                            if offset > 0:
-                                # The preceding logit row verifies this token.
+                            if offset > 0 and owner >= 0:
+                                # The preceding logit row verifies this token against owner's compact pool block.
                                 proposal_row = row - 1
                                 pair = pl.full([1, SAMPLED_IDS_PAD], dtype=pl.INT32, value=-1)
                                 pl.write(pair, [0, 0], pl.cast(token, pl.INT32))
-                                pl.write(pair, [0, 1], pl.cast(slot, pl.INT32))
-                                pool_row = (slot + 1) * DSPARK_QUERY_WIDTH + offset - 1
+                                pl.write(pair, [0, 1], pl.cast(owner, pl.INT32))
+                                pool_row = (owner + 1) * DSPARK_QUERY_WIDTH + offset - 1
                                 pl.write(pair, [0, 2], pl.cast(pool_row, pl.INT32))
                                 proposals[proposal_row : proposal_row + 1, :] = pair
                         if offset == 0 and owner == request:
@@ -292,8 +307,8 @@ def decode_accept(
     generations: pl.Tensor[[DECODE_BATCH], pl.INT32],
     active_widths: pl.Tensor[[DECODE_BATCH], pl.INT32],
     sampled_ids: pl.Tensor[[MAX_TOKEN, SAMPLED_IDS_PAD], pl.INT32],
-    state_tokens: pl.Tensor[[DECODE_BATCH, STATE_TOKEN_WIDTH], pl.INT64],
-    state_meta: pl.Tensor[[DECODE_BATCH, REJECTION_STATE_META_WIDTH], pl.INT32],
+    state_tokens: pl.Tensor[[STATE_SLOTS_DYN, STATE_TOKEN_WIDTH], pl.INT64],
+    state_meta: pl.Tensor[[STATE_SLOTS_DYN, REJECTION_STATE_META_WIDTH], pl.INT32],
     accepted_ids: pl.Tensor[[DECODE_BATCH, DECODE_SEQ], pl.INT32],
     accepted_counts: pl.Tensor[[DECODE_BATCH], pl.INT32],
     num_sampled: pl.Tensor[[DECODE_BATCH], pl.INT32],
@@ -312,8 +327,11 @@ def decode_accept(
     use_accept_control: pl.constexpr = False,
 ):
     """Accept proposals by slot owner and publish each request's context and query rows."""
+    state_tokens.bind_dynamic(0, STATE_SLOTS_DYN)
+    state_meta.bind_dynamic(0, STATE_SLOTS_DYN)
     block_tables.bind_dynamic(2, TABLE_DYN)
     rope_table.bind_dynamic(0, ROPE_ROWS_DYN)
+    state_slots = pl.tensor.dim(state_tokens, 0)
     flat_slot_ids = pl.reshape(slot_ids, [1, DECODE_BATCH])
     flat_generations = pl.reshape(generations, [1, DECODE_BATCH])
     flat_widths = pl.reshape(active_widths, [1, DECODE_BATCH])
@@ -334,7 +352,7 @@ def decode_accept(
             owner = pl.cast(request, pl.INT32)
             owned_slot = pl.cast(0, pl.INT32)
             owned_slot = pl.read(cached_slots, [0, request])
-            if owned_slot >= 0 and owned_slot < DECODE_BATCH:
+            if owned_slot >= 0 and owned_slot < state_slots:
                 owner = owned_slot
             # Keep all requests for the same slot on one worker in request order.
             if pl.cast(owner, pl.INDEX) % stride == _core:
@@ -347,7 +365,7 @@ def decode_accept(
                 slot = owned_slot
                 width = pl.cast(0, pl.INT32)
                 width = pl.read(cached_widths, [0, request])
-                if slot >= 0 and slot < DECODE_BATCH and (width > 0) and (width <= DECODE_SEQ):
+                if slot >= 0 and slot < state_slots and (width > 0) and (width <= DECODE_SEQ):
                     meta_row = pl.load(state_meta, [slot, 0], [1, 16], [1, STATE_META_WIDTH])
                     valid = pl.read(meta_row, [0, STATE_VALID])
                     generation = pl.read(meta_row, [0, STATE_GENERATION])
