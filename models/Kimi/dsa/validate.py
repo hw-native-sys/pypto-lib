@@ -170,6 +170,25 @@ def _index_batch_check(layer):
             p.check()
             validate_golden({"index_batch": actual}, {"index_batch": expected}, atol=0, rtol=0)
 
+        if width == full_width:
+            # Give every 14K chunk a distinct key. Every new score clears the
+            # previous cutoff with positive weights and none do with negative weights.
+            updated = decode_step(p.device, [limit] * count, table)
+            for dst, source in zip(step[:6], updated[:6], strict=True):
+                dst.copy_(source)
+            q.fill_(code)
+            values = (1 + torch.arange(width) // 112).float().to(FP8).view(torch.uint8)
+            levels = torch.zeros(len(cache.keys), dtype=torch.uint8)
+            levels[table[0, :-2].long()] = values[:-2]
+            levels[width + 1:] = values[-2:].repeat(count)
+            cache.keys.copy_(levels[:, None, None, None].expand(cache.keys.shape).contiguous())
+            for sign in (1., -1.):
+                scores.fill_(sign)
+                expected = select(q, qs, scores, cache, step, scaled=True)
+                graph.replay()
+                p.check()
+                validate_golden({"index_cutoff": actual}, {"index_cutoff": expected}, atol=0, rtol=0)
+
 
 def _prefill_pack_check(device):
     # Exact BF16 inputs put 92 and 216 halfway between adjacent E4M3 codes.

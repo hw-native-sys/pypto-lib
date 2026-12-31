@@ -40,9 +40,14 @@ The indexer maintains separate key and scale pages.
   per request for 28 to 32 requests. It scores all eight queries
   together. At 16 requests, two Cubes split each request's key pages
   into disjoint ranges. They write into the same eight score rows.
-  A second launch on the same stream reads each complete row for TopK.
-  Both paths apply ReLU before weighting, keep causal prefixes in
-  logical page order and return ordered Top-2048 IDs.
+  A Vector barrier orders the score writes before TopK in the same
+  launch. All Vector cores participate, including those with no pages.
+  Both paths apply ReLU before weighting and read each complete
+  causal prefix in logical page order. TopK prefetches the next
+  14,336 scores while processing the current chunk. It keeps the
+  previous 2,048 winners first and admits new scores only above the
+  previous cutoff. Earlier keys thus win ties at that cutoff.
+  The result contains ordered logical IDs.
   Other batches, narrower tables and devices with too few available
   cores use the CANN operator. For 28 or more requests with at least
   512 columns, that fallback selects 16 requests and then the rest.
@@ -156,8 +161,10 @@ At the request and table-width thresholds, graph replay compares
 ordered IDs against a single Indexer call. It covers tied keys,
 unequal lengths, changed page mappings and a partial request group.
 With 16 and 32 requests and 801 columns, it checks the CANN reference
-after changing two live lengths to 8 and 2049. A final replay shortens
+after changing two live lengths to 8 and 2049. Another replay shortens
 every request to one page, leaving the second Cube in each pair idle.
+Two further replays use rising and falling score levels to check the
+cases where every new score clears the cutoff and where none do.
 Decode projections and Q-A normalization are compared with Torch
 at 8, 136 and 256 tokens.
 Two 32-request cases exercise reversed physical pages, zero groups,

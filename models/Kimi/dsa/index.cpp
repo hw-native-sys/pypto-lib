@@ -37,9 +37,160 @@ __aicore__ inline void BatchMulWeightAndReduceSumMX<float, uint16_t, float>(
 } // namespace vector1
 
 namespace QLIV2Kernel {
+__simd_vf__ void GatherCandidates(__ubuf__ uint16_t *dst, __ubuf__ uint16_t *src,
+                                  __ubuf__ uint16_t *positions, uint32_t valid, uint16_t repeats) {
+    auto all = Reg::CreateMask<uint16_t, Reg::MaskPattern::ALL>();
+    Reg::RegTensor<uint16_t> ids, values, zero;
+    Reg::Duplicate(zero, uint16_t{0});
+    for (uint16_t i = 0; i < repeats; ++i) {
+        auto active = Reg::UpdateMask<uint16_t>(valid);
+        Reg::LoadAlign<uint16_t, Reg::LoadDist::DIST_NORM>(ids, positions + i * 128);
+        // Explicitly zero masked indices, including every lane of a fully padded vector.
+        Reg::Select(ids, ids, zero, active);
+        Reg::Gather(values, src, ids, all);
+        Reg::Select(values, values, zero, active);
+        Reg::StoreAlign<uint16_t, Reg::StoreDist::DIST_NORM>(dst + i * 128, values, all);
+    }
+}
+
+constexpr uint32_t Keep = 2048;
+constexpr uint32_t Chunk = TRUNK_LEN_14K;
+constexpr uint32_t Window = Chunk + Keep;
+static_assert(Window == 16384);
+
+// Positions below Keep refer to the previous winners. The rest index the new chunk.
+__aicore__ inline void MergeChunk(LocalTensor<uint16_t> input, LocalTensor<uint16_t> output,
+                                  LocalTensor<uint16_t> qk, LocalTensor<uint32_t> ids,
+                                  LocalTensor<uint32_t> scratch, uint32_t count, uint32_t j, bool last) {
+    // The 128 KiB QK buffer is idle after the last page. Its first quarter holds a score window.
+    auto positions = qk[Window];
+    auto compact = qk[2 * Window];
+    auto remapped = qk[3 * Window];
+    // Match the arch35 B16 TopK workspace, including its 64-word threshold slot.
+    LocalTensor<uint32_t> history[2] = {ids, scratch};
+    auto histogram = scratch[Keep];
+    auto high = histogram[256];
+    auto low = high[256];
+    auto kth = low[256];
+    auto chosen = kth[64].ReinterpretCast<uint16_t>();
+    if (j == 1) {
+        CreateVecIndex(positions.ReinterpretCast<int16_t>(), int16_t{0}, Keep);
+    } else {
+        // The old winners precede the new scores. A tie at the previous cutoff cannot displace one.
+        topkb16gather::FindIdxGTOutputVFImpl(
+            reinterpret_cast<__ubuf__ uint16_t *>(positions[Keep].GetPhyAddr()),
+            reinterpret_cast<__ubuf__ uint16_t *>(input[Keep].GetPhyAddr()), Keep,
+            reinterpret_cast<__ubuf__ uint32_t *>(kth.GetPhyAddr()), (count - Keep) / 128);
+        uint32_t valid = GetSpr<SpecialPurposeReg::AR>() / sizeof(uint16_t);
+        uint32_t aligned = QLIV2Common::Align(valid, 256U);
+        DataCopy(compact, input, Keep);
+        PipeBarrier<PIPE_V>();
+        if (aligned) {
+            GatherCandidates(reinterpret_cast<__ubuf__ uint16_t *>(compact[Keep].GetPhyAddr()),
+                             reinterpret_cast<__ubuf__ uint16_t *>(input.GetPhyAddr()),
+                             reinterpret_cast<__ubuf__ uint16_t *>(positions[Keep].GetPhyAddr()),
+                             valid, aligned / 128);
+        }
+        count = Keep + aligned;
+        input = compact;
+        PipeBarrier<PIPE_V>();
+    }
+    if (last) {
+        topkb16gather::QLiV2TopKVF<false>(chosen, output, input, histogram, high, low, kth, Keep, count);
+    } else {
+        topkb16gather::QLiV2TopKVF<true>(chosen, output, input, histogram, high, low, kth, Keep, count);
+    }
+    PipeBarrier<PIPE_V>();
+    if (j == 1) {
+        Cast(history[1], chosen, RoundMode::CAST_NONE, Keep);
+    } else {
+        // Restore each compacted position before resolving the logical ID in the full key sequence.
+        topkb16gather::FindValueOutputVFImpl(
+            reinterpret_cast<__ubuf__ uint16_t *>(remapped.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ uint16_t *>(positions.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ uint16_t *>(chosen.GetPhyAddr()), Keep / 128);
+        PipeBarrier<PIPE_V>();
+        topkb16gather::QLiV2TopKGatherVF(history[j % 2], output, input, remapped,
+                                         history[(j + 1) % 2], Keep, (j - 1) * Chunk - Keep, count);
+    }
+    if (last && j % 2) {
+        PipeBarrier<PIPE_V>();
+        DataCopy(ids, history[1], Keep);
+    }
+}
+
+template <>
+__aicore__ inline void QLIV2Vector<KimiIndex>::ProcessTopK(const QLIV2Common::RunInfo &info) {
+    // One or two Cubes per request write the same eight rows in logical key order.
+    const bool paired = constInfo_.batchSize == 16;
+    const uint32_t rows = paired ? 2 : 4;
+    const uint32_t first = (blockId_ % (paired ? 4 : 2)) * rows;
+    LocalTensor<uint16_t> slots[2] = {mrgValueLocal_, resMm1UB_.ReinterpretCast<uint16_t>()};
+    auto ids = indicesOutLocal_.ReinterpretCast<int32_t>();
+    DataCopyPadExtParams<uint16_t> pad{true, 0, 0, 0};
+    SetFlag<HardEvent::MTE3_MTE2>(MTE3_MTE2_EVENT);
+    WaitFlag<HardEvent::MTE3_MTE2>(MTE3_MTE2_EVENT);
+    for (uint32_t row = first; row < first + rows; ++row) {
+        const int32_t visible = static_cast<int32_t>(info.actS2SizeOrig) - 7 + static_cast<int32_t>(row);
+        WaitFlag<HardEvent::V_MTE2>(TOPK_V_MTE2_EVENT);
+        WaitFlag<HardEvent::MTE3_V>(TOPK_MTE3_V_EVENT);
+        if (visible < static_cast<int32_t>(Keep)) {
+            Duplicate(ids, -1, Keep);
+            if (visible > 0) {
+                PipeBarrier<PIPE_V>();
+                CreateVecIndex(ids, 0, static_cast<uint32_t>(visible));
+            }
+        } else {
+            const uint64_t base = static_cast<uint64_t>(row) * constInfo_.kSeqSize;
+            const uint32_t chunks = (visible + Chunk - 1) / Chunk;
+            uint32_t count = 0;
+            // Prefetch chunk j into the suffix as the SDK writes survivors from j-1
+            // into the prefix. Retain 14K chunk boundaries and the SDK tie order.
+            for (uint32_t j = 0; j <= chunks; ++j) {
+                auto input = slots[(j + 1) % 2];
+                auto output = slots[j % 2];
+                uint32_t next = 0;
+                if (j > 0) {
+                    WaitFlag<HardEvent::MTE2_V>(TOPK_MTE2_V_EVENT);
+                }
+                if (j < chunks) {
+                    if (j > 1) {
+                        WaitFlag<HardEvent::V_MTE2>(V_MTE2_EVENT2);
+                    }
+                    const uint32_t prefix = j == 0 ? 0 : Keep;
+                    const uint32_t take = j + 1 < chunks ? Chunk : visible - j * Chunk;
+                    next = prefix + QLIV2Common::Align(take, 256U);
+                    if (take % 256) {
+                        Duplicate(output[next - 256], uint16_t{0}, 256U);
+                        SetFlag<HardEvent::V_MTE2>(V_MTE2_EVENT3);
+                        WaitFlag<HardEvent::V_MTE2>(V_MTE2_EVENT3);
+                    }
+                    DataCopyExtParams copy{1, take * 2, 0, 0, 0};
+                    DataCopyPad(output[prefix], scoreGm[base + j * Chunk], copy, pad);
+                    SetFlag<HardEvent::MTE2_V>(TOPK_MTE2_V_EVENT);
+                }
+                if (j > 0) {
+                    MergeChunk(input, output, slots[1], indicesOutLocal_, topkSharedTmpLocal_, count, j, j == chunks);
+                    if (j + 1 < chunks) {
+                        SetFlag<HardEvent::V_MTE2>(V_MTE2_EVENT2);
+                    }
+                    PipeBarrier<PIPE_V>();
+                }
+                count = next;
+            }
+        }
+        SetFlag<HardEvent::V_MTE2>(TOPK_V_MTE2_EVENT);
+        SetFlag<HardEvent::V_MTE3>(TOPK_V_MTE3_EVENT);
+        WaitFlag<HardEvent::V_MTE3>(TOPK_V_MTE3_EVENT);
+        DataCopy(indiceOutGm[info.indiceOutOffset + row * Keep], ids, Keep);
+        SetFlag<HardEvent::MTE3_V>(TOPK_MTE3_V_EVENT);
+    }
+}
+
 template <>
 __aicore__ inline void QLIV2Preload<KimiIndex>::SplitCoreByAICPU(
     uint32_t core, uint32_t, GlobalTensor<uint32_t> &) {
+    static_assert(M_BASE_SIZE == 256 && S2_BASE_SIZE == 128, "Expected a 128 KiB QK buffer per AIV");
     // Each request owns eight score rows. Two Cubes split their pages at R=16.
     qliV2KernelConstInfo.s1BaseSize = 8;
     qliV2KernelConstInfo.mBaseSize = 256;
@@ -79,8 +230,24 @@ __aicore__ inline void QLIV2Preload<KimiIndex>::ProcessBaseBlock(
     }
 }
 
+constexpr AscendC::SyncAllConfig ScoreReady{PIPE_MTE3, PIPE_MTE2};
+
 template <>
-__aicore__ inline void QLIV2Preload<KimiIndex>::ProcessDecode() {}
+__aicore__ inline void QLIV2Preload<KimiIndex>::ProcessDecode() {
+    if ASCEND_IS_AIV {
+        if (qliV2KernelConstInfo.batchSize == 16) {
+            // All 64 AIVs join, including the idle halves of single-page requests.
+            AscendC::SyncAll<true, ScoreReady>();
+            const uint32_t request = qliV2BlockIndex / 4;
+            QLIV2Common::RunInfo info{};
+            info.actS2SizeOrig = sequsedKGm.GetValue(request);
+            info.indiceOutOffset = request * 8 * Keep;
+            qliV2VectorService.AllocEventID();
+            qliV2VectorService.ProcessTopK(info);
+            qliV2VectorService.FreeEventID();
+        }
+    }
+}
 } // namespace QLIV2Kernel
 #endif
 
@@ -101,67 +268,10 @@ __global__ __aicore__ __mix__(1, 2) void kimi_decode_index(
 #endif
 }
 
-__global__ __vector__ void kimi_decode_topk(__gm__ uint8_t *sizes, __gm__ uint8_t *ids,
-                                               __gm__ uint8_t *scratch, uint32_t pages) {
-#if defined(__DAV_VEC__)
-    using namespace AscendC;
-    TPipe pipe;
-    // Four AIVs per request, each reading two complete score rows.
-    uint32_t group = GetBlockIdx() / 2;
-    uint32_t request = group / 2;
-    GlobalTensor<uint32_t> lengths;
-    lengths.SetGlobalBuffer((__gm__ uint32_t *)sizes);
-    GlobalTensor<int32_t> output;
-    output.SetGlobalBuffer((__gm__ int32_t *)ids);
-    GlobalTensor<uint16_t> scores;
-    scores.SetGlobalBuffer((__gm__ uint16_t *)scratch + group * 4ULL * pages * 128);
-
-    QLIV2Common::ConstInfo cfg{};
-    cfg.batchSize = 16;
-    cfg.gSize = 32;
-    cfg.qHeadNum = 32;
-    cfg.kHeadNum = 1;
-    cfg.headDim = 128;
-    cfg.sparseCount = 2048;
-    cfg.kSeqSize = pages * 128;
-    cfg.qSeqSize = 8;
-    cfg.kCacheBlockSize = 128;
-    cfg.maxBlockNumPerBatch = pages;
-    cfg.s1BaseSize = 4;
-    cfg.mBaseSize = 128;
-    cfg.mBaseSizeMax = 256;
-    cfg.s2BaseSize = 128;
-    cfg.attenMaskFlag = true;
-    cfg.cmpRatio = 1;
-    cfg.quantMode = 3;
-    cfg.returnValue = 0;
-    QLIV2Kernel::QLIV2Vector<KimiIndex> op;
-    op.InitVecInputTensor({}, output, {}, {}, {});
-    op.InitVecWorkspaceTensor(scores, {}, {});
-    op.InitParams(cfg, {}, nullptr);
-    op.InitBuffers(&pipe);
-
-    QLIV2Common::RunInfo info{};
-    info.gS1Idx = group % 2;
-    info.actS1Size = 8;
-    info.actS2Size = lengths.GetValue(request);
-    info.actS2SizeOrig = info.actS2Size;
-    info.s2LoopEnd = (info.actS2Size - 1) / 128;
-    info.indiceOutOffset = request * 8 * 2048;
-    op.AllocEventID();
-    op.ProcessTopK(info);
-    op.FreeEventID();
-#endif
-}
-
 extern "C" void run_decode_index(void *stream, uint8_t *query, uint8_t *key, uint8_t *weights,
                                  uint8_t *qs, uint8_t *ks, uint8_t *sizes, uint8_t *table,
                                  uint8_t *ids, uint8_t *scratch, uint32_t batch, uint32_t pages) {
     const uint32_t grid = batch == 16 ? 32 : batch;
     kimi_decode_index<<<grid, nullptr, stream>>>(query, key, weights, qs, ks, sizes, table, ids, scratch,
                                                  batch, pages);
-    if (batch == 16) {
-        // Same-stream launch orders all score writes before TopK, including one-page requests.
-        kimi_decode_topk<<<64, nullptr, stream>>>(sizes, ids, scratch, pages);
-    }
 }
