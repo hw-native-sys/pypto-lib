@@ -35,7 +35,15 @@ and sampling inputs declared as `pl.Tensor` keep their leading rank axis.
 For a packed Decode graph, set `tp`, `request_slots` and `decode_capacity`
 in the same configuration call. The supported capacities are 16, 32 and
 80 rows. TP2 with four slots and TP4 with eight or sixteen slots use transposed NZ
-routed weights. The default TP4 graph uses ND routed weights. Allocate
+routed weights. The default TP4 graph uses ND routed weights. For W4A8
+checkpoints whose target routed experts use symmetric per-output-channel signed
+INT4 weights, pass `routed_weight_dtype="I4"` to `config.configure(...)` before
+importing the forward modules, and pack each target routed projection
+(`routed_w1`, `routed_w2`, `routed_w3`) with `quant.pack_projection_int4_zn`
+(or `quant.pack_projection_int4_nz` for `[K, N]` inputs) into L0B Zn INT4
+fractals followed by trailing FP32 `8 * sum_k(W)` bias rows (`ND` storage
+shape `[N_LAYERS * N_LOCAL_EXPERTS, (N // 16) * (K // 64) * 2 + (N // 64), 256]`,
+INT8); shared experts and DSpark drafter routed experts remain INT8. Allocate
 eight state slots per state block. The target forward entries accept a
 tap-row map and a BF16 output buffer for taps from layers 37, 38 and 39.
 Ordinary Decode omits the tap tasks. To compile a DSpark target Decode graph,

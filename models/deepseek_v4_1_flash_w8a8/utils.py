@@ -13,6 +13,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 import math
+import os
+from pathlib import Path
 
 import torch
 
@@ -246,3 +248,33 @@ def prepare_forward_rope_tables(
     if freqs_cos.shape != freqs_sin.shape:
         raise ValueError("full RoPE cosine and sine tables must have the same shape")
     return freqs_cos, freqs_sin
+
+
+_CANN_INCLUDE_SUBDIRS = (
+    "include",
+    "asc",
+    "asc/impl",
+    "asc/include",
+    "asc/include/basic_api",
+    "asc/include/adv_api",
+    "asc/include/utils",
+    "asc/include/c_api",
+    "asc/include/simt_api",
+    "asc/impl/basic_api",
+    "asc/impl/adv_api",
+    "asc/impl/utils",
+    "ascendc/include/highlevel_api",
+    "tikcpp/tikcfw",
+    "tikcpp/tikcfw/interface",
+    "tikcpp/tikcfw/impl",
+)
+
+
+def cann_include_dirs() -> tuple[Path, ...]:
+    """Resolve standard CANN devkit include directories from ASCEND_HOME_PATH."""
+    cann = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/latest")).resolve()
+    bases = (cann / f"{os.uname().machine}-linux", cann)
+    includes = tuple(base / part for base in bases for part in _CANN_INCLUDE_SUBDIRS if (base / part).is_dir())
+    if not includes:
+        raise RuntimeError(f"No CANN devkit include directories found under ASCEND_HOME_PATH={cann}")
+    return includes

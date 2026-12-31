@@ -797,6 +797,24 @@ def pack_projection_int8_nz(weight):
     return weight.reshape(rows // 16, 16, columns // 32, 32).permute(2, 0, 1, 3).contiguous()
 
 
+def pack_projection_int4_nz(weight_kn):
+    """Pack [K, N] signed INT4 values into dav_c220 L0B Zn fractals + trailing 8*sum_k(W) FP32 bias."""
+    return pack_projection_int4_zn(weight_kn.t().contiguous())
+
+
+def pack_projection_int4_zn(weight_nk):
+    """Pack [N, K] signed INT4 values in [-8, 7] into L0B Zn fractals + trailing FP32 bias."""
+    n_dim, k_dim = weight_nk.shape
+    w_i8 = weight_nk.to(torch.int8)
+    blocks = w_i8.reshape(n_dim // 16, 16, k_dim // 64, 32, 2).permute(0, 2, 1, 3, 4).contiguous()
+    pairs = blocks.view(torch.uint8)
+    packed = ((pairs[..., 0] & 0xF) | ((pairs[..., 1] & 0xF) << 4)).view(torch.int8)
+    fractal_rows = packed.reshape((n_dim // 16) * (k_dim // 64) * 2, 256)
+    w_bias = (w_i8.sum(dim=1, dtype=torch.int32) * 8).to(torch.float32).contiguous()
+    bias_rows = w_bias.view(torch.int8).reshape(n_dim // 64, 256)
+    return torch.cat((fractal_rows, bias_rows), dim=0).contiguous()
+
+
 def pack_shared_gate_up(gate, up):
     """Interleave output-major gate and up panels in the resident NZ layout."""
     gate_panels = gate.reshape(-1, SHARED_NZ_PANEL, M.hidden_size)
@@ -964,7 +982,7 @@ def decode_fp4(payload: pl.Tile[[CODE_ROWS_DYN, CODE_COLS_DYN], pl.UINT8], rows:
     """Unpack E2M1 nibble pairs into BF16 rows."""
     fixed = pl.reshape(payload, [rows, width // 2])
     signed_bytes = pl.reinterpret_view(fixed, pl.INT8)
-    raw = pl.cast(pl.cast(signed_bytes, pl.FP16), pl.INT16, mode="rint")
+    raw = pl.tile.cast(pl.tile.cast(signed_bytes, pl.FP16), pl.INT16, mode="rint")
     low_word = fp4_bf16_bits(raw)
     high_word = fp4_bf16_bits(pl.shrs(raw, 4))
     low_lanes = pl.tile.full([rows, width], dtype=pl.INT16, value=0)

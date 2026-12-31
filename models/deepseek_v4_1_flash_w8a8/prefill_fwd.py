@@ -1291,3 +1291,45 @@ if __name__ == "__main__":
         config=dict(backend_type=args.backend_type, execution_mode=args.execution_mode, device_id=args.device))
     if not result.passed:
         raise SystemExit(result.error or 1)
+
+    if not args.execution_mode:
+        import os
+        from pathlib import Path
+        import subprocess
+        import sys
+
+        model_dir = Path(__file__).resolve().parent
+        repo_root = model_dir.parents[1]
+        env = dict(os.environ)
+        existing = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = os.pathsep.join(
+            part for part in (str(repo_root), str(model_dir), existing) if part
+        )
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import tempfile\n"
+                    "from pypto.backend import BackendType\n"
+                    "from pypto.ir import DistributedConfig\n"
+                    "from pypto.runtime import ExecutionMode, RunConfig\n"
+                    "import config as C\n"
+                    "C.configure(tp=1, dp=16, ep=16, routed_weight_dtype='I4')\n"
+                    "import prefill_fwd\n"
+                    "backend = BackendType.Ascend910 if hasattr(BackendType, 'Ascend910') else BackendType.Ascend910B\n"
+                    "with tempfile.TemporaryDirectory() as tmp:\n"
+                    "    cfg = RunConfig(\n"
+                    "        backend_type=backend,\n"
+                    "        execution_mode=ExecutionMode.ONBOARD,\n"
+                    "        codegen_only=True,\n"
+                    "        save_kernels=True,\n"
+                    "        save_kernels_dir=tmp,\n"
+                    "        distributed_config=DistributedConfig(device_ids=list(range(16)), num_sub_workers=0),\n"
+                    "    )\n"
+                    "    prefill_fwd.l3_prefill_fwd.compile(config=cfg)\n"
+                ),
+            ],
+            check=True,
+            env=env,
+        )

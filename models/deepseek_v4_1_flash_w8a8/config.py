@@ -24,19 +24,22 @@ _bound = False
 
 
 def configure(*, input_dtype="I8", rms_norm_eps=1e-6, tp=4, dp=None, ep=16, request_slots=1,
-              decode_capacity=None, capture_decode_taps=False, engram_storage="host", fused_moe=False):
+              decode_capacity=None, capture_decode_taps=False, engram_storage="host", fused_moe=False,
+              routed_weight_dtype="I8"):
     """Select the graph topology, attention format and Decode tap mode before importing operators.
 
-    Enabling fused_moe also sets PACKED_ROUTED_WEIGHTS=True (Ascend INT8 NZ) for shared routed
-    weights across both Decode and Prefill; Prefill callers in the same process must supply
-    NZ-packed routed weights matching ROUTED_LAYOUT.
+    Enabling fused_moe also sets PACKED_ROUTED_WEIGHTS=True (Ascend INT8 NZ or packed INT4 NZ)
+    for shared routed weights across both Decode and Prefill; Prefill callers in the same process
+    must supply packed routed weights matching ROUTED_LAYOUT and ROUTED_WEIGHT_DTYPE.
     """
     global _attention, FUSED_MOE, TP_SIZE, DP_SIZE, PACKED_ROUTED_WEIGHTS, DECODE_CAPACITY, CAPTURE_DECODE_TAPS
-    global ENGRAM_STORAGE
+    global ENGRAM_STORAGE, ROUTED_WEIGHT_DTYPE, ROUTED_INT4
     if not isinstance(capture_decode_taps, bool):
         raise ValueError("capture_decode_taps must be a boolean")
     if not isinstance(fused_moe, bool):
         raise ValueError("fused_moe must be a boolean")
+    if routed_weight_dtype not in ("I8", "I4"):
+        raise ValueError("routed_weight_dtype must be I8 or I4")
     if tp not in SUPPORTED_TP_SIZES or ep != EP_SIZE or dp not in (None, EP_SIZE // tp):
         raise ValueError("A3 requires TP1/2/4 and DP * TP = EP = 16")
     # TP2 keeps state for up to 64 residents while scheduling at most 12 per step.
@@ -47,13 +50,14 @@ def configure(*, input_dtype="I8", rms_norm_eps=1e-6, tp=4, dp=None, ep=16, requ
     capacity = DECODE_INPUT_MAX_TOKENS if decode_capacity is None else decode_capacity
     if capacity not in DECODE_CAPACITIES or request_slots > capacity:
         raise ValueError("decode_capacity must cover the request slots and be one of " + str(DECODE_CAPACITIES))
-    # FusedDeepMoE requires native Ascend INT8 NZ routed weights (shared with Prefill in the same process).
-    packed = fused_moe or (tp, request_slots) in ((2, 4), (4, 8), (4, 16))
+    # FusedDeepMoE and native W4A8 mad_s4 require packed NZ/Zn routed weights across Decode and Prefill.
+    packed = fused_moe or (routed_weight_dtype == "I4") or (tp, request_slots) in ((2, 4), (4, 8), (4, 16))
     if _bound and (
         fused_moe != FUSED_MOE
         or (tp, packed, capacity) != (TP_SIZE, PACKED_ROUTED_WEIGHTS, DECODE_CAPACITY)
         or capture_decode_taps != CAPTURE_DECODE_TAPS
         or engram_storage != ENGRAM_STORAGE
+        or routed_weight_dtype != ROUTED_WEIGHT_DTYPE
     ):
         raise ValueError("Configure the graph before importing the model operators")
     if input_dtype not in ("I8", "BF16"):
@@ -68,6 +72,8 @@ def configure(*, input_dtype="I8", rms_norm_eps=1e-6, tp=4, dp=None, ep=16, requ
     FUSED_MOE = fused_moe
     CAPTURE_DECODE_TAPS = capture_decode_taps
     ENGRAM_STORAGE = engram_storage
+    ROUTED_WEIGHT_DTYPE = routed_weight_dtype
+    ROUTED_INT4 = routed_weight_dtype == "I4"
     _attention = requested
     TP_SIZE, DP_SIZE = tp, EP_SIZE // tp
     PACKED_ROUTED_WEIGHTS, DECODE_CAPACITY = packed, capacity
@@ -321,6 +327,8 @@ SHARED_NZ_PANEL = 64
 SUPPORTED_TP_SIZES = (1, 2, 4)
 FUSED_MOE = False
 PACKED_ROUTED_WEIGHTS = False
+ROUTED_WEIGHT_DTYPE = "I8"
+ROUTED_INT4 = False
 CAPTURE_DECODE_TAPS = False
 ENGRAM_STORAGE = "host"
 TP_SIZE = 4
@@ -373,7 +381,18 @@ def __getattr__(name):
     if name in {"ROUTED_LAYOUT", "ROUTED_UP_K", "ROUTED_UP_N", "ROUTED_DOWN_K", "ROUTED_DOWN_N"}:
         _bound = True
         if name == "ROUTED_LAYOUT":
-            _KERNEL_TYPES[name] = "NZ" if PACKED_ROUTED_WEIGHTS else "ND"
+            _KERNEL_TYPES[name] = "NZ" if (PACKED_ROUTED_WEIGHTS and ROUTED_WEIGHT_DTYPE == "I8") else "ND"
+        elif ROUTED_WEIGHT_DTYPE == "I4":
+            d = _DEFAULT_FLASH.hidden_size
+            inter = _DEFAULT_FLASH.moe_intermediate_size
+            # L0B-ready Zn INT4 fractals ([N/16, K/64, 16_N, 32B]) + trailing FP32 8*sum_k(W) bias.
+            dims = {
+                "ROUTED_UP_K": (inter // 16) * (d // 64) * 2 + (inter // 64),
+                "ROUTED_UP_N": 256,
+                "ROUTED_DOWN_K": (d // 16) * (inter // 64) * 2 + (d // 64),
+                "ROUTED_DOWN_N": 256,
+            }
+            return dims[name]
         else:
             up_k = _DEFAULT_FLASH.hidden_size if PACKED_ROUTED_WEIGHTS else _DEFAULT_FLASH.moe_intermediate_size
             up_n = _DEFAULT_FLASH.moe_intermediate_size if PACKED_ROUTED_WEIGHTS else _DEFAULT_FLASH.hidden_size
