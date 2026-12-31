@@ -61,7 +61,8 @@ from qkv_proj_rope import (
 )
 from input_pack import VOCAB_DYN
 from decode_metadata import (
-    DRAFT_TOKEN, MAX_TOKEN, MAX_TOKEN_PADDED, STATE_ENGRAM_HISTORY_START, WINDOW_TABLE_DYN, REJECTION_STATE_META_WIDTH,
+    DRAFT_TOKEN, MAX_TOKEN, MAX_TOKEN_PADDED, STATE_ENGRAM_HISTORY_START, STATE_SLOTS_DYN,
+    WINDOW_TABLE_DYN, REJECTION_STATE_META_WIDTH,
     apply_dspark_slot_inits, decode_prepare, decode_accept, decode_publish,
 )
 
@@ -288,9 +289,9 @@ def dspark_sample_target(
 def l2_decode_fwd_dspark(
     slot_ids: pl.Tensor[[DECODE_BATCH], pl.INT32],
     generations: pl.Tensor[[DECODE_BATCH], pl.INT32],
-    init_slot_mask: pl.Tensor[[DECODE_BATCH], pl.INT32],
-    init_state_tokens: pl.Tensor[[DECODE_BATCH, STATE_OPS_STATE_TOKEN_WIDTH], pl.INT64],
-    init_state_meta: pl.Tensor[[DECODE_BATCH, REJECTION_STATE_META_WIDTH], pl.INT32],
+    init_slot_mask: pl.Tensor[[STATE_SLOTS_DYN], pl.INT32],
+    init_state_tokens: pl.Tensor[[STATE_SLOTS_DYN, STATE_OPS_STATE_TOKEN_WIDTH], pl.INT64],
+    init_state_meta: pl.Tensor[[STATE_SLOTS_DYN, REJECTION_STATE_META_WIDTH], pl.INT32],
     wqkv: pl.Tensor[[TARGET_FWD_QKV_WEIGHT_BANK_SIZE, NATIVE_WEIGHT_BYTES], pl.UINT8],
     wqkv_indexed: pl.Tensor[[TARGET_FWD_INDEX_SOURCE_COUNT, NATIVE_INDEXED_WEIGHT_BYTES], pl.UINT8],
     draft_wqkv: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, NATIVE_WEIGHT_BYTES], pl.UINT8],
@@ -403,8 +404,8 @@ def l2_decode_fwd_dspark(
     sampling_hidden_done: pld.DistributedTensor[[LM_HEAD_TP_SIZE, 1], pl.INT32],
     sampling_logits_window: pld.DistributedTensor[[TARGET_FWD_MAX_LOGIT_ROWS, TARGET_FWD_VOCAB], pl.BF16],
     sampling_logits_done: pld.DistributedTensor[[LM_HEAD_TP_SIZE, 1], pl.INT32],
-    state_tokens: pl.InOut[pl.Tensor[[DECODE_BATCH, STATE_OPS_STATE_TOKEN_WIDTH], pl.INT64]],
-    state_meta: pl.InOut[pl.Tensor[[DECODE_BATCH, REJECTION_STATE_META_WIDTH], pl.INT32]],
+    state_tokens: pl.InOut[pl.Tensor[[STATE_SLOTS_DYN, STATE_OPS_STATE_TOKEN_WIDTH], pl.INT64]],
+    state_meta: pl.InOut[pl.Tensor[[STATE_SLOTS_DYN, REJECTION_STATE_META_WIDTH], pl.INT32]],
     mtp_token_ids_pool: pl.InOut[pl.Tensor[[POOL_ROWS], pl.INT32]],
     mtp_confidence_pool: pl.InOut[pl.Tensor[[POOL_ROWS], pl.FP32]],
     mtp_logprobs_index_pool: pl.InOut[pl.Tensor[[POOL_ROWS, COMPACT_K], pl.INT32]],
@@ -456,6 +457,11 @@ def l2_decode_fwd_dspark(
     # Reuse the rank-two replica table placeholder for the draft and target.
     unused_l2p = pl.reshape(slot_ids, [DECODE_BATCH, 1])
 
+    init_slot_mask.bind_dynamic(0, STATE_SLOTS_DYN)
+    init_state_tokens.bind_dynamic(0, STATE_SLOTS_DYN)
+    init_state_meta.bind_dynamic(0, STATE_SLOTS_DYN)
+    state_tokens.bind_dynamic(0, STATE_SLOTS_DYN)
+    state_meta.bind_dynamic(0, STATE_SLOTS_DYN)
     apply_dspark_slot_inits(
         init_slot_mask, init_state_tokens, init_state_meta, state_tokens, state_meta,
     )
@@ -694,8 +700,8 @@ def l2_decode_fwd_dspark_kernel(
     sampling_hidden_done: pl.InOut[pld.DistributedTensor[[LM_HEAD_TP_SIZE, 1], pl.INT32]],
     sampling_logits_window: pl.InOut[pld.DistributedTensor[[TARGET_FWD_MAX_LOGIT_ROWS, TARGET_FWD_VOCAB], pl.BF16]],
     sampling_logits_done: pl.InOut[pld.DistributedTensor[[LM_HEAD_TP_SIZE, 1], pl.INT32]],
-    state_tokens: pl.InOut[pl.Tensor[[DECODE_BATCH, STATE_OPS_STATE_TOKEN_WIDTH], pl.INT64]],
-    state_meta: pl.InOut[pl.Tensor[[DECODE_BATCH, REJECTION_STATE_META_WIDTH], pl.INT32]],
+    state_tokens: pl.InOut[pl.Tensor[[STATE_SLOTS_DYN, STATE_OPS_STATE_TOKEN_WIDTH], pl.INT64]],
+    state_meta: pl.InOut[pl.Tensor[[STATE_SLOTS_DYN, REJECTION_STATE_META_WIDTH], pl.INT32]],
     mtp_token_ids_pool: pl.InOut[pl.Tensor[[POOL_ROWS], pl.INT32]],
     mtp_confidence_pool: pl.InOut[pl.Tensor[[POOL_ROWS], pl.FP32]],
     mtp_logprobs_index_pool: pl.InOut[pl.Tensor[[POOL_ROWS, COMPACT_K], pl.INT32]],
@@ -751,6 +757,8 @@ def l2_decode_fwd_dspark_kernel(
     # Reuse an existing INT32 vector large enough for both Gate placeholders.
     unused_l2p = pl.reshape(engram_token_map, [VOCAB, 1])
 
+    state_tokens.bind_dynamic(0, STATE_SLOTS_DYN)
+    state_meta.bind_dynamic(0, STATE_SLOTS_DYN)
     # Propose the current draft block.
     proposal_row_indices = pl.create_tensor([MARKOV_MAX_LOGIT_ROWS], dtype=pl.INT32)
     draft_x_hc = pl.create_tensor([DRAFT_MOE_TOKENS, HC_MULT, D], dtype=pl.BF16)
@@ -863,9 +871,9 @@ def l2_decode_fwd_dspark_kernel(
 def l3_decode_fwd_dspark(
     slot_ids: pl.Tensor[[EP_SIZE, DECODE_BATCH], pl.INT32],
     generations: pl.Tensor[[EP_SIZE, DECODE_BATCH], pl.INT32],
-    init_slot_mask: pl.Tensor[[EP_SIZE, DECODE_BATCH], pl.INT32],
-    init_state_tokens: pl.Tensor[[EP_SIZE, DECODE_BATCH, STATE_OPS_STATE_TOKEN_WIDTH], pl.INT64],
-    init_state_meta: pl.Tensor[[EP_SIZE, DECODE_BATCH, REJECTION_STATE_META_WIDTH], pl.INT32],
+    init_slot_mask: pl.Tensor[[EP_SIZE, STATE_SLOTS_DYN], pl.INT32],
+    init_state_tokens: pl.Tensor[[EP_SIZE, STATE_SLOTS_DYN, STATE_OPS_STATE_TOKEN_WIDTH], pl.INT64],
+    init_state_meta: pl.Tensor[[EP_SIZE, STATE_SLOTS_DYN, REJECTION_STATE_META_WIDTH], pl.INT32],
     wqkv: pl.Array[EP_SIZE, pl.Tensor[[TARGET_FWD_QKV_WEIGHT_BANK_SIZE, NATIVE_WEIGHT_BYTES], pl.UINT8]],
     wqkv_indexed: pl.Array[EP_SIZE, pl.Tensor[[TARGET_FWD_INDEX_SOURCE_COUNT, NATIVE_INDEXED_WEIGHT_BYTES], pl.UINT8]],
     draft_wqkv: pl.Array[DRAFT_EP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, NATIVE_WEIGHT_BYTES], pl.UINT8]],
@@ -968,8 +976,8 @@ def l3_decode_fwd_dspark(
     markov_markov_w1: pl.Array[EP_SIZE, pl.Tensor[[MARKOV_VOCAB, MARKOV_MARKOV_RANK], pl.BF16]],
     markov_markov_w2: pl.Array[EP_SIZE, pl.Tensor[[MARKOV_VOCAB, MARKOV_MARKOV_RANK], pl.BF16]],
     markov_confidence_weight: pl.Array[EP_SIZE, pl.Tensor[[1, D + MARKOV_MARKOV_RANK], pl.BF16]],
-    state_tokens: pl.InOut[pl.Array[EP_SIZE, pl.Tensor[[DECODE_BATCH, STATE_OPS_STATE_TOKEN_WIDTH], pl.INT64]]],
-    state_meta: pl.InOut[pl.Array[EP_SIZE, pl.Tensor[[DECODE_BATCH, REJECTION_STATE_META_WIDTH], pl.INT32]]],
+    state_tokens: pl.InOut[pl.Array[EP_SIZE, pl.Tensor[[STATE_SLOTS_DYN, STATE_OPS_STATE_TOKEN_WIDTH], pl.INT64]]],
+    state_meta: pl.InOut[pl.Array[EP_SIZE, pl.Tensor[[STATE_SLOTS_DYN, REJECTION_STATE_META_WIDTH], pl.INT32]]],
     mtp_token_ids_pool: pl.InOut[pl.Array[EP_SIZE, pl.Tensor[[POOL_ROWS], pl.INT32]]],
     mtp_confidence_pool: pl.InOut[pl.Array[EP_SIZE, pl.Tensor[[POOL_ROWS], pl.FP32]]],
     mtp_logprobs_index_pool: pl.InOut[pl.Array[EP_SIZE, pl.Tensor[[POOL_ROWS, COMPACT_K], pl.INT32]]],
@@ -1247,6 +1255,7 @@ def _draft_hc_head_reference():
 
 def build_tensor_specs(
     active_requests=1, *, start_pos=2, decode_steps=1, host_step_tensors=(), stage_slot_init=None,
+    state_slots=None,
 ):
     """Build a recurrent decode fixture.
 
@@ -1262,6 +1271,9 @@ def build_tensor_specs(
 
     if not 1 <= active_requests <= DECODE_BATCH:
         raise ValueError(f"active requests must be between 1 and {DECODE_BATCH}")
+    state_slots = DECODE_BATCH if state_slots is None else int(state_slots)
+    if state_slots < DECODE_BATCH:
+        raise ValueError(f"state slots ({state_slots}) must be >= DECODE_BATCH ({DECODE_BATCH})")
     if start_pos < 1 or decode_steps < 1:
         raise ValueError("start position and decode steps must be positive")
     headroom = (decode_steps + 1) * DECODE_SEQ
@@ -1274,6 +1286,7 @@ def build_tensor_specs(
     window_pages = min(prefix_pages, (WINDOW + DECODE_SEQ + BLOCK_SIZE - 2) // BLOCK_SIZE + 1)
     extents = {
         VOCAB_DYN.name: VOCAB,
+        STATE_SLOTS_DYN.name: state_slots,
         WINDOW_TABLE_DYN.name: window_pages,
         state_ops.TABLE_DYN.name: window_pages,
         DRAFT_ORI_BLOCKS_DYN.name: DECODE_BATCH * window_pages,
@@ -1414,13 +1427,16 @@ def build_tensor_specs(
     specs["mtp_logprobs_index_pool"].init_value[:, :, 0] = VOCAB - 1
     specs["mtp_logprobs_pool"].init_value = torch.full((EP_SIZE, POOL_ROWS, COMPACT_K), float("-inf"), dtype=torch.float32)
     specs["mtp_logprobs_pool"].init_value[:, :, 0] = 0.0
-    specs["slot_ids"].init_value[:, :active_requests] = torch.arange(active_requests, dtype=torch.int32)
+    slot_offset = state_slots - active_requests if state_slots > DECODE_BATCH else 0
+    active_slots = torch.arange(slot_offset, slot_offset + active_requests, dtype=torch.int32)
+    specs["slot_ids"].init_value[:, :active_requests] = active_slots
     specs["generations"].init_value[:, :active_requests] = 1
     if stage_slot_init is None:
         stage_slot_init = decode_steps == 1
     target_meta_key = "init_state_meta" if stage_slot_init else "state_meta"
     target_tokens_key = "init_state_tokens" if stage_slot_init else "state_tokens"
-    meta = specs[target_meta_key].init_value[:, :active_requests]
+    active_slice = slice(slot_offset, slot_offset + active_requests)
+    meta = specs[target_meta_key].init_value[:, active_slice]
     meta[..., state_ops.STATE_VALID] = 1
     meta[..., state_ops.STATE_GENERATION] = 1
     meta[..., state_ops.STATE_ANCHOR] = start_pos
@@ -1428,21 +1444,25 @@ def build_tensor_specs(
     meta[..., state_ops.STATE_LIMIT] = limit
     meta[..., state_ops.STATE_DRAFT_COUNT] = 0
     meta[..., STATE_ENGRAM_HISTORY_START : STATE_ENGRAM_HISTORY_START + ENGRAM_HISTORY] = -1
-    specs[target_tokens_key].init_value[:, :active_requests, 0] = 7
-    unmasked_end = DECODE_BATCH - 1 if stage_slot_init else DECODE_BATCH
+    specs[target_tokens_key].init_value[:, active_slice, 0] = 7
+    sentinel = (0 if slot_offset > 0 else state_slots - 1) if active_requests < state_slots else None
+    unmasked_slots = [
+        slot for slot in range(state_slots)
+        if not (slot_offset <= slot < slot_offset + active_requests)
+        and not (stage_slot_init and slot == sentinel)
+    ]
     if not stage_slot_init:
-        specs["init_state_tokens"].init_value[:, :active_requests, 0] = 999
-        specs["init_state_meta"].init_value[:, :active_requests, state_ops.STATE_GENERATION] = 8
-    if active_requests < unmasked_end:
-        specs["state_tokens"].init_value[:, active_requests:unmasked_end, 0] = 555
-        specs["state_meta"].init_value[:, active_requests:unmasked_end, state_ops.STATE_VALID] = 1
-        specs["state_meta"].init_value[:, active_requests:unmasked_end, state_ops.STATE_GENERATION] = 5
-        specs["init_state_tokens"].init_value[:, active_requests:unmasked_end, 0] = 999
-        specs["init_state_meta"].init_value[:, active_requests:unmasked_end, state_ops.STATE_GENERATION] = 8
+        specs["init_state_tokens"].init_value[:, active_slice, 0] = 999
+        specs["init_state_meta"].init_value[:, active_slice, state_ops.STATE_GENERATION] = 8
+    if unmasked_slots:
+        specs["state_tokens"].init_value[:, unmasked_slots, 0] = 555
+        specs["state_meta"].init_value[:, unmasked_slots, state_ops.STATE_VALID] = 1
+        specs["state_meta"].init_value[:, unmasked_slots, state_ops.STATE_GENERATION] = 5
+        specs["init_state_tokens"].init_value[:, unmasked_slots, 0] = 999
+        specs["init_state_meta"].init_value[:, unmasked_slots, state_ops.STATE_GENERATION] = 8
     if stage_slot_init:
-        specs["init_slot_mask"].init_value[:, :active_requests] = 1
-        if active_requests < DECODE_BATCH:
-            sentinel = DECODE_BATCH - 1
+        specs["init_slot_mask"].init_value[:, active_slice] = 1
+        if sentinel is not None:
             specs["init_slot_mask"].init_value[:, sentinel] = 1
             specs["init_state_tokens"].init_value[:, sentinel, 0] = 777
             specs["init_state_meta"].init_value[:, sentinel, state_ops.STATE_VALID] = 1
@@ -1545,7 +1565,7 @@ def _validate_compact_metadata(tensors, active_requests):
                 raise AssertionError("Compact committed position differs from accepted prefix")
             if tensors["state_tokens"][rank, slot, 0] != accepted[count - 1]:
                 raise AssertionError("Compact state anchor token differs from accepted final token")
-            pool_row = (slot + 1) * DSPARK_QUERY_WIDTH
+            pool_row = (request + 1) * DSPARK_QUERY_WIDTH
             pool_slice = slice(pool_row, pool_row + DSPARK_QUERY_WIDTH)
             if not torch.equal(tensors["mtp_token_ids_pool"][rank, pool_slice], draft):
                 raise AssertionError("Compact slot token payload differs from proposal output")
@@ -1563,7 +1583,10 @@ def _validate_slot_init_state(tensors, active_requests, start_pos, staged):
     """Validate staged slot header application and unmasked resident-state preservation."""
     import torch
 
-    active_meta = tensors["state_meta"][:, :active_requests]
+    state_slots = tensors["state_meta"].shape[1]
+    slot_offset = state_slots - active_requests if state_slots > DECODE_BATCH else 0
+    active_slice = slice(slot_offset, slot_offset + active_requests)
+    active_meta = tensors["state_meta"][:, active_slice]
     accepted_counts = tensors["accepted_counts"][:, :active_requests]
     expected_ones = torch.ones((EP_SIZE, active_requests), dtype=torch.int32)
     torch.testing.assert_close(
@@ -1579,7 +1602,7 @@ def _validate_slot_init_state(tensors, active_requests, start_pos, staged):
         msg="Active state_meta STATE_ANCHOR did not advance from start_pos",
     )
     torch.testing.assert_close(
-        tensors["state_tokens"][:, :active_requests, 0], tensors["last_sampled"][:, :active_requests],
+        tensors["state_tokens"][:, active_slice, 0], tensors["last_sampled"][:, :active_requests],
         rtol=0, atol=0, msg="Active state_tokens anchor did not commit last_sampled",
     )
     for rank in range(EP_SIZE):
@@ -1592,9 +1615,13 @@ def _validate_slot_init_state(tensors, active_requests, start_pos, staged):
                         f"Initial anchor token (7) missing from Engram history "
                         f"(rank={rank}, req={req}, matched={matched}, got={hist_val})"
                     )
-    unmasked_end = DECODE_BATCH - 1 if staged else DECODE_BATCH
-    if staged and active_requests < DECODE_BATCH:
-        sentinel = DECODE_BATCH - 1
+    sentinel = (0 if slot_offset > 0 else state_slots - 1) if active_requests < state_slots else None
+    unmasked_slots = [
+        slot for slot in range(state_slots)
+        if not (slot_offset <= slot < slot_offset + active_requests)
+        and not (staged and slot == sentinel)
+    ]
+    if staged and sentinel is not None:
         torch.testing.assert_close(
             tensors["state_tokens"][:, sentinel, 0], torch.full((EP_SIZE,), 777, dtype=torch.int64),
             rtol=0, atol=0, msg="Staged sentinel init_state_tokens was not copied to state_tokens",
@@ -1607,10 +1634,10 @@ def _validate_slot_init_state(tensors, active_requests, start_pos, staged):
             tensors["state_meta"][:, sentinel, state_ops.STATE_GENERATION], torch.full((EP_SIZE,), 9, dtype=torch.int32),
             rtol=0, atol=0, msg="Staged sentinel init_state_meta STATE_GENERATION was not copied to state_meta",
         )
-    if active_requests < unmasked_end:
-        preserved_tokens = tensors["state_tokens"][:, active_requests:unmasked_end, 0]
-        preserved_valid = tensors["state_meta"][:, active_requests:unmasked_end, state_ops.STATE_VALID]
-        preserved_gen = tensors["state_meta"][:, active_requests:unmasked_end, state_ops.STATE_GENERATION]
+    if unmasked_slots:
+        preserved_tokens = tensors["state_tokens"][:, unmasked_slots, 0]
+        preserved_valid = tensors["state_meta"][:, unmasked_slots, state_ops.STATE_VALID]
+        preserved_gen = tensors["state_meta"][:, unmasked_slots, state_ops.STATE_GENERATION]
         torch.testing.assert_close(
             preserved_tokens, torch.full_like(preserved_tokens, 555),
             rtol=0, atol=0, msg="Unmasked slot state_tokens was unexpectedly modified",
@@ -1636,6 +1663,7 @@ if __name__ == "__main__":
     parser.add_argument("--sim", dest="execution_mode", action="store_true")
     parser.add_argument("--lm-head-tp", type=int, default=LM_HEAD_TP_SIZE, choices=SUPPORTED_LM_HEAD_TP_SIZES)
     parser.add_argument("--decode-batch", type=int, default=DECODE_BATCH)
+    parser.add_argument("--state-slots", type=int, default=None, help="resident state table slots per rank (>= --decode-batch)")
     parser.add_argument("--decode-seq", type=int, default=DECODE_SEQ, help="Verification positions per request (K + 1)")
     parser.add_argument("--active-requests", type=int, default=1, help="number of active requests per rank in the fixture")
     parser.add_argument("--start-pos", type=int, default=2, help="committed prefix length in the fixture")
@@ -1686,7 +1714,8 @@ if __name__ == "__main__":
     decode_steps = sum(_resident_loop_sizes()) if _bench_enabled() else 1
     stage_slot_init = decode_steps == 1 if args.stage_slot_init is None else args.stage_slot_init
     specs = build_tensor_specs(
-        args.active_requests, start_pos=args.start_pos, decode_steps=decode_steps, stage_slot_init=stage_slot_init,
+        args.active_requests, start_pos=args.start_pos, decode_steps=decode_steps,
+        stage_slot_init=stage_slot_init, state_slots=args.state_slots,
     )
     with (
         engram_projection_codegen(),

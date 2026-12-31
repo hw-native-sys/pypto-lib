@@ -24,7 +24,7 @@ from config import (
 )
 from decode_metadata import (
     DRAFT_TOKEN, REJECTION_STATE_META_WIDTH, ROPE_ROWS_DYN, STATE_ANCHOR, STATE_DRAFT_COUNT, STATE_GENERATION,
-    STATE_LIMIT, STATE_TOKEN_WIDTH, STATE_VALID,
+    STATE_LIMIT, STATE_SLOTS_DYN, STATE_TOKEN_WIDTH, STATE_VALID,
 )
 from mega_moe import (
     FP4_PANEL_ROWS, MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS,
@@ -125,8 +125,8 @@ W3_DEVICE_ROWS = MX_W3_PACKED_ROWS // PANEL_ROWS
 def dspark_metadata(
     slot_ids: pl.Tensor[[DECODE_BATCH], pl.INT32],
     generations: pl.Tensor[[DECODE_BATCH], pl.INT32],
-    state_tokens: pl.Tensor[[DECODE_BATCH, STATE_TOKEN_WIDTH], pl.INT64],
-    state_meta: pl.Tensor[[DECODE_BATCH, REJECTION_STATE_META_WIDTH], pl.INT32],
+    state_tokens: pl.Tensor[[STATE_SLOTS_DYN, STATE_TOKEN_WIDTH], pl.INT64],
+    state_meta: pl.Tensor[[STATE_SLOTS_DYN, REJECTION_STATE_META_WIDTH], pl.INT32],
     block_tables: pl.Tensor[[DSPARK_DRAFT_LAYERS, B_DYN, TABLE_DYN], pl.INT32],
     draft_rope_table: pl.Tensor[[ROPE_ROWS_DYN, ROPE_DIM], pl.FP32],
     anchor_ids: pl.Out[pl.Tensor[[B_DYN], pl.INT64]],
@@ -146,6 +146,9 @@ def dspark_metadata(
     local_batch: pl.Scalar[pl.INDEX],
 ):
     """Prepare proposal rows, Markov controls, sliding-window indices, RoPE, and LM-head row IDs."""
+    state_tokens.bind_dynamic(0, STATE_SLOTS_DYN)
+    state_meta.bind_dynamic(0, STATE_SLOTS_DYN)
+    state_slots = pl.tensor.dim(state_tokens, 0)
     table_blocks = pl.tensor.dim(block_tables, 2)
     rope_rows = pl.tensor.dim(draft_rope_table, 0)
     flat_qkv_positions = pl.reshape(qkv_positions, [1, MOE_TOKENS])
@@ -189,64 +192,61 @@ def dspark_metadata(
         request_slots_vec = pl.reshape(pl.set_validshape(request_slots_full, 1, MARKOV_REQUEST_TILE), [MARKOV_REQUEST_TILE])
         request_generations_vec = pl.reshape(pl.set_validshape(request_generations_full, 1, MARKOV_REQUEST_TILE), [MARKOV_REQUEST_TILE])
 
-        # Per-request anchor and unique physical pool write slot.
+        # Per-request anchor, deduplicated slot owner, and compact pool write slot.
         for req in pl.range(core, DECODE_BATCH, stride):
             mk_request_slot = pl.tile.read(request_slots, [0, req])
             mk_anchor = pl.cast(0, pl.INT64)
             mk_position = pl.cast(0, pl.INT32)
             mk_write_slot = pl.cast(0, pl.INT32)
+            mk_owner = pl.cast(-1, pl.INT32)
 
-            # Both slot-indexed ownership and request-indexed write admission.
-            for kind in pl.range(2):
-                mk_slot = pl.cast(req, pl.INT32)
-                if kind == 1:
-                    mk_slot = mk_request_slot
-                mk_owner = pl.cast(-1, pl.INT32)
-                if mk_slot >= 0 and mk_slot < DECODE_BATCH:
-                    mk_header = pl.load(state_meta, [mk_slot, 0], [1, 8])
-                    mk_valid = pl.tile.read(mk_header, [0, STATE_VALID])
-                    mk_generation = pl.tile.read(mk_header, [0, STATE_GENERATION])
-                    mk_pos = pl.tile.read(mk_header, [0, STATE_ANCHOR])
-                    mk_limit = pl.tile.read(mk_header, [0, STATE_LIMIT])
-                    mk_count = pl.tile.read(mk_header, [0, STATE_DRAFT_COUNT])
-                    if mk_valid == 1 and mk_pos > 0 and mk_pos + DSPARK_QUERY_WIDTH < mk_limit and mk_pos + DSPARK_QUERY_WIDTH <= rope_rows:
-                        if mk_count == 0:
-                            owner_tile = pl.tile.create([64], pl.INT32, pl.Mem.Vec)
-                            with pl.reg_scope():
-                                owner_full = pl.reg.full_mask(lanes=64)
-                                owner_one = pl.reg.active_mask(1, lanes=64)
-                                # The earliest live request with the current generation owns the slot.
-                                owner_missing = pl.reg.broadcast(DECODE_BATCH, lanes=64, dtype=pl.INT32)
-                                owner_count = pl.cast(local_batch, pl.INT32)
-                                for part, (best,) in pl.hardware_loop(MARKOV_REQUEST_TILE // 64, init_values=(owner_missing,)):
-                                    base = part * 64
-                                    owner_lanes = pl.reg.index_gen(pl.cast(base, pl.INT32), lanes=64, dtype=pl.INT32)
-                                    owner_slots = pl.reg.load(request_slots_vec, base, lanes=64)
-                                    owner_gens = pl.reg.load(request_generations_vec, base, lanes=64)
-                                    owner_live = pl.reg.compares(owner_lanes, owner_count, owner_full, predicate="lt")
-                                    same_slot = pl.reg.compares(owner_slots, mk_slot, owner_full, predicate="eq")
-                                    same_gen = pl.reg.compares(owner_gens, mk_generation, owner_full, predicate="eq")
-                                    owner_match = pl.reg.mask_and(owner_live, pl.reg.mask_and(same_slot, same_gen))
-                                    candidates = pl.reg.select(owner_match, owner_lanes, owner_missing)
-                                    owner_candidates = pl.yield_(pl.reg.minimum(best, candidates, owner_full))
-                                owner_min = pl.reg.reduce_min(owner_candidates, owner_full)
-                                owner_min_vec = pl.reg.group_broadcast(owner_min, lanes=64)
-                                owner_tile = pl.reg.store(owner_tile, 0, owner_min_vec, owner_one)
-                            owner_index = pl.tile.read(owner_tile, [0])
-                            if owner_index < DECODE_BATCH:
-                                mk_owner = owner_index
-                        if kind == 1 and req < local_batch:
-                            mk_expected = pl.tile.read(request_generations, [0, req])
-                            if mk_generation == mk_expected:
-                                if mk_owner == req:
-                                    mk_write_slot = pl.cast(mk_slot + 1, pl.INT32)
-                                if mk_pos > 0 and mk_pos + DSPARK_QUERY_WIDTH <= rope_rows:
-                                    mk_anchor = pl.read(state_tokens, [mk_slot, 0])
-                                    mk_position = mk_pos
-                if kind == 0:
-                    owner_element = pl.tile.create([1, 8], pl.INT32)
-                    pl.tile.write(owner_element, [0, 0], mk_owner)
-                    pl.store(pl.set_validshape(owner_element, 1, 1), [0, req], flat_owners)
+            if req < local_batch and mk_request_slot >= 0 and mk_request_slot < state_slots:
+                mk_header = pl.load(state_meta, [mk_request_slot, 0], [1, 8])
+                mk_valid = pl.tile.read(mk_header, [0, STATE_VALID])
+                mk_generation = pl.tile.read(mk_header, [0, STATE_GENERATION])
+                mk_pos = pl.tile.read(mk_header, [0, STATE_ANCHOR])
+                mk_limit = pl.tile.read(mk_header, [0, STATE_LIMIT])
+                mk_count = pl.tile.read(mk_header, [0, STATE_DRAFT_COUNT])
+                mk_expected = pl.tile.read(request_generations, [0, req])
+                if (
+                    mk_valid == 1
+                    and mk_generation == mk_expected
+                    and mk_pos > 0
+                    and mk_pos + DSPARK_QUERY_WIDTH < mk_limit
+                    and mk_pos + DSPARK_QUERY_WIDTH <= rope_rows
+                ):
+                    if mk_count == 0:
+                        owner_tile = pl.tile.create([64], pl.INT32, pl.Mem.Vec)
+                        with pl.reg_scope():
+                            owner_full = pl.reg.full_mask(lanes=64)
+                            owner_one = pl.reg.active_mask(1, lanes=64)
+                            # The earliest live request with the current generation owns the slot.
+                            owner_missing = pl.reg.broadcast(DECODE_BATCH, lanes=64, dtype=pl.INT32)
+                            owner_count = pl.cast(local_batch, pl.INT32)
+                            for part, (best,) in pl.hardware_loop(MARKOV_REQUEST_TILE // 64, init_values=(owner_missing,)):
+                                base = part * 64
+                                owner_lanes = pl.reg.index_gen(pl.cast(base, pl.INT32), lanes=64, dtype=pl.INT32)
+                                owner_slots = pl.reg.load(request_slots_vec, base, lanes=64)
+                                owner_gens = pl.reg.load(request_generations_vec, base, lanes=64)
+                                owner_live = pl.reg.compares(owner_lanes, owner_count, owner_full, predicate="lt")
+                                same_slot = pl.reg.compares(owner_slots, mk_request_slot, owner_full, predicate="eq")
+                                same_gen = pl.reg.compares(owner_gens, mk_generation, owner_full, predicate="eq")
+                                owner_match = pl.reg.mask_and(owner_live, pl.reg.mask_and(same_slot, same_gen))
+                                candidates = pl.reg.select(owner_match, owner_lanes, owner_missing)
+                                owner_candidates = pl.yield_(pl.reg.minimum(best, candidates, owner_full))
+                            owner_min = pl.reg.reduce_min(owner_candidates, owner_full)
+                            owner_min_vec = pl.reg.group_broadcast(owner_min, lanes=64)
+                            owner_tile = pl.reg.store(owner_tile, 0, owner_min_vec, owner_one)
+                        owner_index = pl.tile.read(owner_tile, [0])
+                        if owner_index < DECODE_BATCH:
+                            mk_owner = owner_index
+                    if mk_owner == req:
+                        mk_write_slot = pl.cast(req + 1, pl.INT32)
+                    mk_anchor = pl.read(state_tokens, [mk_request_slot, 0])
+                    mk_position = mk_pos
+            owner_element = pl.tile.create([1, 8], pl.INT32)
+            pl.tile.write(owner_element, [0, 0], mk_owner)
+            pl.store(pl.set_validshape(owner_element, 1, 1), [0, req], flat_owners)
 
             if req < request_rows:
                 anchor_element = pl.tile.create([1, 4], pl.INT64)
@@ -268,7 +268,7 @@ def dspark_metadata(
             anchor_token = pl.cast(0, pl.INT64)
             if request < request_rows:
                 request_slot = pl.tile.read(request_slots, [0, request])
-                if request < local_batch and request_slot >= 0 and request_slot < DECODE_BATCH:
+                if request < local_batch and request_slot >= 0 and request_slot < state_slots:
                     state = pl.load(state_meta, [request_slot, 0], [1, 8])
                     valid_slot = pl.read(state, [0, STATE_VALID]) == 1
                     generation = pl.read(state, [0, STATE_GENERATION])
@@ -355,8 +355,8 @@ def dspark_metadata(
 def dspark_query(
     slot_ids: pl.Tensor[[DECODE_BATCH], pl.INT32],
     generations: pl.Tensor[[DECODE_BATCH], pl.INT32],
-    state_tokens: pl.Tensor[[DECODE_BATCH, STATE_TOKEN_WIDTH], pl.INT64],
-    state_meta: pl.Tensor[[DECODE_BATCH, REJECTION_STATE_META_WIDTH], pl.INT32],
+    state_tokens: pl.Tensor[[STATE_SLOTS_DYN, STATE_TOKEN_WIDTH], pl.INT64],
+    state_meta: pl.Tensor[[STATE_SLOTS_DYN, REJECTION_STATE_META_WIDTH], pl.INT32],
     block_tables: pl.Tensor[[DSPARK_DRAFT_LAYERS, DECODE_BATCH, TABLE_DYN], pl.INT32],
     draft_rope_table: pl.Tensor[[ROPE_ROWS_DYN, ROPE_DIM], pl.FP32],
     anchor_ids: pl.Out[pl.Tensor[[DECODE_BATCH], pl.INT64]],
@@ -568,8 +568,8 @@ def dspark_query(
 def _validate_draft_metadata(
     slot_ids: pl.Tensor[[DECODE_BATCH], pl.INT32],
     generations: pl.Tensor[[DECODE_BATCH], pl.INT32],
-    state_tokens: pl.Tensor[[DECODE_BATCH, STATE_TOKEN_WIDTH], pl.INT64],
-    state_meta: pl.Tensor[[DECODE_BATCH, REJECTION_STATE_META_WIDTH], pl.INT32],
+    state_tokens: pl.Tensor[[STATE_SLOTS_DYN, STATE_TOKEN_WIDTH], pl.INT64],
+    state_meta: pl.Tensor[[STATE_SLOTS_DYN, REJECTION_STATE_META_WIDTH], pl.INT32],
     block_tables: pl.Tensor[[DSPARK_DRAFT_LAYERS, B_DYN, TABLE_DYN], pl.INT32],
     draft_rope_table: pl.Tensor[[ROPE_ROWS_DYN, ROPE_DIM], pl.FP32],
     padded_slots: pl.Out[pl.Tensor[[DSPARK_DRAFT_LAYERS, MOE_TOKENS], pl.INT32]],
@@ -580,6 +580,8 @@ def _validate_draft_metadata(
     local_batch: pl.Scalar[pl.INDEX],
 ) -> None:
     """Expose draft pages and the Markov token, write slot and owner from the metadata kernel."""
+    state_tokens.bind_dynamic(0, STATE_SLOTS_DYN)
+    state_meta.bind_dynamic(0, STATE_SLOTS_DYN)
     block_tables.bind_dynamic(1, B_DYN)
     block_tables.bind_dynamic(2, TABLE_DYN)
     draft_rope_table.bind_dynamic(0, ROPE_ROWS_DYN)
@@ -607,18 +609,19 @@ def _build_draft_metadata_specs():
     from golden import ScalarSpec, TensorSpec
 
     requests = DECODE_BATCH - int(4 <= DECODE_BATCH <= 64)
+    state_slots = DECODE_BATCH + 4
     table_rows, table_pages = DECODE_BATCH, 3
     rope_rows = (table_pages + 1) * BLOCK_SIZE
     table_shape = [DSPARK_DRAFT_LAYERS, table_rows, table_pages]
     block_tables = torch.arange(1, DSPARK_DRAFT_LAYERS * table_rows * table_pages + 1, dtype=torch.int32)
     block_tables = block_tables.reshape(table_shape)
-    slot_ids = torch.arange(DECODE_BATCH - 1, -1, -1, dtype=torch.int32)
+    slot_ids = torch.arange(state_slots - 1, state_slots - DECODE_BATCH - 1, -1, dtype=torch.int32)
     generations = slot_ids + 1
-    state_tokens = torch.zeros((DECODE_BATCH, STATE_TOKEN_WIDTH), dtype=torch.int64)
-    state_tokens[:, 0] = torch.arange(101, 101 + DECODE_BATCH)
-    state_meta = torch.zeros((DECODE_BATCH, REJECTION_STATE_META_WIDTH), dtype=torch.int32)
+    state_tokens = torch.zeros((state_slots, STATE_TOKEN_WIDTH), dtype=torch.int64)
+    state_tokens[:, 0] = torch.arange(101, 101 + state_slots)
+    state_meta = torch.zeros((state_slots, REJECTION_STATE_META_WIDTH), dtype=torch.int32)
     state_meta[:, STATE_VALID] = 1
-    state_meta[:, STATE_GENERATION] = torch.arange(1, DECODE_BATCH + 1)
+    state_meta[:, STATE_GENERATION] = torch.arange(1, state_slots + 1)
     state_meta[:, STATE_ANCHOR] = BLOCK_SIZE - 1
     state_meta[::2, STATE_ANCHOR] = table_pages * BLOCK_SIZE - 1
     state_meta[:, STATE_LIMIT] = rope_rows
@@ -628,7 +631,7 @@ def _build_draft_metadata_specs():
         slot_ids[2] = -1
         slot_ids[requests - 2] = slot_ids[0]
         generations[requests - 2] = generations[0]
-        state_meta[3, STATE_DRAFT_COUNT] = 1
+        state_meta[int(slot_ids[3]), STATE_DRAFT_COUNT] = 1
     slots_shape = [DSPARK_DRAFT_LAYERS, MOE_TOKENS]
     return [
         TensorSpec("slot_ids", [DECODE_BATCH], torch.int32, init_value=slot_ids),
@@ -655,9 +658,11 @@ def _golden_draft_metadata(values):
     initial = values["markov_initial"].zero_()
     write_slots = values["markov_slots"].zero_()
     owners = values["proposal_owner"].fill_(-1)
+    state_slots = values["state_meta"].shape[0]
+    first_owner_by_slot: dict[int, int] = {}
     for request in range(values["local_batch"]):
         slot = int(values["slot_ids"][request])
-        if not 0 <= slot < DECODE_BATCH:
+        if not 0 <= slot < state_slots:
             continue
         meta = values["state_meta"][slot]
         if meta[STATE_VALID] != 1 or meta[STATE_GENERATION] != values["generations"][request]:
@@ -667,9 +672,11 @@ def _golden_draft_metadata(values):
         if anchor <= 0 or end >= meta[STATE_LIMIT] or end > values["draft_rope_table"].shape[0]:
             continue
         initial[request] = values["state_tokens"][slot, 0]
-        if meta[STATE_DRAFT_COUNT] == 0 and owners[slot] == -1:
-            owners[slot] = request
-            write_slots[request] = slot + 1
+        if meta[STATE_DRAFT_COUNT] == 0:
+            owner = first_owner_by_slot.setdefault(slot, request)
+            owners[request] = owner
+            if owner == request:
+                write_slots[request] = request + 1
         queries = torch.arange(anchor, end, dtype=torch.int32)
         history = torch.arange(max(anchor - DSPARK_WINDOW, 0), end, dtype=torch.int32)
         first_row = request * DSPARK_QUERY_WIDTH
