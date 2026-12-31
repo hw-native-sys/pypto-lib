@@ -20,6 +20,7 @@ import torch
 import torch.distributed as dist
 import v41_pipeline as pipeline
 from v41_rank import DecodeRank
+from v41_state import ROWS
 
 
 class _Event:
@@ -45,9 +46,9 @@ def _rank(rank, group, results):
     bridge.group, bridge.results = group, results
     bridge.device = SimpleNamespace(index=rank)
     bridge.delivery = pipeline.AsyncResults(
-        bridge.device, results, pipeline.rank_local_stage, lambda: torch.empty(5, dtype=torch.int32),
+        bridge.device, results, pipeline.rank_local_stage, lambda: torch.empty(ROWS + 1, dtype=torch.int32),
     )
-    bridge.accepted, bridge.delivered, bridge.limit = [], 1, 7
+    bridge.accepted, bridge.delivered, bridge.limit = [], 1, 1 + 2 * ROWS
     bridge.delivered_ids = []
     bridge.launch = lambda: None
     bridge.graph = None
@@ -56,7 +57,10 @@ def _rank(rank, group, results):
     bridge.scratch = None
     bridge.request = SimpleNamespace(
         active=True, generation=2, reencoded=0,
-        values={"accepted_counts": torch.tensor([3]), "accepted_ids": torch.tensor([[1, 2, 3, -1]])},
+        values={
+            "accepted_counts": torch.tensor([ROWS]),
+            "accepted_ids": torch.arange(1, ROWS + 1, dtype=torch.int32).unsqueeze(0),
+        },
     )
 
     def retire(generation):
@@ -85,7 +89,7 @@ def local_rank(monkeypatch):
 
 def test_one_outstanding_step_and_clipped_tail(local_rank):
     rank = local_rank
-    rank.limit = 5
+    rank.limit = 1 + ROWS + 1  # Native sample, one full step, then a clipped token.
     launched = []
     rank.launch = lambda: launched.append(rank.delivery.index)
     first = rank.step()
@@ -99,20 +103,22 @@ def test_one_outstanding_step_and_clipped_tail(local_rank):
         finally:
             rank.delivery.events[0].ready.set()
         second = second_submit.result(timeout=10)
-    assert first.result() == (1, 2, 3)
+    assert first.result() == tuple(range(1, ROWS + 1))
     assert rank.delivery.events[1].waiting.wait(timeout=10)
     rank.delivery.events[1].ready.set()
     assert second.result(timeout=10) == (10,)
     assert rank.step().result() == ()
     assert launched == [0, 1]
     receipt = rank.finish()
-    assert receipt["accepted_counts"] == [3, 3]
-    assert receipt["delivered_ids"] == [1, 2, 3, 10]
+    assert receipt["accepted_counts"] == [ROWS, ROWS]
+    assert receipt["delivered_ids"] == [*range(1, ROWS + 1), 10]
     assert not rank.request.active
 
 
 def test_finish_drains_before_reusing_slot(local_rank):
     rank = local_rank
+    rank.request.values["accepted_counts"].fill_(ROWS - 1)
+    rank.request.values["accepted_ids"][0, -1] = -1  # Rejected draft must not reach the caller.
     future = rank.step()
     assert rank.delivery.events[0].waiting.wait(timeout=10)
     with ThreadPoolExecutor(max_workers=1) as caller:
@@ -122,7 +128,7 @@ def test_finish_drains_before_reusing_slot(local_rank):
         finally:
             rank.delivery.events[0].ready.set()
         assert retirement.result(timeout=10)["generation"] == 2
-    assert future.result() == (1, 2, 3)
+    assert future.result() == tuple(range(1, ROWS))
     rank.start(1)
     assert rank.step().result() == () and rank.delivery.index == 1
     receipt = rank.finish()
@@ -209,14 +215,14 @@ def _distributed(rank, rendezvous):
         dist.broadcast(phase, src=0, group=group)
         assert phase.item() == 23 and not future.done()
         bridge.delivery.events[0].ready.set()
-        assert future.result(timeout=10) == (1, 2, 3)
+        assert future.result(timeout=10) == tuple(range(1, ROWS + 1))
         if rank == 1:
             bridge.delivery.events[1].failure = RuntimeError("event failed")
         future = bridge.step()
         bridge.delivery.events[1].ready.set()
         with pytest.raises(RuntimeError, match="rank 1.*event failed"):
             future.result(timeout=10)
-        assert bridge.delivered == 4 and bridge.accepted == [3]
+        assert bridge.delivered == 1 + ROWS and bridge.accepted == [ROWS]
     finally:
         for event in bridge.delivery.events:
             event.ready.set()
@@ -241,7 +247,7 @@ def test_timing_requires_identical_work_and_counts_all_intervals():
     )
     before = dict(
         mode="capture", sha256="a" * 64, versions={}, kv_bytes=1024, allow_requantize=False, results=[item],
-        worker="sync", native_match=True, init_seconds=3, checkpoint="c" * 64,
+        worker="sync", native_match=True, init_seconds=3, checkpoint="c" * 64, draft_tokens=ROWS - 1,
     )
     after = deepcopy(before)
     after["worker"] = "async"
@@ -250,8 +256,15 @@ def test_timing_requires_identical_work_and_counts_all_intervals():
         "ttft_ms": 2000, "first_to_second_ms": 2000, "after_second_ms_per_token": 2000,
         "request_ms": 9000, "start_to_last_ms": 11000,
     }
+    legacy = after.copy()
+    del legacy["draft_tokens"]
+    if ROWS == 4:
+        assert compare([before, legacy]) == report
+    else:
+        with pytest.raises(ValueError, match="DSpark width"):
+            compare([before, legacy])
     with pytest.raises(ValueError, match="DSpark width"):
-        compare([before, dict(after, draft_tokens=5)])
+        compare([before, dict(after, draft_tokens=5 if ROWS == 4 else 3)])
     bounded = dict(after, kv_conversion="bounded")
     for control in (before, dict(before, kv_conversion="0")):
         with pytest.raises(ValueError, match="KV conversion"):
