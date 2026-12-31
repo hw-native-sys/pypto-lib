@@ -822,6 +822,32 @@ def prefill_head_rows(
 
 
 @pl.jit.inline(auto_scope=False)
+def _quantize_attention_input(
+    normalized: pl.Tensor,
+    payload: pl.Tensor,
+    scales: pl.Tensor,
+    active: pl.Scalar[pl.INT32],
+):
+    """Use decode's OCP quantizer with the prefill QA/KV projector's pair-major scale layout."""
+    tasks = ((active + 15) // 16) * (D // 1024)
+    workers = pl.max(1, pl.min(tasks, pl.system.available_aiv_count()))
+    with pl.spmd(workers, name_hint="prefill_ocp_qa_kv"):
+        for task in pl.range(pl.tile.get_block_idx(), tasks, workers):
+            row = task // (D // 1024) * 16
+            col = task % (D // 1024) * 1024
+            live = pl.min(16, active - row)
+            x = pl.load(normalized, [row, col], [16, 1024], valid_shape=[live, 1024])
+            padded = pl.set_validshape(pl.fillpad(x, pad_value=pl.PadValue.zero), 16, 1024)
+            q, sf = pl.quant_mx(padded, group_axis=1, quant_scale_alg="ocp")
+            pl.store(pl.set_validshape(q, live, 1024), [row, col], payload)
+            # Each MX_A_ZZ box stores one adjacent E8M0 pair for each of 16 rows.
+            codes = pl.reinterpret_view(pl.reshape(sf, [512]), pl.UINT8)
+            pairs = pl.reinterpret_view(codes, pl.INT16, shape=[16, 16])
+            pl.store(pl.set_validshape(pairs, 16, live), [col // 64, row], scales)
+    return payload, scales
+
+
+@pl.jit.inline(auto_scope=False)
 def prefill_fwd(
     embedding_ids: pl.Tensor[[C], pl.INT32],
     engram_ids: pl.Tensor[[2 * CAPACITY * N_HASH_COLS, 1], pl.INT32],
@@ -1171,7 +1197,7 @@ def prefill_fwd(
                         enc_payload,
                         enc_scales,
                     )
-                prefill_publish_decoder(
+                decoder_published = prefill_publish_decoder(
                     enc_hidden,
                     c1a_compressor_wkv,
                     cmp_norm,
@@ -1191,6 +1217,7 @@ def prefill_fwd(
                     rank,
                     4,
                 )
+                replay_ready = pl.system.task_dummy(deps=[moe_ready, decoder_published])
                 prefill_cp_redistribute_replay(
                     enc_hidden,
                     enc_res,
@@ -1217,7 +1244,7 @@ def prefill_fwd(
                     replay_arrived,
                     0,
                     rank,
-                    moe_ready,
+                    replay_ready,
                 )
         else:
             with pl.graph("prefill_mega_mhc"):
@@ -1239,6 +1266,9 @@ def prefill_fwd(
                     payload,
                     scales,
                 )
+        # Both Flash HC producers use upward scaling. Requantize their BF16 output
+        # after replay redistribution so every rank uses its own live rows.
+        payload, scales = _quantize_attention_input(q_hidden, payload, scales, local_active)
         if capture_draft:
             if layer >= 37:
                 flat = pl.reshape(residual, [MR, HC_DIM])
@@ -2568,7 +2598,9 @@ def l2_prefill_fwd_dspark(
             active,
             rank,
         )
-    retire_prefill_signals(logits, draft_arrived, 0, rank, P, True)
+    draft_rows = DSPARK_DRAFT_LAYERS * pl.tensor.dim(draft_window_cache, 1) * BLOCK_SIZE
+    draft_records = pl.reshape(draft_window_cache, [draft_rows, WINDOW_CACHE_BYTES])
+    retire_prefill_signals(draft_records, draft_arrived, 0, rank, P, True)
 
 
 @pl.jit.host

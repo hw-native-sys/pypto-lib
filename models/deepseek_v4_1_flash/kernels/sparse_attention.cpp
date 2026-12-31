@@ -1248,6 +1248,13 @@ __simd_vf__ void Kernel<IS_DECODE,SWA>::output_stage2(__ubuf__ UnifiedBufferMemo
             vector_float denorm;
             asc_loadalign(denorm, ub_buf.row_denorm[job_idx % NUM_ROW_DENORM_BUFS], i * NUM_FLOAT_IN_VEC);
             asc_mul(block_max, block_max, denorm, full_mask);
+#ifdef LOWLAT_MLA_OCP
+            // Group-32 OCP E4M3. The input maximum is already nonnegative.
+            vector_uint32_t exponent;
+            asc_shiftright_scalar(exponent, (vector_uint32_t&)block_max, 23, full_mask);
+            asc_max_scalar(exponent, exponent, 8u, full_mask);
+            asc_add_scalar((vector_int32_t&)exponent, (vector_int32_t&)exponent, -8, full_mask);
+#else
             // FlashMLA: ceil(log2(max(amax, 1e-4) / 448)), encoded as UE8M0.
             asc_max_scalar(block_max, block_max, 1e-4f, full_mask);
             asc_mul_scalar(block_max, block_max, 1.0f / 448.0f, full_mask);
@@ -1255,6 +1262,7 @@ __simd_vf__ void Kernel<IS_DECODE,SWA>::output_stage2(__ubuf__ UnifiedBufferMemo
             asc_add_scalar((vector_int32_t&)exponent, (vector_int32_t&)block_max, -1, full_mask);
             asc_shiftright_scalar(exponent, exponent, 23, full_mask);
             asc_add_scalar((vector_int32_t&)exponent, (vector_int32_t&)exponent, 1, full_mask);
+#endif
             asc_storealign_pack_quarter_postupdate(
                 (__ubuf__ uint32_t *&)cur_o_scale_factors_ptr,
                 exponent,
@@ -1265,6 +1273,13 @@ __simd_vf__ void Kernel<IS_DECODE,SWA>::output_stage2(__ubuf__ UnifiedBufferMemo
             vector_uint32_t exponent_inv;
             vector_float chunk_mult;
             asc_sub(exponent_inv, full_254_vector, exponent, full_mask);
+#ifdef LOWLAT_MLA_OCP
+            vector_bool zero_group;
+            vector_uint32_t zero;
+            asc_eq_scalar(zero_group, exponent, 0u, full_mask);
+            asc_duplicate_scalar(zero, 0u);
+            asc_select(exponent_inv, zero, exponent_inv, zero_group);
+#endif
             asc_shiftleft_scalar(exponent_inv, exponent_inv, 23, full_mask);
             asc_mul(chunk_mult, (vector_float&)exponent_inv, denorm, full_mask);
 

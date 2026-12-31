@@ -63,6 +63,7 @@ from .prefill_utils import (
 )
 from .qkv_proj_rope import golden_rope_interleave
 from .quant import (
+    _ocp_e8m0_codes_from_amax,
     _quantize_mxfp8_activation,
     decode_e8m0,
     pack_bf16_nz,
@@ -962,7 +963,10 @@ def _attend(q, kv, indices, sink):
 
 def _project_output(tensors, values, rows, *, dense):
     """Compare a single global O-B product with the rank-local BF16 reduction boundary."""
-    payload, codes = quantize_mxfp8_upward_e8m0(values.flatten(1))
+    groups = values.float().reshape(len(values), -1, 32)
+    codes = _ocp_e8m0_codes_from_amax(groups.abs().amax(-1))
+    quantized, _ = _quantize_mxfp8_activation(values.flatten(1), scale_alg=0)
+    payload = quantized.flatten(1)
     if dense:
         x = payload.float() * decode_e8m0(codes).repeat_interleave(32, -1)
         wa = torch.cat([_mx_weight(tensors, "wo_a", r) for r in range(P)])

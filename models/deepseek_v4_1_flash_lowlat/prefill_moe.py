@@ -441,27 +441,14 @@ def _gather(
                 pld.tile.remote_store(codes, sx, peer, [target, 0])
             if first % 16 == 0:
                 live = pl.min(local - first, 16)
+                # The A5 single-tile TPUT path copies the staging tile's full valid width.
+                # Set the width on both tiles so a short shard cannot overwrite the next rank.
+                width = live * TOPK
+                route_ids = pl.load(routes, [0, first * TOPK], [1, ROUTE_TILE], valid_shape=[1, width])
+                route_weights = pl.load(values, [0, first * TOPK], [1, ROUTE_TILE], valid_shape=[1, width])
                 for peer in pl.range(TP_SIZE):
-                    pld.tensor.put(
-                        id_window,
-                        peer,
-                        routes,
-                        dst_offsets=[0, target * TOPK],
-                        src_offsets=[0, first * TOPK],
-                        shape=[1, live * TOPK],
-                        chunk_rows=1,
-                        chunk_cols=ROUTE_TILE,
-                    )
-                    pld.tensor.put(
-                        weight_window,
-                        peer,
-                        values,
-                        dst_offsets=[0, target * TOPK],
-                        src_offsets=[0, first * TOPK],
-                        shape=[1, live * TOPK],
-                        chunk_rows=1,
-                        chunk_cols=ROUTE_TILE,
-                    )
+                    pld.tile.remote_store(route_ids, id_window, peer, [0, target * TOPK])
+                    pld.tile.remote_store(route_weights, weight_window, peer, [0, target * TOPK])
         pl.system.fence()
     return prefill_cp_ready(arrived, 0, rank, sent, TP_SIZE, epoch * 2 - 1)
 

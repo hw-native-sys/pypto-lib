@@ -37,15 +37,19 @@ def prefill_cp_ready(
     group_size: pl.constexpr,
     epoch: pl.Scalar[pl.INT32],
 ):
-    """Advance one counter per sender after the producer task drains."""
+    """Publish to peers, then commit the local slot after all peer arrivals."""
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="cp_publish_ready", deps=[ready]) as published:
         for peer in pl.range(group_size):
-            pld.system.notify(arrived, group_base + peer, [cp_rank, 0], 1, op=pld.NotifyOp.AtomicAdd)
+            if peer != cp_rank:
+                pld.system.notify(arrived, group_base + peer, [cp_rank, 0], 1, op=pld.NotifyOp.AtomicAdd)
     with pl.at(
         level=pl.Level.CORE_GROUP, name_hint="cp_wait_ready", deps=[published], allow_early_resolve=False
     ) as received:
         for peer in pl.range(group_size):
-            pld.system.wait(arrived, [peer, 0], epoch, cmp=pld.WaitCmp.Ge)
+            if peer != cp_rank:
+                pld.system.wait(arrived, [peer, 0], epoch, cmp=pld.WaitCmp.Ge)
+        # The self slot records completion. Reuse and retirement must depend on this task.
+        pld.system.notify(arrived, group_base + cp_rank, [cp_rank, 0], 1, op=pld.NotifyOp.AtomicAdd)
     return received
 
 

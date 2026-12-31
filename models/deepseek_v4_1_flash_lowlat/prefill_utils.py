@@ -102,7 +102,7 @@ PROJECTION_K_TILE = 256
 PROJECTION_L0_K_TILE = 64
 INCLUDES = LI_INCLUDES
 PREFILL_SOURCE = materialize_kernel_source(
-    '#define MLA_PREFILL\n#include "sparse_attention.cpp"\n',
+    '#define MLA_PREFILL\n#define LOWLAT_MLA_OCP\n#include "sparse_attention.cpp"\n',
     FLASH_KERNELS_DIR / "sparse_attention.cpp",
 )
 QA_SOURCE = materialize_kernel_source(
