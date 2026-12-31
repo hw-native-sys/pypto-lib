@@ -810,7 +810,7 @@ def pack_projection_int4_zn(weight_nk):
     pairs = blocks.view(torch.uint8)
     packed = ((pairs[..., 0] & 0xF) | ((pairs[..., 1] & 0xF) << 4)).view(torch.int8)
     fractal_rows = packed.reshape((n_dim // 16) * (k_dim // 64) * 2, 256)
-    w_bias = (w_i8.to(torch.int32).sum(dim=1) * 8).to(torch.float32).contiguous()
+    w_bias = (w_i8.sum(dim=1, dtype=torch.int32) * 8).to(torch.float32).contiguous()
     bias_rows = w_bias.view(torch.int8).reshape(n_dim // 64, 256)
     return torch.cat((fractal_rows, bias_rows), dim=0).contiguous()
 
