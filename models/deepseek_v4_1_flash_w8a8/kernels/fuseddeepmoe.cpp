@@ -23,13 +23,14 @@
  * THE SOFTWARE.
  */
 
-// A3 W8A8 Decode FusedDeepMoE kernel, adapted from openEuler UMDK e3363810 (dav_c220, CANN 9.0.0)
+// A3 W8A8 & W4A8 Decode FusedDeepMoE kernel, adapted from openEuler UMDK e3363810 (dav_c220, CANN 9.0.0)
 // with native Ascend C Cube/Vector primitives (zero third-party library dependencies):
 // https://gitcode.com/openeuler/umdk/commit/e3363810eb140f68f67689e80905dd82173b3ff7
 //
-// Pipeline: EP16 Dispatch -> Shared/Routed W8A8 GMM1 + SwiGLU + DynamicQuant + GMM2 -> Combine
-// on 24 1C2V clusters (dual_aiv_dispatch=True, sync_start=True), 0 <= actualRows <= maxRows <= 64,
-// 384 routed experts (24 local), topk=6, H=5120, M=2304. Top-k IDs per token must be distinct.
+// Pipeline: EP16 Dispatch -> Shared W8A8 + Routed W8A8 NZ or W4A8 Zn+bias (mad_s4) GMM1 + SwiGLU
+// + DynamicQuant + GMM2 -> Combine on 24 1C2V clusters (dual_aiv_dispatch=True, sync_start=True),
+// 0 <= actualRows <= maxRows <= 64, 384 routed experts (24 local), topk=6, H=5120, M=2304.
+// Top-k IDs per token must be distinct; routed weight byte size selects W8A8 vs W4A8 at entry.
 //
 // PyPTO adapter blocks at top/bottom bind Simpler core IDs, symmetric HCCL windows, and NZ weights.
 // BEGIN PyPTO adapter: Simpler core IDs, kernel includes, and native Ascend C helpers
@@ -48,6 +49,7 @@
 #include <tensor.h>
 #include <intrinsic.h>
 #include <platform_comm/comm_context.h>
+#include "w4a8_int4_common.h"
 
 // Native Ascend C core IDs, on-chip scratch buffers, tile schedulers, and DMA/vector helpers.
 namespace fdm {
@@ -77,47 +79,19 @@ __aicore__ inline int64_t GetSubBlockNum() {
     return lanes;
 }
 
-__aicore__ inline constexpr uint32_t CeilDiv(uint32_t a, uint32_t b) {
-    return (a + b - 1U) / b;
-}
-__aicore__ inline constexpr uint32_t RoundUp(uint32_t a, uint32_t align) {
-    return CeilDiv(a, align) * align;
-}
-__aicore__ inline int64_t RowOffset(uint32_t row, uint32_t col, uint32_t stride) {
-    return static_cast<int64_t>(row) * static_cast<int64_t>(stride) + static_cast<int64_t>(col);
-}
+using w4int4::CeilDiv;
+using w4int4::Int4ZnByteOffset;
+using w4int4::OnChipBuffer;
+using w4int4::RoundBf16;
+using w4int4::RoundUp;
+using w4int4::RowOffset;
+using w4int4::SplitHalfToS4Pair;
+
 // Byte offset of (k, n) in Ascend INT8 NZ [N/32, K/16, 16, 32] layout (k % 16 == 0, n % 32 == 0).
 __aicore__ inline int64_t Int8NzOffset(uint32_t k, uint32_t n, uint32_t fullK) {
     return ((static_cast<int64_t>(n / 32U) * static_cast<int64_t>(fullK / 16U)) + static_cast<int64_t>(k / 16U)) *
            static_cast<int64_t>(kFractalBytes);
 }
-
-// Round FP32 intermediates to BF16 precision using a non-overlapping UB scratch tile.
-__aicore__ inline void roundBF16(AscendC::LocalTensor<float> values, AscendC::LocalTensor<float> scratch,
-                                 uint32_t count) {
-    auto rounded = scratch.ReinterpretCast<bfloat16_t>();
-    AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Cast(rounded, values, AscendC::RoundMode::CAST_RINT, count);
-    AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Cast(values, rounded, AscendC::RoundMode::CAST_NONE, count);
-    AscendC::PipeBarrier<PIPE_V>();
-}
-
-// Direct on-chip buffer slice using Ascend C TBuffAddr (Atlas A3 physical buffer capacities).
-template <AscendC::TPosition Pos, uint32_t CapacityBytes>
-struct OnChipBuffer {
-    template <typename T>
-    __aicore__ inline AscendC::LocalTensor<T> AtByte(size_t byteOffset) const {
-        AscendC::TBuffAddr addr{};
-        addr.logicPos = static_cast<uint8_t>(Pos);
-        addr.bufferHandle = nullptr;
-        addr.bufferAddr = static_cast<uint32_t>(byteOffset);
-        addr.dataLen = CapacityBytes - static_cast<uint32_t>(byteOffset);
-        AscendC::LocalTensor<T> tensor;
-        tensor.SetAddr(addr);
-        return tensor;
-    }
-};
 
 struct CoreScratch {
     static constexpr uint32_t kL1Bytes = 512U * 1024U;
@@ -256,6 +230,18 @@ __aicore__ inline void RowBroadcastMul(const AscendC::LocalTensor<float> &dst,
     AscendC::BinaryRepeatParams params(1U, 1U, 1U, rowBlocks, rowBlocks, 0U);
     for (uint32_t col = 0; col < cols; col += 64U) {
         AscendC::Mul(dst[col], src[col], rowVec[col], 64ULL, static_cast<uint8_t>(rows), params);
+    }
+}
+
+// Add rowVec[0..cols) to each row of [rows, cols] FP32 UB tile (cols multiple of 64, rows <= 64).
+__aicore__ inline void RowBroadcastAdd(const AscendC::LocalTensor<float> &dst,
+                                       const AscendC::LocalTensor<float> &src,
+                                       const AscendC::LocalTensor<float> &rowVec,
+                                       uint32_t rows, uint32_t cols) {
+    const uint8_t rowBlocks = static_cast<uint8_t>(cols / 8U);
+    AscendC::BinaryRepeatParams params(1U, 1U, 1U, rowBlocks, rowBlocks, 0U);
+    for (uint32_t col = 0; col < cols; col += 64U) {
+        AscendC::Add(dst[col], src[col], rowVec[col], 64ULL, static_cast<uint8_t>(rows), params);
     }
 }
 
@@ -398,6 +384,14 @@ constexpr uint32_t GMM2_L1N = 256;
 constexpr uint32_t GMM2_L1K = 512;
 constexpr uint32_t GMM2_L0K = 128;
 constexpr uint32_t GMM2_EPIM = 32;
+constexpr uint32_t W4_GMM1_L1M = 128;
+constexpr uint32_t W4_GMM1_L1K = 1024;
+constexpr uint32_t W4_GMM1_L0K = 256;
+constexpr uint32_t W4_GMM1_EPIM = 32;
+constexpr uint32_t W4_GMM2_L1M = 64;
+constexpr uint32_t W4_GMM2_L1K = 768;
+constexpr uint32_t W4_GMM2_L0K = 256;
+constexpr uint32_t W4_GMM2_EPIM = 16;
 constexpr uint32_t GMM2_SWIZZLE_OFFSET = 3;
 constexpr uint32_t GMM2_SWIZZLE_DIRECTION = 0;
 constexpr uint32_t WORKSPACE_STAGES = 4;
@@ -1056,7 +1050,7 @@ public:
     static_assert(L1AStages + L1BStages <= 6U && L0AStages + L0BStages <= 6U);
     static_assert(L1K % L0K == 0U && L0K % kCubeK == 0U);
 
-    __aicore__ inline explicit Int8NzMatmul(CoreScratch &scratch) {
+    __aicore__ inline explicit Int8NzMatmul(CoreScratch &scratch, uint32_t = 0U) {
         uint32_t off = 0;
         for (uint32_t i = 0; i < L1AStages; ++i) {
             l1ABufs_[i] = scratch.l1.template AtByte<int8_t>(off + kL1ATileBytes * i);
@@ -1305,14 +1299,21 @@ private:
     uint32_t pendingCount_{0};
 };
 
+template <uint32_t L1M, uint32_t L1N, uint32_t L1K, uint32_t L0K,
+          uint32_t PreloadStages, uint32_t L1AStages, uint32_t L1BStages,
+          uint32_t L0AStages, uint32_t L0BStages, bool ShuffleK>
+using Int4ZnMatmul = w4int4::Int4ZnMatmul<L1M, L1N, L1K, L0K, PreloadStages,
+                                          L1AStages, L1BStages, L0AStages, L0BStages,
+                                          ShuffleK, SyncNotifier>;
+
 // Vector epilogue for GMM1: per-token + per-channel FP32 dequant, BF16 rounding, clamped SiLU/up.
-template <uint32_t EpiM, uint32_t EpiN>
+template <uint32_t EpiM, uint32_t EpiN, bool IsInt4 = false>
 class SwigluDequantEpilogue {
 public:
     static constexpr uint32_t kTileCount = EpiM * EpiN;
     static_assert(EpiM % 8U == 0U && EpiN % 64U == 0U);
-    static_assert(kTileCount * (sizeof(int32_t) + 3U * sizeof(float)) +
-                  (EpiN + EpiM) * sizeof(float) + EpiM * kBlockBytes <= CoreScratch::kUbBytes);
+    static_assert(kTileCount * ((IsInt4 ? 2U : 1U) * sizeof(int32_t) + 3U * sizeof(float)) +
+                  ((IsInt4 ? 2U : 1U) * EpiN + EpiM) * sizeof(float) + EpiM * kBlockBytes <= CoreScratch::kUbBytes);
 
     struct Params {
         __gm__ int32_t *ptrC{nullptr};
@@ -1320,14 +1321,24 @@ public:
         __gm__ float *ptrPerTokenScale{nullptr};
         __gm__ float *ptrD{nullptr};
         uint32_t strideN{0};
+        __gm__ float *ptrBiasLeft{nullptr};
+        __gm__ float *ptrBiasRight{nullptr};
     };
 
     __aicore__ inline SwigluDequantEpilogue(const CoreScratch &scratch, size_t *ubOffsetPtr = nullptr) {
         size_t off = (ubOffsetPtr != nullptr) ? *ubOffsetPtr : 0U;
         ubC_ = scratch.ub.template AtByte<int32_t>(off);
         off += kTileCount * sizeof(int32_t);
+        if constexpr (IsInt4) {
+            ubCLo_ = scratch.ub.template AtByte<int32_t>(off);
+            off += kTileCount * sizeof(int32_t);
+        }
         ubScale_ = scratch.ub.template AtByte<float>(off);
         off += EpiN * sizeof(float);
+        if constexpr (IsInt4) {
+            ubBias_ = scratch.ub.template AtByte<float>(off);
+            off += EpiN * sizeof(float);
+        }
         ubPerTokenScale_ = scratch.ub.template AtByte<float>(off);
         off += EpiM * sizeof(float);
         ubD_ = scratch.ub.template AtByte<float>(off);
@@ -1344,6 +1355,9 @@ public:
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(0);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(1);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(2);
+        if constexpr (IsInt4) {
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(3);
+        }
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(0);
     }
 
@@ -1351,6 +1365,9 @@ public:
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(0);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(1);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(2);
+        if constexpr (IsInt4) {
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(3);
+        }
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(0);
     }
 
@@ -1363,7 +1380,8 @@ public:
         if (actualBlockM == 0U || actualBlockN == 0U) {
             return;
         }
-        const bool isLeft = blockColOff < (params_.strideN >> 1);
+        const uint32_t halfN = params_.strideN >> 1U;
+        const bool isLeft = blockColOff < halfN;
         AscendC::GlobalTensor<int32_t> gmC;
         gmC.SetGlobalBuffer(params_.ptrC);
         AscendC::GlobalTensor<float> gmScale;
@@ -1372,6 +1390,10 @@ public:
         gmPerTokenScale.SetGlobalBuffer(params_.ptrPerTokenScale);
         AscendC::GlobalTensor<float> gmD;
         gmD.SetGlobalBuffer(params_.ptrD);
+        AscendC::GlobalTensor<float> gmBias;
+        if constexpr (IsInt4) {
+            gmBias.SetGlobalBuffer(isLeft ? params_.ptrBiasLeft : params_.ptrBiasRight);
+        }
 
         RowTileGrid subGrid(actualBlockM, actualBlockN, EpiM, EpiN);
         const uint32_t loops = subGrid.Count();
@@ -1385,7 +1407,14 @@ public:
             const int64_t matOff = RowOffset(row, col, params_.strideN);
 
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(0);
-            CopyGm2Ub2D(ubC_, gmC[matOff], aM, aN, EpiN, params_.strideN);
+            if constexpr (IsInt4) {
+                CopyGm2Ub2D(ubC_, gmC[RowOffset(2U * row, col, params_.strideN)],
+                            aM, aN, EpiN, 2U * params_.strideN);
+                CopyGm2Ub2D(ubCLo_, gmC[RowOffset(2U * row + 1U, col, params_.strideN)],
+                            aM, aN, EpiN, 2U * params_.strideN);
+            } else {
+                CopyGm2Ub2D(ubC_, gmC[matOff], aM, aN, EpiN, params_.strideN);
+            }
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(0);
 
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(1);
@@ -1396,37 +1425,61 @@ public:
             CopyGm2Ub1D(ubPerTokenScale_, gmPerTokenScale[row], aM);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(2);
 
+            if constexpr (IsInt4) {
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(3);
+                CopyGm2Ub1D(ubBias_, gmBias[isLeft ? col : (col - halfN)], aN);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(3);
+            }
+
+            const uint32_t activeM = IsInt4 ? RoundUp(aM, 8U) : EpiM;
+            const uint32_t activeCount = activeM * EpiN;
+
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(0);
-            AscendC::Cast(ubTmp_, ubC_, AscendC::RoundMode::CAST_RINT, kTileCount);
+            AscendC::Cast(ubTmp_, ubC_, AscendC::RoundMode::CAST_RINT, activeCount);
+            if constexpr (IsInt4) {
+                AscendC::Cast(ubDenom_, ubCLo_, AscendC::RoundMode::CAST_RINT, activeCount);
+            }
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(0);
 
+            if constexpr (IsInt4) {
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Muls(ubTmp_, ubTmp_, 16.0f, activeCount);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Add(ubTmp_, ubTmp_, ubDenom_, activeCount);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(3);
+                AscendC::PipeBarrier<PIPE_V>();
+                RowBroadcastAdd(ubTmp_, ubTmp_, ubBias_, activeM, EpiN);
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(3);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(1);
-            RowBroadcastMul(ubTmp_, ubTmp_, ubScale_, EpiM, EpiN);
+            RowBroadcastMul(ubTmp_, ubTmp_, ubScale_, activeM, EpiN);
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(1);
 
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(2);
-            BroadcastPerRow(ubRowBlocks_, ubPerTokenScale_, EpiM);
+            BroadcastPerRow(ubRowBlocks_, ubPerTokenScale_, activeM);
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(2);
 
             AscendC::PipeBarrier<PIPE_V>();
-            ColBroadcastMul(ubTmp_, ubTmp_, ubRowBlocks_, EpiM, EpiN);
-            ::fdm::roundBF16(ubTmp_, ubDenom_, kTileCount);
+            ColBroadcastMul(ubTmp_, ubTmp_, ubRowBlocks_, activeM, EpiN);
+            RoundBf16(ubTmp_, ubDenom_, activeCount);
             if (isLeft) {
-                AscendC::Mins(ubTmp_, ubTmp_, 10.0f, kTileCount);
+                AscendC::Mins(ubTmp_, ubTmp_, 10.0f, activeCount);
                 AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Muls(ubDenom_, ubTmp_, -1.0f, kTileCount);
+                AscendC::Muls(ubDenom_, ubTmp_, -1.0f, activeCount);
                 AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Exp(ubDenom_, ubDenom_, kTileCount);
+                AscendC::Exp(ubDenom_, ubDenom_, activeCount);
                 AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Adds(ubDenom_, ubDenom_, 1.0f, kTileCount);
+                AscendC::Adds(ubDenom_, ubDenom_, 1.0f, activeCount);
                 AscendC::PipeBarrier<PIPE_V>();
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(0);
-                AscendC::Div(ubD_, ubTmp_, ubDenom_, kTileCount);
+                AscendC::Div(ubD_, ubTmp_, ubDenom_, activeCount);
             } else {
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(0);
-                AscendC::Maxs(ubTmp_, ubTmp_, -10.0f, kTileCount);
+                AscendC::Maxs(ubTmp_, ubTmp_, -10.0f, activeCount);
                 AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Mins(ubD_, ubTmp_, 10.0f, kTileCount);
+                AscendC::Mins(ubD_, ubTmp_, 10.0f, activeCount);
             }
             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(0);
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(0);
@@ -1438,7 +1491,9 @@ public:
 private:
     Params params_{};
     AscendC::LocalTensor<int32_t> ubC_;
+    AscendC::LocalTensor<int32_t> ubCLo_;
     AscendC::LocalTensor<float> ubScale_;
+    AscendC::LocalTensor<float> ubBias_;
     AscendC::LocalTensor<float> ubPerTokenScale_;
     AscendC::LocalTensor<float> ubD_;
     AscendC::LocalTensor<float> ubTmp_;
@@ -1447,7 +1502,7 @@ private:
 };
 
 // Vector epilogue for GMM2: per-token + per-channel dequant to BF16 and fused EP combine send.
-template <uint32_t EpiM, uint32_t EpiN, typename ElementD>
+template <uint32_t EpiM, uint32_t EpiN, typename ElementD, bool IsInt4 = false>
 class CombineDequantEpilogue {
 public:
     static constexpr uint32_t kTileCount = EpiM * EpiN;
@@ -1459,6 +1514,7 @@ public:
         __gm__ float *ptrPerTokenScale{nullptr};
         __gm__ ElementD *ptrD{nullptr};
         uint32_t strideN{0};
+        __gm__ float *ptrBias{nullptr};
     };
 
     __aicore__ inline CombineDequantEpilogue(const CoreScratch &scratch,
@@ -1467,8 +1523,16 @@ public:
         size_t off = 0U;
         ubC_ = scratch.ub.template AtByte<int32_t>(off);
         off += kTileCount * sizeof(int32_t);
+        if constexpr (IsInt4) {
+            ubCLo_ = scratch.ub.template AtByte<int32_t>(off);
+            off += kTileCount * sizeof(int32_t);
+        }
         ubScale_ = scratch.ub.template AtByte<float>(off);
         off += EpiN * sizeof(float);
+        if constexpr (IsInt4) {
+            ubBias_ = scratch.ub.template AtByte<float>(off);
+            off += EpiN * sizeof(float);
+        }
         ubPerTokenScale_ = scratch.ub.template AtByte<float>(off);
         off += EpiM * sizeof(float);
         ubD_ = scratch.ub.template AtByte<ElementD>(off);
@@ -1484,6 +1548,9 @@ public:
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(0);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(1);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(2);
+        if constexpr (IsInt4) {
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(3);
+        }
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(0);
     }
 
@@ -1491,6 +1558,9 @@ public:
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(0);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(1);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(2);
+        if constexpr (IsInt4) {
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(3);
+        }
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(0);
     }
 
@@ -1513,6 +1583,10 @@ public:
         gmPerTokenScale.SetGlobalBuffer(params_.ptrPerTokenScale);
         AscendC::GlobalTensor<ElementD> gmD;
         gmD.SetGlobalBuffer(params_.ptrD);
+        AscendC::GlobalTensor<float> gmBias;
+        if constexpr (IsInt4) {
+            gmBias.SetGlobalBuffer(params_.ptrBias);
+        }
 
         RowTileGrid subGrid(actualBlockM, actualBlockN, EpiM, EpiN);
         const uint32_t loops = subGrid.Count();
@@ -1526,7 +1600,14 @@ public:
             const int64_t tileOff = RowOffset(row, col, params_.strideN);
 
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(0);
-            CopyGm2Ub2D(ubC_, gmC[tileOff], aM, aN, EpiN, params_.strideN);
+            if constexpr (IsInt4) {
+                CopyGm2Ub2D(ubC_, gmC[RowOffset(2U * row, col, params_.strideN)],
+                            aM, aN, EpiN, 2U * params_.strideN);
+                CopyGm2Ub2D(ubCLo_, gmC[RowOffset(2U * row + 1U, col, params_.strideN)],
+                            aM, aN, EpiN, 2U * params_.strideN);
+            } else {
+                CopyGm2Ub2D(ubC_, gmC[tileOff], aM, aN, EpiN, params_.strideN);
+            }
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(0);
 
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(1);
@@ -1537,24 +1618,48 @@ public:
             CopyGm2Ub1D(ubPerTokenScale_, gmPerTokenScale[row], aM);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(2);
 
+            if constexpr (IsInt4) {
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(3);
+                CopyGm2Ub1D(ubBias_, gmBias[col], aN);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(3);
+            }
+
+            const uint32_t activeM = IsInt4 ? RoundUp(aM, 8U) : EpiM;
+            const uint32_t activeCount = activeM * EpiN;
+
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(0);
-            AscendC::Cast(ubCFp32_, ubC_, AscendC::RoundMode::CAST_RINT, kTileCount);
+            AscendC::Cast(ubCFp32_, ubC_, AscendC::RoundMode::CAST_RINT, activeCount);
+            if constexpr (IsInt4) {
+                AscendC::Cast(ubMul_, ubCLo_, AscendC::RoundMode::CAST_RINT, activeCount);
+            }
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(0);
 
+            if constexpr (IsInt4) {
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Muls(ubCFp32_, ubCFp32_, 16.0f, activeCount);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Add(ubCFp32_, ubCFp32_, ubMul_, activeCount);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(3);
+                AscendC::PipeBarrier<PIPE_V>();
+                RowBroadcastAdd(ubCFp32_, ubCFp32_, ubBias_, activeM, EpiN);
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(3);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(1);
-            RowBroadcastMul(ubMul_, ubCFp32_, ubScale_, EpiM, EpiN);
+            RowBroadcastMul(ubMul_, ubCFp32_, ubScale_, activeM, EpiN);
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(1);
 
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(2);
-            BroadcastPerRow(ubRowBlocks_, ubPerTokenScale_, EpiM);
+            BroadcastPerRow(ubRowBlocks_, ubPerTokenScale_, activeM);
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(2);
 
             AscendC::PipeBarrier<PIPE_V>();
-            ColBroadcastMul(ubCFp32_, ubMul_, ubRowBlocks_, EpiM, EpiN);
+            ColBroadcastMul(ubCFp32_, ubMul_, ubRowBlocks_, activeM, EpiN);
             AscendC::PipeBarrier<PIPE_V>();
 
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(0);
-            AscendC::Cast(ubD_, ubCFp32_, AscendC::RoundMode::CAST_RINT, kTileCount);
+            AscendC::Cast(ubD_, ubCFp32_, AscendC::RoundMode::CAST_RINT, activeCount);
             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(0);
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(0);
             if (expertIdx == UINT32_MAX) {
@@ -1617,7 +1722,9 @@ private:
     Params params_{};
     MoeDistributeCombineImpl::CombineCalcInfo calcInfo_;
     AscendC::LocalTensor<int32_t> ubC_;
+    AscendC::LocalTensor<int32_t> ubCLo_;
     AscendC::LocalTensor<float> ubScale_;
+    AscendC::LocalTensor<float> ubBias_;
     AscendC::LocalTensor<float> ubPerTokenScale_;
     AscendC::LocalTensor<ElementD> ubD_;
     AscendC::LocalTensor<float> ubCFp32_;
@@ -1651,6 +1758,7 @@ __aicore__ inline void CalQuantRow(uint32_t column, uint32_t &row) {
     row = row < QuantSpaceInfo::MAX_QUANT_ROW_ONCE ? row : QuantSpaceInfo::MAX_QUANT_ROW_ONCE;
 }
 
+template <bool IsInt4 = false>
 class SwigluDynamicQuant {
 public:
     struct Params {
@@ -1679,16 +1787,15 @@ public:
         off += tileCount_ * sizeof(int8_t);
         ubAbs_ = scratch.ub.template AtByte<float>(off);
         off += tileCount_ * sizeof(float);
+        const uint32_t maxScratchFloats =
+            (halfTileCount_ > w4int4::kMidpointQuantScratchFloats) ? halfTileCount_ : w4int4::kMidpointQuantScratchFloats;
         ubMax_ = scratch.ub.template AtByte<float>(off);
-        off += halfTileCount_ * sizeof(float);
+        off += maxScratchFloats * sizeof(float);
         ubReduceMax_ = scratch.ub.template AtByte<float>(off);
         off += RoundUp(tileRow_ * QuantSpaceInfo::REDUCE_MAX_DST_STRIDE * static_cast<uint32_t>(sizeof(float)),
                        QuantSpaceInfo::UB_SIZE);
         ubQuantScale_ = scratch.ub.template AtByte<float>(off);
-        ubInputTmp_ = ubAbs_;
         ubInputRightHalf_ = ubAbs_;
-        ubQuantF32_ = ubAbs_;
-        ubQuantS32_ = ubAbs_.ReinterpretCast<int32_t>();
         ubQuantF16_ = ubAbs_.ReinterpretCast<half>();
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(BLOCK_QUANT_INPUT_EVENT_ID);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(BLOCK_QUANT_INPUT_EVENT_ID);
@@ -1742,9 +1849,11 @@ private:
             AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(BLOCK_QUANT_INPUT_EVENT_ID);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(BLOCK_QUANT_INPUT_EVENT_ID);
         }
+        const uint32_t activeRows = IsInt4 ? aM : tileRow_;
+        const uint32_t activeCount = activeRows * tileColumn_;
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(BLOCK_QUANT_INPUT_EVENT_ID);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(BLOCK_QUANT_INPUT_EVENT_ID);
-        AscendC::Mul(ubInput_, ubInput_, ubInputRightHalf_, tileCount_);
+        AscendC::Mul(ubInput_, ubInput_, ubInputRightHalf_, activeCount);
         AscendC::PipeBarrier<PIPE_V>();
         if (params_.routeWeights != nullptr) {
             for (uint32_t r = 0; r < aM; ++r) {
@@ -1752,57 +1861,68 @@ private:
                 AscendC::Muls(values, values, ubQuantScale_.GetValue(r), tileColumn_);
             }
         }
-        ::fdm::roundBF16(ubInput_, ubMax_, tileCount_);
-        AscendC::Abs(ubAbs_, ubInput_, tileCount_);
+        RoundBf16(ubInput_, ubMax_, activeCount);
+        AscendC::Abs(ubAbs_, ubInput_, activeCount);
         AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Maxs(ubAbs_, ubAbs_, 127.0e-30f, tileCount_);
+        AscendC::Maxs(ubAbs_, ubAbs_, 127.0e-30f, activeCount);
         AscendC::PipeBarrier<PIPE_V>();
-        for (uint32_t r = 0; r < tileRow_; ++r) {
+        for (uint32_t r = 0; r < activeRows; ++r) {
             AscendC::Max(ubMax_[r * halfTileColumn_], ubAbs_[r * tileColumn_],
                          ubAbs_[r * tileColumn_ + halfTileColumn_], halfTileColumn_);
         }
         AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Muls(ubInputTmp_, ubInput_, 127.0f, tileCount_);
-        AscendC::PipeBarrier<PIPE_V>();
-        for (uint32_t r = 0; r < tileRow_; ++r) {
+        for (uint32_t r = 0; r < activeRows; ++r) {
             AscendC::ReduceMax<float>(ubReduceMax_[r * QuantSpaceInfo::REDUCE_MAX_DST_STRIDE],
-                                      ubMax_[r * halfTileColumn_], ubInput_[r * halfTileColumn_],
+                                      ubMax_[r * halfTileColumn_], ubAbs_,
                                       halfTileColumn_, false);
         }
         AscendC::PipeBarrier<PIPE_V>();
-        AscendC::WholeReduceMax(ubQuantScale_, ubReduceMax_, 1, tileRow_, 1, 1, 1,
+        AscendC::WholeReduceMax(ubQuantScale_, ubReduceMax_, 1, activeRows, 1, 1, 1,
                                 AscendC::ReduceOrder::ORDER_ONLY_VALUE);
         AscendC::SetFlag<AscendC::HardEvent::V_S>(BLOCK_QUANT_INPUT_EVENT_ID);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(BLOCK_QUANT_INPUT_EVENT_ID);
-        AscendC::Muls(ubDequantScale_, ubQuantScale_, 1.0f / 127.0f, tileRow_);
+        AscendC::Muls(ubDequantScale_, ubQuantScale_, 1.0f / 127.0f, activeRows);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(BLOCK_QUANT_INPUT_EVENT_ID);
     }
 
     __aicore__ inline void QuantTileEmitOutput(uint32_t row, uint32_t col, uint32_t aM, uint32_t aN,
                                                const AscendC::GlobalTensor<float> &gmDequantScale,
                                                const AscendC::GlobalTensor<int8_t> &gmOutput) {
+        const uint32_t activeRows = IsInt4 ? aM : tileRow_;
+        const uint32_t activeCount = activeRows * tileColumn_;
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(BLOCK_QUANT_INPUT_EVENT_ID);
         CopyUb2Gm1D(gmDequantScale[row], ubDequantScale_, aM);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(BLOCK_QUANT_INPUT_EVENT_ID);
         AscendC::WaitFlag<AscendC::HardEvent::V_S>(BLOCK_QUANT_INPUT_EVENT_ID);
-        for (uint32_t r = 0; r < tileRow_; ++r) {
-            AscendC::Muls(ubQuantF32_[r * tileColumn_], ubInputTmp_[r * tileColumn_],
-                          1.0f / ubReduceMax_.GetValue(r * QuantSpaceInfo::REDUCE_MAX_DST_STRIDE), tileColumn_);
+        for (uint32_t r = 0; r < activeRows; ++r) {
+            const float peak = ubReduceMax_.GetValue(r * QuantSpaceInfo::REDUCE_MAX_DST_STRIDE);
+            w4int4::QuantizeFp32ToHalfRoundToEven(ubQuantF16_[r * tileColumn_], ubInput_[r * tileColumn_],
+                                                  ubMax_, peak, tileColumn_);
         }
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Cast(ubQuantS32_, ubQuantF32_, AscendC::RoundMode::CAST_RINT, tileCount_);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::SetDeqScale(static_cast<half>(1.0));
-        AscendC::Cast(ubQuantF16_, ubQuantS32_, AscendC::RoundMode::CAST_RINT, tileCount_);
-        AscendC::PipeBarrier<PIPE_V>();
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(BLOCK_QUANT_OUTPUT_EVENT_ID);
-        AscendC::Cast(ubOutput_, ubQuantF16_, AscendC::RoundMode::CAST_RINT, tileCount_);
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(BLOCK_QUANT_OUTPUT_EVENT_ID);
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(BLOCK_QUANT_INPUT_EVENT_ID);
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(BLOCK_QUANT_OUTPUT_EVENT_ID);
-        CopyUb2Gm2D(gmOutput[RowOffset(row, col, params_.outputCols)], ubOutput_, aM, aN,
-                    params_.outputCols, tileColumn_);
+        if constexpr (IsInt4) {
+            auto ubHiHalf = ubInput_.ReinterpretCast<half>();
+            auto ubHiS4 = ubOutput_.ReinterpretCast<int4b_t>();
+            auto ubLoS4 = ubOutput_[tileCount_ >> 1U].ReinterpretCast<int4b_t>();
+            SplitHalfToS4Pair(ubHiS4, ubLoS4, ubQuantF16_, ubHiHalf, activeCount);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(BLOCK_QUANT_OUTPUT_EVENT_ID);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(BLOCK_QUANT_INPUT_EVENT_ID);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(BLOCK_QUANT_OUTPUT_EVENT_ID);
+            const uint32_t halfCols = params_.outputCols >> 1U;
+            const uint32_t halfTile = tileColumn_ >> 1U;
+            CopyUb2Gm2D(gmOutput[RowOffset(2U * row, col >> 1U, halfCols)],
+                        ubOutput_, aM, aN >> 1U, params_.outputCols, halfTile);
+            CopyUb2Gm2D(gmOutput[RowOffset(2U * row + 1U, col >> 1U, halfCols)],
+                        ubOutput_[tileCount_ >> 1U], aM, aN >> 1U, params_.outputCols, halfTile);
+        } else {
+            AscendC::Cast(ubOutput_, ubQuantF16_, AscendC::RoundMode::CAST_RINT, tileCount_);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(BLOCK_QUANT_OUTPUT_EVENT_ID);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(BLOCK_QUANT_INPUT_EVENT_ID);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(BLOCK_QUANT_OUTPUT_EVENT_ID);
+            CopyUb2Gm2D(gmOutput[RowOffset(row, col, params_.outputCols)], ubOutput_, aM, aN,
+                        params_.outputCols, tileColumn_);
+        }
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(BLOCK_QUANT_OUTPUT_EVENT_ID);
     }
 
@@ -1819,10 +1939,7 @@ private:
     AscendC::LocalTensor<float> ubMax_;
     AscendC::LocalTensor<float> ubReduceMax_;
     AscendC::LocalTensor<float> ubQuantScale_;
-    AscendC::LocalTensor<float> ubInputTmp_;
     AscendC::LocalTensor<float> ubInputRightHalf_;
-    AscendC::LocalTensor<float> ubQuantF32_;
-    AscendC::LocalTensor<int32_t> ubQuantS32_;
     AscendC::LocalTensor<half> ubQuantF16_;
 };
 
@@ -1873,13 +1990,22 @@ constexpr uint64_t FIRST_EXPERT_REGION_BYTES =
     static_cast<uint64_t>(FIRST_EXPERT_SLOT_TOTAL) * FIRST_EXPERT_OUT_STRIDE_BYTES;
 } // namespace GMM2
 
-template <TemplateMC2TypeClass>
+template <TemplateMC2TypeClass, bool IsInt4 = false>
 class Gmm2Pipeline {
 public:
-    using Matmul = Int8NzMatmul<GMM2_L1M, GMM2_L1N, GMM2_L1K, GMM2_L0K,
-                                CUSTOM_PRELOAD_STAGES, GMM2_L1A_STAGES, GMM2_L1B_STAGES,
-                                GMM2_L0A_STAGES, GMM2_L0B_STAGES, CUSTOM_ENABLE_SHUFFLE_K>;
-    using Epilogue = CombineDequantEpilogue<GMM2_EPIM, GMM2_L1N, ExpandXType>;
+    static constexpr uint32_t kRoutedL1M = IsInt4 ? W4_GMM2_L1M : GMM2_L1M;
+    static constexpr uint32_t kRoutedEpiM = IsInt4 ? W4_GMM2_EPIM : GMM2_EPIM;
+    using SharedMatmul = Int8NzMatmul<GMM2_L1M, GMM2_L1N, GMM2_L1K, GMM2_L0K,
+                                      CUSTOM_PRELOAD_STAGES, GMM2_L1A_STAGES, GMM2_L1B_STAGES,
+                                      GMM2_L0A_STAGES, GMM2_L0B_STAGES, CUSTOM_ENABLE_SHUFFLE_K>;
+    using RoutedMatmul = typename AscendC::Conditional<
+        IsInt4,
+        Int4ZnMatmul<W4_GMM2_L1M, GMM2_L1N, W4_GMM2_L1K, W4_GMM2_L0K,
+                     CUSTOM_PRELOAD_STAGES, GMM2_L1A_STAGES, GMM2_L1B_STAGES,
+                     GMM2_L0A_STAGES, GMM2_L0B_STAGES, CUSTOM_ENABLE_SHUFFLE_K>,
+        SharedMatmul>::type;
+    using SharedEpilogue = CombineDequantEpilogue<GMM2_EPIM, GMM2_L1N, ExpandXType, false>;
+    using RoutedEpilogue = CombineDequantEpilogue<kRoutedEpiM, GMM2_L1N, ExpandXType, IsInt4>;
 
     struct Params {
         uint32_t problemN{0};
@@ -1917,7 +2043,6 @@ public:
     template <>
     __aicore__ inline void operator()<AscendC::AIC>(const Params &params) {
         TileGrid grid;
-        Matmul matmul(scratch_);
         AscendC::GlobalTensor<int8_t> gmA;
         gmA.SetGlobalBuffer(params.ptrA);
         AscendC::GlobalTensor<int8_t> gmB;
@@ -1933,29 +2058,42 @@ public:
         uint32_t startCoreIdx = 0U;
         SyncNotifier notifier{syncGmAddr_ + GMM2::SOFT_SYNC_OFFSET, static_cast<uint8_t>(coreIdx),
                               scratch_.ub.template AtByte<int32_t>(180 * 1024), 0};
+        const int64_t routedExpertBytes =
+            IsInt4
+                ? (static_cast<int64_t>(params.problemK) * params.problemN / 2 +
+                   static_cast<int64_t>(params.problemN) * static_cast<int64_t>(sizeof(float)))
+                : (static_cast<int64_t>(params.problemK) * params.problemN);
 
         __gm__ int32_t *groupMBase = Gmm2GroupMTable(params.ptrGroupList, params.problemCount);
-        for (uint32_t groupIdx = 0; groupIdx < params.problemCount; ++groupIdx) {
-            WaitGmm2QuantReady(groupIdx);
-            const uint32_t currentM = GetGroupM(groupIdx, coreIdx, groupMBase);
-            grid.Reset(currentM, params.problemN, params.problemK, GMM2_L1M, GMM2_L1N);
-            const uint32_t coreLoops = grid.Count();
-            const uint32_t startLoopIdx = ((coreIdx < startCoreIdx) ? (coreIdx + coreNum) : coreIdx) - startCoreIdx;
-            for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += coreNum) {
-                uint32_t mIdx = 0, nIdx = 0, aM = 0, aN = 0;
-                grid.TileAt(loopIdx, mIdx, nIdx, aM, aN);
-                const int64_t offA = RowOffset(mIdx * GMM2_L1M, 0U, params.problemK);
-                const int64_t offB = Int8NzOffset(0U, nIdx * GMM2_L1N, params.problemK);
-                const int64_t offC = RowOffset(mIdx * GMM2_L1M, nIdx * GMM2_L1N, params.problemN);
-                matmul.ComputeTile(gmA[gmGroupOffsetA + offA], params.problemK,
-                                   gmB[gmGroupOffsetB + offB], params.problemK,
-                                   gmC[gmGroupOffsetC + offC], params.problemN,
-                                   aM, aN, params.problemK, &notifier);
+        {
+            RoutedMatmul matmul(scratch_, coreIdx);
+            for (uint32_t groupIdx = 0; groupIdx < params.problemCount; ++groupIdx) {
+                WaitGmm2QuantReady(groupIdx);
+                const uint32_t currentM = GetGroupM(groupIdx, coreIdx, groupMBase);
+                grid.Reset(currentM, params.problemN, params.problemK, kRoutedL1M, GMM2_L1N);
+                const uint32_t coreLoops = grid.Count();
+                const uint32_t startLoopIdx = ((coreIdx < startCoreIdx) ? (coreIdx + coreNum) : coreIdx) - startCoreIdx;
+                for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += coreNum) {
+                    uint32_t mIdx = 0, nIdx = 0, aM = 0, aN = 0;
+                    grid.TileAt(loopIdx, mIdx, nIdx, aM, aN);
+                    const uint32_t row = mIdx * kRoutedL1M;
+                    const uint32_t col = nIdx * GMM2_L1N;
+                    const int64_t offA = IsInt4 ? RowOffset(2U * row, 0U, params.problemK / 2U)
+                                                : RowOffset(row, 0U, params.problemK);
+                    const int64_t offB = IsInt4 ? Int4ZnByteOffset(0U, col, params.problemK)
+                                                : Int8NzOffset(0U, col, params.problemK);
+                    const int64_t offC = IsInt4 ? RowOffset(2U * row, col, params.problemN)
+                                                : RowOffset(row, col, params.problemN);
+                    matmul.ComputeTile(gmA[gmGroupOffsetA + offA], params.problemK,
+                                       gmB[gmGroupOffsetB + offB], params.problemK,
+                                       gmC[gmGroupOffsetC + offC], params.problemN,
+                                       aM, aN, params.problemK, &notifier);
+                }
+                gmGroupOffsetA += static_cast<int64_t>(currentM) * params.problemK;
+                gmGroupOffsetC += static_cast<int64_t>(IsInt4 ? 2U : 1U) * static_cast<int64_t>(currentM) * params.problemN;
+                gmGroupOffsetB += routedExpertBytes;
+                startCoreIdx = (startCoreIdx + coreLoops) % coreNum;
             }
-            gmGroupOffsetA += static_cast<int64_t>(currentM) * params.problemK;
-            gmGroupOffsetC += static_cast<int64_t>(currentM) * params.problemN;
-            gmGroupOffsetB += static_cast<int64_t>(params.problemK) * params.problemN;
-            startCoreIdx = (startCoreIdx + coreLoops) % coreNum;
         }
 
         WaitGmm2QuantReady(params.problemCount);
@@ -1965,16 +2103,18 @@ public:
         grid.Reset(params.sharedM, params.sharedN, params.sharedK, GMM2_L1M, GMM2_L1N);
         const uint32_t coreLoops = grid.Count();
         const uint32_t startLoopIdx = ((coreIdx < startCoreIdx) ? (coreIdx + coreNum) : coreIdx) - startCoreIdx;
-        for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += coreNum) {
-            uint32_t mIdx = 0, nIdx = 0, aM = 0, aN = 0;
-            grid.TileAt(loopIdx, mIdx, nIdx, aM, aN);
-            const int64_t offA = RowOffset(mIdx * GMM2_L1M, 0U, params.sharedK);
-            const int64_t offB = Int8NzOffset(0U, nIdx * GMM2_L1N, params.sharedK);
-            const int64_t offC = RowOffset(mIdx * GMM2_L1M, nIdx * GMM2_L1N, params.sharedN);
-            matmul.ComputeTile(gmA[offA], params.sharedK, gmB[offB], params.sharedK,
-                               gmC[offC], params.sharedN, aM, aN, params.sharedK, &notifier);
+        {
+            SharedMatmul matmul(scratch_);
+            for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += coreNum) {
+                uint32_t mIdx = 0, nIdx = 0, aM = 0, aN = 0;
+                grid.TileAt(loopIdx, mIdx, nIdx, aM, aN);
+                const int64_t offA = RowOffset(mIdx * GMM2_L1M, 0U, params.sharedK);
+                const int64_t offB = Int8NzOffset(0U, nIdx * GMM2_L1N, params.sharedK);
+                const int64_t offC = RowOffset(mIdx * GMM2_L1M, nIdx * GMM2_L1N, params.sharedN);
+                matmul.ComputeTile(gmA[offA], params.sharedK, gmB[offB], params.sharedK,
+                                   gmC[offC], params.sharedN, aM, aN, params.sharedK, &notifier);
+            }
         }
-        matmul.Flush();
     }
 
     template <>
@@ -1985,7 +2125,6 @@ public:
         const uint32_t coreNum = static_cast<uint32_t>(::fdm::GetBlockNum());
         {
             TileGrid grid;
-            Epilogue epilogue(scratch_, combiner->GetCalcInfo());
             int64_t gmGroupOffsetC = static_cast<int64_t>(params.sharedM) * params.sharedN;
             int64_t gmGroupOffsetScale = 0;
             int64_t gmGroupOffsetPerTokenScale = 0;
@@ -1994,55 +2133,70 @@ public:
             uint32_t startCoreIdx = 0U;
             auto *gmCBase = reinterpret_cast<__gm__ int32_t *>(params.ptrC);
             __gm__ int32_t *groupMBase = Gmm2GroupMTable(params.ptrGroupList, params.problemCount);
+            const int64_t w2FractBytes = static_cast<int64_t>(params.problemK) * params.problemN / 2;
+            const int64_t w2ExpertBytes =
+                w2FractBytes + static_cast<int64_t>(params.problemN) * static_cast<int64_t>(sizeof(float));
 
-            for (uint32_t groupIdx = 0; groupIdx < params.problemCount; ++groupIdx) {
-                if (::fdm::GetSubBlockIdx() == 1) {
-                    WaitRowPublished(groupIdx);
+            {
+                RoutedEpilogue epilogue(scratch_, combiner->GetCalcInfo());
+                for (uint32_t groupIdx = 0; groupIdx < params.problemCount; ++groupIdx) {
+                    if (::fdm::GetSubBlockIdx() == 1) {
+                        WaitRowPublished(groupIdx);
+                    }
+                    const uint32_t currentM = GetGroupMAiv(
+                        groupIdx, GMM2::GMM2_GROUP_M_AIV_COL_BASE + static_cast<uint32_t>(::fdm::GetBlockIdx()),
+                        groupMBase);
+                    __gm__ float *ptrBias =
+                        IsInt4 ? reinterpret_cast<__gm__ float *>(
+                                     params.ptrB + static_cast<int64_t>(groupIdx) * w2ExpertBytes + w2FractBytes)
+                               : nullptr;
+                    typename RoutedEpilogue::Params epParams{
+                        gmCBase + gmGroupOffsetC,
+                        params.ptrScale + gmGroupOffsetScale,
+                        params.ptrPerTokenScale + gmGroupOffsetPerTokenScale,
+                        params.ptrD + gmGroupOffsetD,
+                        params.problemN,
+                        ptrBias,
+                    };
+                    grid.Reset(currentM, params.problemN, params.problemK, kRoutedL1M, GMM2_L1N);
+                    epilogue.UpdateParams(epParams);
+                    const uint32_t coreLoops = grid.Count();
+                    const uint32_t startLoopIdx = ((coreIdx < startCoreIdx) ? (coreIdx + coreNum) : coreIdx) - startCoreIdx;
+                    for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += coreNum) {
+                        uint32_t mIdx = 0, nIdx = 0, aM = 0, aN = 0;
+                        grid.TileAt(loopIdx, mIdx, nIdx, aM, aN);
+                        CheckSyncFlag(syncGmAddr_ + GMM2::SOFT_SYNC_OFFSET, static_cast<uint8_t>(coreIdx), target,
+                                      scratch_.ub.template AtByte<int32_t>(GMM2::TOP_UB_SCRATCH_OFFSET));
+                        ++target;
+                        epilogue.Run(gmGroupOffsetD, groupIdx, mIdx * kRoutedL1M, nIdx * GMM2_L1N, aM, aN);
+                    }
+                    gmGroupOffsetC += static_cast<int64_t>(IsInt4 ? 2U : 1U) * static_cast<int64_t>(currentM) * params.problemN;
+                    gmGroupOffsetScale += params.problemN;
+                    gmGroupOffsetPerTokenScale += currentM;
+                    gmGroupOffsetD += static_cast<int64_t>(currentM) * params.problemN;
+                    startCoreIdx = (startCoreIdx + coreLoops) % coreNum;
                 }
-                const uint32_t currentM = GetGroupMAiv(
-                    groupIdx, GMM2::GMM2_GROUP_M_AIV_COL_BASE + static_cast<uint32_t>(::fdm::GetBlockIdx()),
-                    groupMBase);
-                typename Epilogue::Params epParams{
-                    gmCBase + gmGroupOffsetC,
-                    params.ptrScale + gmGroupOffsetScale,
-                    params.ptrPerTokenScale + gmGroupOffsetPerTokenScale,
-                    params.ptrD + gmGroupOffsetD,
-                    params.problemN,
-                };
-                grid.Reset(currentM, params.problemN, params.problemK, GMM2_L1M, GMM2_L1N);
-                epilogue.UpdateParams(epParams);
-                const uint32_t coreLoops = grid.Count();
-                const uint32_t startLoopIdx = ((coreIdx < startCoreIdx) ? (coreIdx + coreNum) : coreIdx) - startCoreIdx;
-                for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += coreNum) {
-                    uint32_t mIdx = 0, nIdx = 0, aM = 0, aN = 0;
-                    grid.TileAt(loopIdx, mIdx, nIdx, aM, aN);
-                    CheckSyncFlag(syncGmAddr_ + GMM2::SOFT_SYNC_OFFSET, static_cast<uint8_t>(coreIdx), target,
-                                  scratch_.ub.template AtByte<int32_t>(GMM2::TOP_UB_SCRATCH_OFFSET));
-                    ++target;
-                    epilogue.Run(gmGroupOffsetD, groupIdx, mIdx * GMM2_L1M, nIdx * GMM2_L1N, aM, aN);
-                }
-                gmGroupOffsetC += static_cast<int64_t>(currentM) * params.problemN;
-                gmGroupOffsetScale += params.problemN;
-                gmGroupOffsetPerTokenScale += currentM;
-                gmGroupOffsetD += static_cast<int64_t>(currentM) * params.problemN;
-                startCoreIdx = (startCoreIdx + coreLoops) % coreNum;
             }
 
             if (::fdm::GetSubBlockIdx() == 0) {
-                typename Epilogue::Params epParams{
-                    gmCBase, params.ptrSharedScale, params.ptrSharedPerTokenScale, params.ptrSharedD, params.sharedN,
-                };
-                grid.Reset(params.sharedM, params.sharedN, params.sharedK, GMM2_L1M, GMM2_L1N);
-                epilogue.UpdateParams(epParams);
-                const uint32_t coreLoops = grid.Count();
-                const uint32_t startLoopIdx = ((coreIdx < startCoreIdx) ? (coreIdx + coreNum) : coreIdx) - startCoreIdx;
-                for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += coreNum) {
-                    uint32_t mIdx = 0, nIdx = 0, aM = 0, aN = 0;
-                    grid.TileAt(loopIdx, mIdx, nIdx, aM, aN);
-                    CheckSyncFlag(syncGmAddr_ + GMM2::SOFT_SYNC_OFFSET, static_cast<uint8_t>(coreIdx), target,
-                                  scratch_.ub.template AtByte<int32_t>(GMM2::TOP_UB_SCRATCH_OFFSET));
-                    ++target;
-                    epilogue.Run(0, UINT32_MAX, mIdx * GMM2_L1M, nIdx * GMM2_L1N, aM, aN);
+                {
+                    SharedEpilogue epilogue(scratch_, combiner->GetCalcInfo());
+                    typename SharedEpilogue::Params epParams{
+                        gmCBase, params.ptrSharedScale, params.ptrSharedPerTokenScale, params.ptrSharedD, params.sharedN,
+                        nullptr,
+                    };
+                    grid.Reset(params.sharedM, params.sharedN, params.sharedK, GMM2_L1M, GMM2_L1N);
+                    epilogue.UpdateParams(epParams);
+                    const uint32_t coreLoops = grid.Count();
+                    const uint32_t startLoopIdx = ((coreIdx < startCoreIdx) ? (coreIdx + coreNum) : coreIdx) - startCoreIdx;
+                    for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += coreNum) {
+                        uint32_t mIdx = 0, nIdx = 0, aM = 0, aN = 0;
+                        grid.TileAt(loopIdx, mIdx, nIdx, aM, aN);
+                        CheckSyncFlag(syncGmAddr_ + GMM2::SOFT_SYNC_OFFSET, static_cast<uint8_t>(coreIdx), target,
+                                      scratch_.ub.template AtByte<int32_t>(GMM2::TOP_UB_SCRATCH_OFFSET));
+                        ++target;
+                        epilogue.Run(0, UINT32_MAX, mIdx * GMM2_L1M, nIdx * GMM2_L1N, aM, aN);
+                    }
                 }
                 combiner->AnnounceEpilogueDone();
                 combiner->WaitEpiloguesDone();
@@ -2301,13 +2455,22 @@ using namespace Cam;
 // Dispatch and gate/up. Send lanes run dequantization while receive lanes quantize the next GEMM input.
 // Dispatch and gate/up. Send lanes run dequantization while receive lanes quantize the next GEMM input.
 namespace fdm {
-template <TemplateMC2TypeClass>
+template <TemplateMC2TypeClass, bool IsInt4 = false>
 class Gmm1Pipeline {
 public:
-    using Matmul = Int8NzMatmul<GMM1_L1M, GMM1_L1N, GMM1_L1K, GMM1_L0K,
-                                CUSTOM_PRELOAD_STAGES, CUSTOM_L1_STAGES, CUSTOM_L1_STAGES,
-                                CUSTOM_L0A_STAGES, CUSTOM_L0B_STAGES, false>;
-    using Epilogue = SwigluDequantEpilogue<GMM1_EPIM, GMM1_L1N>;
+    static constexpr uint32_t kRoutedL1M = IsInt4 ? W4_GMM1_L1M : GMM1_L1M;
+    static constexpr uint32_t kRoutedEpiM = IsInt4 ? W4_GMM1_EPIM : GMM1_EPIM;
+    using SharedMatmul = Int8NzMatmul<GMM1_L1M, GMM1_L1N, GMM1_L1K, GMM1_L0K,
+                                      CUSTOM_PRELOAD_STAGES, CUSTOM_L1_STAGES, CUSTOM_L1_STAGES,
+                                      CUSTOM_L0A_STAGES, CUSTOM_L0B_STAGES, false>;
+    using RoutedMatmul = typename AscendC::Conditional<
+        IsInt4,
+        Int4ZnMatmul<W4_GMM1_L1M, GMM1_L1N, W4_GMM1_L1K, W4_GMM1_L0K,
+                     CUSTOM_PRELOAD_STAGES, CUSTOM_L1_STAGES, CUSTOM_L1_STAGES,
+                     CUSTOM_L0A_STAGES, CUSTOM_L0B_STAGES, false>,
+        SharedMatmul>::type;
+    using SharedEpilogue = SwigluDequantEpilogue<GMM1_EPIM, GMM1_L1N, false>;
+    using RoutedEpilogue = SwigluDequantEpilogue<kRoutedEpiM, GMM1_L1N, IsInt4>;
     using XType = ExpandXType;
 
     struct Params {
@@ -2515,7 +2678,8 @@ public:
         AscendC::SetAtomicNone();
     }
 
-    __aicore__ inline void RunSwigluQuantBlocks(SwigluDynamicQuant &blockQuant, uint32_t rows, uint32_t nOut,
+    template <bool QuantInt4>
+    __aicore__ inline void RunSwigluQuantBlocks(SwigluDynamicQuant<QuantInt4> &blockQuant, uint32_t rows, uint32_t nOut,
                                                 uint32_t quantRowOnce, bool singleAiv, uint32_t coreIdx,
                                                 uint32_t &startCoreIdx) {
         const uint32_t blockRows = singleAiv ? quantRowOnce : (subBlockNum * quantRowOnce);
@@ -2553,7 +2717,6 @@ public:
         gmReserved_ = params.gmReserved;
         const uint32_t coreNumPerGroup = recvCoreNum;
         TileGrid grid;
-        Matmul matmul(scratch);
         AscendC::GlobalTensor<int8_t> gmA;
         AscendC::GlobalTensor<int8_t> gmB;
         AscendC::GlobalTensor<int32_t> gmC;
@@ -2565,6 +2728,7 @@ public:
 
         // Shared expert gate/up (native shared_w13 interleaves 64-col gate and 64-col up NZ panels).
         {
+            SharedMatmul matmul(scratch);
             gmA.SetGlobalBuffer((__gm__ int8_t *)params.gmShareX1);
             gmB.SetGlobalBuffer(params.ptrShareB);
             gmB.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
@@ -2600,41 +2764,51 @@ public:
             gmGroupOffsetC += static_cast<int64_t>(currentM) * params.shareN;
         }
 
-        // Routed experts gate/up (separate [24, 5120, 2304] NZ banks for W1 gate and W3 up).
-        gmA.SetGlobalBuffer(params.ptrA);
-        gmB.SetGlobalBuffer(params.ptrB);
-        AscendC::GlobalTensor<int32_t> groupTokenNumStateTensor;
-        int64_t gmGroupOffsetA = 0;
-        int64_t gmGroupOffsetB = 0;
-        const uint32_t projectionWidth = params.problemN / 2U;
-        for (uint32_t groupIdx = 0; groupIdx < localExpertNum; ++groupIdx) {
-            groupTokenNumStateTensor.SetGlobalBuffer(
-                (__gm__ int32_t *)(statusDataSpaceGm + GROUP_TOKEN_NUM_OFFSET) + groupIdx * GROUP_INFO_SIZE);
-            WaitGroupTokenNumReady(groupTokenNumStateTensor, coreNumPerGroup * vToCFlag);
-            const uint32_t currentM = static_cast<uint32_t>(groupTokenNumStateTensor.GetValue(GROUP_TOKEN_COUNT));
-            grid.Reset(currentM, params.problemN, params.problemK, GMM1_L1M, GMM1_L1N);
-            const uint32_t coreLoops = grid.Count();
-            const uint32_t startLoopIdx = ((aicIdx < startCoreIdx) ? (aicIdx + aicNum) : aicIdx) - startCoreIdx;
-            for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += aicNum) {
-                uint32_t mIdx = 0, nIdx = 0, aM = 0, aN = 0;
-                grid.TileAt(loopIdx, mIdx, nIdx, aM, aN);
-                const uint32_t row = mIdx * GMM1_L1M;
-                const uint32_t col = nIdx * GMM1_L1N;
-                gmB.SetGlobalBuffer(col < projectionWidth ? params.ptrB : routedUp_);
-                const int64_t offA = RowOffset(row, 0U, params.problemK);
-                const int64_t offB = Int8NzOffset(0U, col % projectionWidth, params.problemK);
-                const int64_t offC = RowOffset(row, col, params.problemN);
-                matmul.ComputeTile(gmA[gmGroupOffsetA + offA], params.problemK,
-                                   gmB[gmGroupOffsetB + offB], params.problemK,
-                                   gmC[gmGroupOffsetC + offC], params.problemN,
-                                   aM, aN, params.problemK, &notifier);
+        // Routed experts gate/up (separate W1 gate and W3 up banks; INT8 NZ or INT4 Zn+bias).
+        {
+            RoutedMatmul matmul(scratch, aicIdx);
+            gmA.SetGlobalBuffer(params.ptrA);
+            gmB.SetGlobalBuffer(params.ptrB);
+            AscendC::GlobalTensor<int32_t> groupTokenNumStateTensor;
+            int64_t gmGroupOffsetA = 0;
+            int64_t gmGroupOffsetB = 0;
+            const uint32_t projectionWidth = params.problemN / 2U;
+            const int64_t routedExpertBytes =
+                IsInt4
+                    ? (static_cast<int64_t>(params.problemK) * projectionWidth / 2 +
+                       static_cast<int64_t>(projectionWidth) * static_cast<int64_t>(sizeof(float)))
+                    : (static_cast<int64_t>(params.problemK) * projectionWidth);
+            for (uint32_t groupIdx = 0; groupIdx < localExpertNum; ++groupIdx) {
+                groupTokenNumStateTensor.SetGlobalBuffer(
+                    (__gm__ int32_t *)(statusDataSpaceGm + GROUP_TOKEN_NUM_OFFSET) + groupIdx * GROUP_INFO_SIZE);
+                WaitGroupTokenNumReady(groupTokenNumStateTensor, coreNumPerGroup * vToCFlag);
+                const uint32_t currentM = static_cast<uint32_t>(groupTokenNumStateTensor.GetValue(GROUP_TOKEN_COUNT));
+                grid.Reset(currentM, params.problemN, params.problemK, kRoutedL1M, GMM1_L1N);
+                const uint32_t coreLoops = grid.Count();
+                const uint32_t startLoopIdx = ((aicIdx < startCoreIdx) ? (aicIdx + aicNum) : aicIdx) - startCoreIdx;
+                for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += aicNum) {
+                    uint32_t mIdx = 0, nIdx = 0, aM = 0, aN = 0;
+                    grid.TileAt(loopIdx, mIdx, nIdx, aM, aN);
+                    const uint32_t row = mIdx * kRoutedL1M;
+                    const uint32_t col = nIdx * GMM1_L1N;
+                    gmB.SetGlobalBuffer(col < projectionWidth ? params.ptrB : routedUp_);
+                    const int64_t offA = IsInt4 ? RowOffset(2U * row, 0U, params.problemK / 2U)
+                                                : RowOffset(row, 0U, params.problemK);
+                    const int64_t offB = IsInt4 ? Int4ZnByteOffset(0U, col % projectionWidth, params.problemK)
+                                                : Int8NzOffset(0U, col % projectionWidth, params.problemK);
+                    const int64_t offC = IsInt4 ? RowOffset(2U * row, col, params.problemN)
+                                                : RowOffset(row, col, params.problemN);
+                    matmul.ComputeTile(gmA[gmGroupOffsetA + offA], params.problemK,
+                                       gmB[gmGroupOffsetB + offB], params.problemK,
+                                       gmC[gmGroupOffsetC + offC], params.problemN,
+                                       aM, aN, params.problemK, &notifier);
+                }
+                gmGroupOffsetA += static_cast<int64_t>(currentM) * params.problemK;
+                gmGroupOffsetB += routedExpertBytes;
+                gmGroupOffsetC += static_cast<int64_t>(IsInt4 ? 2U : 1U) * static_cast<int64_t>(currentM) * params.problemN;
+                startCoreIdx = (startCoreIdx + coreLoops) % aicNum;
             }
-            gmGroupOffsetA += static_cast<int64_t>(currentM) * params.problemK;
-            gmGroupOffsetB += static_cast<int64_t>(params.problemK) * projectionWidth;
-            gmGroupOffsetC += static_cast<int64_t>(currentM) * params.problemN;
-            startCoreIdx = (startCoreIdx + coreLoops) % aicNum;
         }
-        matmul.Flush();
     }
 
     __aicore__ inline
@@ -2832,8 +3006,6 @@ public:
     __aicore__ inline void QuantTokenFp32(AscendC::LocalTensor<int8_t> &yInt8Tensor, int32_t syncFlag,
                                        float routeWeight = 1.0f)
     {
-        AscendC::LocalTensor<int32_t> ytmpInt32Tensor = xFp32TmpTensor_.template ReinterpretCast<int32_t>();
-        AscendC::LocalTensor<half> yHalfTensor = xFp32TmpTensor_.template ReinterpretCast<half>();
         AscendC::LocalTensor<float> yFp32Tensor = yInt8Tensor.template ReinterpretCast<float>();
         AscendC::Abs(xFp32AbsTensor_, xFp32TmpTensor_, tokenLength);
         AscendC::PipeBarrier<PIPE_V>();
@@ -2843,21 +3015,18 @@ public:
         AscendC::WaitFlag<AscendC::HardEvent::V_S>(0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(syncFlag);
         const float peak = xRowMaxTensor_.GetValue(0);
-        const float dynamicQuantScale = 127.0f / (peak < 127.0e-30f ? 127.0e-30f : peak);
+        const float clamped = (peak < 127.0e-30f) ? 127.0e-30f : peak;
         // Packed Dispatch record (11 * 480 = 5280 B payload): bytes [0, 5120) INT8 activations,
         // byte 5120 (float[1280]) dequantScale, byte 5152 (float[1288], 32B-aligned for DataCopyPad) routeWeight.
         yFp32Tensor.SetValue(tokenLength / sizeof(float) + 8, routeWeight);
-        yFp32Tensor.SetValue(tokenLength / sizeof(float), float(1.0) / dynamicQuantScale);
+        yFp32Tensor.SetValue(tokenLength / sizeof(float), clamped * (1.0f / 127.0f));
         AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(syncFlag);
         AscendC::SetFlag<AscendC::HardEvent::S_V>(0);
         AscendC::WaitFlag<AscendC::HardEvent::S_V>(0);
-        AscendC::Muls(xFp32TmpTensor_, xFp32TmpTensor_, dynamicQuantScale, tokenLength);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Cast(ytmpInt32Tensor, xFp32TmpTensor_, AscendC::RoundMode::CAST_RINT, tokenLength);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Cast(yHalfTensor, ytmpInt32Tensor, AscendC::RoundMode::CAST_ROUND, tokenLength);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Cast(yInt8Tensor, yHalfTensor, AscendC::RoundMode::CAST_TRUNC, tokenLength);
+        // xFp32AbsTensor_[0..1320) may alias yInt8Tensor (5280 B); [1536..2304) and [2560..5120) stay disjoint.
+        auto yHalfOut = xFp32AbsTensor_[tokenLength >> 1U].template ReinterpretCast<half>();
+        w4int4::QuantizeFp32ToHalfRoundToEven(yHalfOut, xFp32TmpTensor_, xFp32AbsTensor_[1536], clamped, tokenLength);
+        AscendC::Cast(yInt8Tensor, yHalfOut, AscendC::RoundMode::CAST_RINT, tokenLength);
     }
 
     __aicore__ inline void QuantToken(AscendC::LocalTensor<XType> &xInTensor, AscendC::LocalTensor<int8_t> &yInt8Tensor,
@@ -3210,8 +3379,13 @@ public:
         int64_t payload = 2 * CEIL_UP(static_cast<int64_t>(blockCntPerToken) * SPLIT_BLOCK_DATA_SIZE);
         int64_t flags = CEIL_UP(static_cast<int64_t>(blockCntPerToken) * UB_BLOCK_SIZE);
         int64_t gathered = CEIL_UP(static_cast<int64_t>(blockCntPerToken) * sizeof(float));
+        int64_t s4Extra = 0;
+        if constexpr (IsInt4) {
+            s4Extra = 2 * CEIL_UP(static_cast<int64_t>(tokenLength) * sizeof(half)) +
+                      BUFFER_NUM * CEIL_UP(static_cast<int64_t>(tokenLength));
+        }
         return cursor + payload + flags + gathered + CEIL_UP(UB_BLOCK_SIZE) + CEIL_UP(UB_BLOCK_SIZE * 8) +
-               CEIL_UP(UB_BLOCK_SIZE);
+               CEIL_UP(UB_BLOCK_SIZE) + s4Extra;
     }
 
     __aicore__ inline
@@ -3262,7 +3436,9 @@ public:
                                 AscendC::LocalTensor<int8_t> (&dataBuf)[BUFFER_NUM],
                                 AscendC::LocalTensor<float> &flagBuf, AscendC::LocalTensor<float> &gatherBuf,
                                 AscendC::LocalTensor<uint32_t> &flagPattern, AscendC::LocalTensor<float> &reduceWork,
-                                AscendC::LocalTensor<float> &sumOut)
+                                AscendC::LocalTensor<float> &sumOut,
+                                AscendC::LocalTensor<half> &s4HalfTmp, AscendC::LocalTensor<half> &s4HalfHi,
+                                AscendC::LocalTensor<int8_t> (&s4OutBuf)[BUFFER_NUM])
     {
         int64_t subUbOffset = ubOffset;
         rankCursor = scratch.ub.template AtByte<int32_t>(subUbOffset);
@@ -3281,6 +3457,17 @@ public:
         reduceWork = scratch.ub.template AtByte<float>(subUbOffset);
         subUbOffset += CEIL_UP(UB_BLOCK_SIZE * 8);
         sumOut = scratch.ub.template AtByte<float>(subUbOffset);
+        subUbOffset += CEIL_UP(UB_BLOCK_SIZE);
+        if constexpr (IsInt4) {
+            s4HalfTmp = scratch.ub.template AtByte<half>(subUbOffset);
+            subUbOffset += CEIL_UP(static_cast<int64_t>(tokenLength) * sizeof(half));
+            s4HalfHi = scratch.ub.template AtByte<half>(subUbOffset);
+            subUbOffset += CEIL_UP(static_cast<int64_t>(tokenLength) * sizeof(half));
+            for (int32_t bufIdx = 0; bufIdx < BUFFER_NUM; ++bufIdx) {
+                s4OutBuf[bufIdx] = scratch.ub.template AtByte<int8_t>(subUbOffset);
+                subUbOffset += CEIL_UP(static_cast<int64_t>(tokenLength));
+            }
+        }
     }
 
     __aicore__ inline
@@ -3290,7 +3477,10 @@ public:
                         AscendC::LocalTensor<int8_t> (&dataBuf)[BUFFER_NUM],
                         AscendC::LocalTensor<float> &flagBuf, AscendC::LocalTensor<float> &gatherBuf,
                         AscendC::LocalTensor<uint32_t> &flagPattern, AscendC::LocalTensor<float> &reduceWork,
-                        AscendC::LocalTensor<float> &sumOut, AscendC::GlobalTensor<int8_t> &tokGlobal,
+                        AscendC::LocalTensor<float> &sumOut,
+                        AscendC::LocalTensor<half> &s4HalfTmp, AscendC::LocalTensor<half> &s4HalfHi,
+                        AscendC::LocalTensor<int8_t> (&s4OutBuf)[BUFFER_NUM],
+                        AscendC::GlobalTensor<int8_t> &tokGlobal,
                         AscendC::GlobalTensor<int8_t> &expandXOutGlobal,
                         AscendC::GlobalTensor<float> &scaleOut, AscendC::DataCopyExtParams &scaleParams,
                         AscendC::DataCopyParams &payloadParams)
@@ -3315,16 +3505,37 @@ public:
                 auto denseFp32 = dense.template ReinterpretCast<float>();
                 expandXOutGlobal.SetGlobalBuffer((__gm__ int8_t *)gmX1 + outputRow * tokenLength, tokenLength);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(bufIdx);
+                if constexpr (IsInt4) {
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(bufIdx + 2);
+                }
                 tokGlobal.SetGlobalBuffer((__gm__ int8_t *)tokAddr);
                 AscendC::DataCopy(dense, tokGlobal, payloadParams);
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(bufIdx);
+                if constexpr (IsInt4) {
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(bufIdx + 2);
+                }
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(bufIdx);
                 // Unpack dequantScale (byte 5120) and 32B-aligned routeWeight (byte 5152) from the Dispatch record.
                 AscendC::DataCopyPad(scaleOut[outputRow], denseFp32[tokenLength / sizeof(float)], scaleParams);
                 AscendC::GlobalTensor<float> routeOut;
                 routeOut.SetGlobalBuffer(window_.receivedWeights());
                 AscendC::DataCopyPad(routeOut[outputRow], denseFp32[tokenLength / sizeof(float) + 8], scaleParams);
-                AscendC::DataCopy(expandXOutGlobal, dense, tokenLength);
+                if constexpr (IsInt4) {
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(bufIdx + 2);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(bufIdx + 2);
+                    AscendC::Cast(s4HalfTmp, dense, AscendC::RoundMode::CAST_NONE, tokenLength);
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(bufIdx + 2);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    auto hiS4 = s4OutBuf[bufIdx].template ReinterpretCast<int4b_t>();
+                    auto loS4 = s4OutBuf[bufIdx][tokenLength >> 1U].template ReinterpretCast<int4b_t>();
+                    SplitHalfToS4Pair(hiS4, loS4, s4HalfTmp, s4HalfHi, tokenLength);
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(bufIdx + 2);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(bufIdx + 2);
+                    AscendC::DataCopy(expandXOutGlobal, s4OutBuf[bufIdx], tokenLength);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(bufIdx + 2);
+                } else {
+                    AscendC::DataCopy(expandXOutGlobal, dense, tokenLength);
+                }
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(bufIdx);
                 rankCursor.SetValue(rank, j + 1);
                 ++curRecvTokenCount;
@@ -3402,7 +3613,11 @@ public:
         AscendC::LocalTensor<uint32_t> flagPattern;
         AscendC::LocalTensor<float> reduceWork;
         AscendC::LocalTensor<float> sumOut;
-        LayoutRecvTokenScratch(ubOffset, rankCursor, dataBuf, flagBuf, gatherBuf, flagPattern, reduceWork, sumOut);
+        AscendC::LocalTensor<half> s4HalfTmp;
+        AscendC::LocalTensor<half> s4HalfHi;
+        AscendC::LocalTensor<int8_t> s4OutBuf[BUFFER_NUM];
+        LayoutRecvTokenScratch(ubOffset, rankCursor, dataBuf, flagBuf, gatherBuf, flagPattern, reduceWork, sumOut,
+                               s4HalfTmp, s4HalfHi, s4OutBuf);
         uint32_t endTokenIdx = startTokenIdx + coreTokenCount;
         uint32_t startRankId = groupId * epRankSize;
         InitRecvRankCursor(rankCursor, tokenPrefix, startRankId, startTokenIdx, endTokenIdx);
@@ -3420,16 +3635,29 @@ public:
         AscendC::WaitFlag<AscendC::HardEvent::S_V>(0);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(0);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(1);
+        if constexpr (IsInt4) {
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(2);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(3);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(2);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(3);
+        }
         uint32_t curRecvTokenCount = 0;
         while (curRecvTokenCount < coreTokenCount) {
             if (!RecvReadyRanks(gmX1, groupId, startRankId, endTokenIdx, curRecvTokenCount, rankCursor, tokenPrefix,
-                                dataBuf, flagBuf, gatherBuf, flagPattern, reduceWork, sumOut, tokGlobal,
+                                dataBuf, flagBuf, gatherBuf, flagPattern, reduceWork, sumOut,
+                                s4HalfTmp, s4HalfHi, s4OutBuf, tokGlobal,
                                 expandXOutGlobal, scaleOut, scaleParams, payloadParams)) {
                 SPIN_WAIT_CYCLES();
             }
         }
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(1);
+        if constexpr (IsInt4) {
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(2);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(3);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(2);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(3);
+        }
         AscendC::PipeBarrier<PIPE_ALL>();
     }
 
@@ -3530,22 +3758,21 @@ public:
         auto *gmSwigluOutput = reinterpret_cast<__gm__ float *>(params.gmSwigluOut);
 
         TileGrid grid;
-        size_t epUbOff = 0U;
-        Epilogue epilogue(scratch, &epUbOff);
-        const int64_t notifyUbOffset = static_cast<int64_t>(RoundUp(static_cast<uint32_t>(epUbOff), UB_ALIGN));
         const int64_t quantWaitUbOffset = 140 * 1024;
-        const int64_t rowStagingUbOffset =
-            notifyUbOffset + 2 * NOTIFY_TABLE_CELLS * INT32_COUNT_PER_BLOCK * static_cast<int64_t>(sizeof(int32_t));
         uint32_t target = 1U;
         uint32_t startCoreIdx = 0U;
         AscendC::GlobalTensor<int32_t> groupTokenNumStateTensor;
 
         {
+            size_t shareEpUbOff = 0U;
+            SharedEpilogue epilogue(scratch, &shareEpUbOff);
+            const int64_t shareNotifyUbOff = static_cast<int64_t>(RoundUp(static_cast<uint32_t>(shareEpUbOff), UB_ALIGN));
             const uint32_t currentM = axisBS;
-            typename Epilogue::Params epParams{
+            typename SharedEpilogue::Params epParams{
                 gmCBase + gmGroupOffsetC, params.ptrShareScale,
                 reinterpret_cast<__gm__ float *>(params.gmShareX1Scale),
                 gmShareSwigluOutput, params.shareN,
+                nullptr, nullptr,
             };
             grid.Reset(currentM, params.shareN, params.problemK, GMM1_L1M, GMM1_L1N);
             epilogue.UpdateParams(epParams);
@@ -3563,55 +3790,76 @@ public:
             startCoreIdx = (startCoreIdx + coreLoops) % aiCoreGroupNum;
             gmGroupOffsetC += static_cast<int64_t>(currentM) * params.shareN;
             SyncEpilogueQuantHandoff();
-            NotifySendCoreDone(NOTIFY_EVENT_SEQ_SHARED_EXPERT, notifyUbOffset);
+            NotifySendCoreDone(NOTIFY_EVENT_SEQ_SHARED_EXPERT, shareNotifyUbOff);
         }
 
         const uint32_t n = params.problemN;
-        for (uint32_t groupIdx = 0; groupIdx < localExpertNum; ++groupIdx) {
-            groupTokenNumStateTensor.SetGlobalBuffer(
-                (__gm__ int32_t *)(statusDataSpaceGm + GROUP_TOKEN_NUM_OFFSET) + groupIdx * GROUP_INFO_SIZE);
-            WaitGroupTokenNumReady(groupTokenNumStateTensor, coreNumPerGroup * vToCFlag);
-            const uint32_t currentM = static_cast<uint32_t>(groupTokenNumStateTensor.GetValue(GROUP_TOKEN_COUNT));
-            typename Epilogue::Params epParams{
-                gmCBase + gmGroupOffsetC,
-                params.ptrScale + gmGroupOffsetScale,
-                params.ptrPerTokenScale + gmGroupOffsetPerTokenScale,
-                gmSwigluOutput + gmGroupOffsetD,
-                n,
-            };
-            grid.Reset(currentM, n, params.problemK, GMM1_L1M, GMM1_L1N);
-            epilogue.UpdateParams(epParams);
-            const uint32_t coreLoops = grid.Count();
-            const uint32_t startLoopIdx =
-                ((compCoreIdx < startCoreIdx) ? (compCoreIdx + aiCoreGroupNum) : compCoreIdx) - startCoreIdx;
-            for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += aiCoreGroupNum) {
-                uint32_t mIdx = 0, nIdx = 0, aM = 0, aN = 0;
-                grid.TileAt(loopIdx, mIdx, nIdx, aM, aN);
-                CheckSyncFlag(statusDataSpaceGm + SOFT_SYNC_OFFSET, static_cast<uint8_t>(compCoreIdx), target,
-                              scratch.ub.template AtByte<int32_t>(quantWaitUbOffset));
-                ++target;
-                epilogue.Run(mIdx * GMM1_L1M, nIdx * GMM1_L1N, aM, aN, true);
-            }
-            gmGroupOffsetC += static_cast<int64_t>(currentM) * n;
-            gmGroupOffsetScale += n;
-            gmGroupOffsetPerTokenScale += currentM;
-            gmGroupOffsetD += static_cast<int64_t>(currentM) * n;
-            startCoreIdx = (startCoreIdx + coreLoops) % aiCoreGroupNum;
+        const uint32_t projectionWidth = n / 2U;
+        const int64_t w1FractBytes = static_cast<int64_t>(params.problemK) * projectionWidth / 2;
+        const int64_t w1ExpertBytes =
+            w1FractBytes + static_cast<int64_t>(projectionWidth) * static_cast<int64_t>(sizeof(float));
+        {
+            size_t epUbOff = 0U;
+            RoutedEpilogue epilogue(scratch, &epUbOff);
+            const int64_t notifyUbOffset = static_cast<int64_t>(RoundUp(static_cast<uint32_t>(epUbOff), UB_ALIGN));
+            const int64_t rowStagingUbOffset =
+                notifyUbOffset + 2 * NOTIFY_TABLE_CELLS * INT32_COUNT_PER_BLOCK * static_cast<int64_t>(sizeof(int32_t));
+            for (uint32_t groupIdx = 0; groupIdx < localExpertNum; ++groupIdx) {
+                groupTokenNumStateTensor.SetGlobalBuffer(
+                    (__gm__ int32_t *)(statusDataSpaceGm + GROUP_TOKEN_NUM_OFFSET) + groupIdx * GROUP_INFO_SIZE);
+                WaitGroupTokenNumReady(groupTokenNumStateTensor, coreNumPerGroup * vToCFlag);
+                const uint32_t currentM = static_cast<uint32_t>(groupTokenNumStateTensor.GetValue(GROUP_TOKEN_COUNT));
+                __gm__ float *ptrBiasLeft =
+                    IsInt4 ? reinterpret_cast<__gm__ float *>(
+                                 params.ptrB + static_cast<int64_t>(groupIdx) * w1ExpertBytes + w1FractBytes)
+                           : nullptr;
+                __gm__ float *ptrBiasRight =
+                    IsInt4 ? reinterpret_cast<__gm__ float *>(
+                                 routedUp_ + static_cast<int64_t>(groupIdx) * w1ExpertBytes + w1FractBytes)
+                           : nullptr;
+                typename RoutedEpilogue::Params epParams{
+                    gmCBase + gmGroupOffsetC,
+                    params.ptrScale + gmGroupOffsetScale,
+                    params.ptrPerTokenScale + gmGroupOffsetPerTokenScale,
+                    gmSwigluOutput + gmGroupOffsetD,
+                    n,
+                    ptrBiasLeft,
+                    ptrBiasRight,
+                };
+                grid.Reset(currentM, n, params.problemK, kRoutedL1M, GMM1_L1N);
+                epilogue.UpdateParams(epParams);
+                const uint32_t coreLoops = grid.Count();
+                const uint32_t startLoopIdx =
+                    ((compCoreIdx < startCoreIdx) ? (compCoreIdx + aiCoreGroupNum) : compCoreIdx) - startCoreIdx;
+                for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += aiCoreGroupNum) {
+                    uint32_t mIdx = 0, nIdx = 0, aM = 0, aN = 0;
+                    grid.TileAt(loopIdx, mIdx, nIdx, aM, aN);
+                    CheckSyncFlag(statusDataSpaceGm + SOFT_SYNC_OFFSET, static_cast<uint8_t>(compCoreIdx), target,
+                                  scratch.ub.template AtByte<int32_t>(quantWaitUbOffset));
+                    ++target;
+                    epilogue.Run(mIdx * kRoutedL1M, nIdx * GMM1_L1N, aM, aN, true);
+                }
+                gmGroupOffsetC += static_cast<int64_t>(IsInt4 ? 2U : 1U) * static_cast<int64_t>(currentM) * n;
+                gmGroupOffsetScale += n;
+                gmGroupOffsetPerTokenScale += currentM;
+                gmGroupOffsetD += static_cast<int64_t>(currentM) * n;
+                startCoreIdx = (startCoreIdx + coreLoops) % aiCoreGroupNum;
 
-            SyncEpilogueQuantHandoff();
-            if (compCoreIdx == aiCoreGroupNum - 1U) {
-                auto mRowTensor = scratch.ub.template AtByte<int32_t>(rowStagingUbOffset);
-                AscendC::PipeBarrier<PIPE_ALL>();
-                AscendC::Duplicate<int32_t>(mRowTensor, static_cast<int32_t>(currentM), GMM2_GROUP_M_ROW_STRIDE);
-                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(V_MTE3_STAGING_DRAIN_EVENT_ID);
-                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(V_MTE3_STAGING_DRAIN_EVENT_ID);
-                AscendC::GlobalTensor<int32_t> mGm;
-                mGm.SetGlobalBuffer(Gmm2GroupMTable(params.ptrGroupList) +
-                                    static_cast<uint64_t>(groupIdx) * GMM2_GROUP_M_ROW_STRIDE);
-                AscendC::DataCopy(mGm, mRowTensor, GMM2_GROUP_M_ROW_STRIDE);
-                AscendC::PipeBarrier<PIPE_MTE3>();
+                SyncEpilogueQuantHandoff();
+                if (compCoreIdx == aiCoreGroupNum - 1U) {
+                    auto mRowTensor = scratch.ub.template AtByte<int32_t>(rowStagingUbOffset);
+                    AscendC::PipeBarrier<PIPE_ALL>();
+                    AscendC::Duplicate<int32_t>(mRowTensor, static_cast<int32_t>(currentM), GMM2_GROUP_M_ROW_STRIDE);
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(V_MTE3_STAGING_DRAIN_EVENT_ID);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(V_MTE3_STAGING_DRAIN_EVENT_ID);
+                    AscendC::GlobalTensor<int32_t> mGm;
+                    mGm.SetGlobalBuffer(Gmm2GroupMTable(params.ptrGroupList) +
+                                        static_cast<uint64_t>(groupIdx) * GMM2_GROUP_M_ROW_STRIDE);
+                    AscendC::DataCopy(mGm, mRowTensor, GMM2_GROUP_M_ROW_STRIDE);
+                    AscendC::PipeBarrier<PIPE_MTE3>();
+                }
+                NotifySendCoreDone(groupIdx + NOTIFY_EVENT_SEQ_ROUTED_GROUP_BASE, notifyUbOffset);
             }
-            NotifySendCoreDone(groupIdx + NOTIFY_EVENT_SEQ_ROUTED_GROUP_BASE, notifyUbOffset);
         }
         AscendC::PipeBarrier<PIPE_ALL>();
     }
@@ -3623,13 +3871,13 @@ public:
         const uint32_t nOut = params.shareN / 2U;
         uint32_t quantRowOnce = 0U;
         CalQuantRow(nOut, quantRowOnce);
-        SwigluDynamicQuant::Params qp{
+        SwigluDynamicQuant<false>::Params qp{
             reinterpret_cast<__gm__ float *>(params.gmShareSwigluOut), params.shareN,
             reinterpret_cast<__gm__ float *>(params.gmShareX2Scale),
             reinterpret_cast<__gm__ int8_t *>(params.gmShareX2), nOut,
             quantRowOnce, nOut, nullptr,
         };
-        SwigluDynamicQuant blockQuant(scratch, qp);
+        SwigluDynamicQuant<false> blockQuant(scratch, qp);
         RunSwigluQuantBlocks(blockQuant, currentM, nOut, quantRowOnce, true, recvCoreIdx, quantStartCoreIdx);
         SyncEpilogueQuantHandoff();
         NotifyGmm2QuantDone(localExpertNum, gmm2NotifyUbOffset);
@@ -3661,10 +3909,11 @@ public:
         const uint32_t nOut = n / 2U;
         uint32_t quantRowOnce = 0U;
         CalQuantRow(nOut, quantRowOnce);
-        SwigluDynamicQuant::Params qp{
+        using RoutedQuant = SwigluDynamicQuant<IsInt4>;
+        typename RoutedQuant::Params qp{
             gmSwigluOutput, n, params.ptrDequantScale, params.ptrOutput, nOut, quantRowOnce, nOut, nullptr,
         };
-        SwigluDynamicQuant blockQuant(scratch, qp);
+        RoutedQuant blockQuant(scratch, qp);
         int64_t gmSwigluOutputOffset = 0;
         int64_t gmPtrOutputOffset = 0;
         int64_t gmDequantScaleOffset = 0;
@@ -3672,7 +3921,7 @@ public:
             WaitSendCoresDone(groupIdx + NOTIFY_EVENT_SEQ_ROUTED_GROUP_BASE, quantWaitUbOffset);
             const uint32_t currentM = ReadGroupMCell(params, groupIdx, quantWaitUbOffset);
             if (currentM > 0U) {
-                qp = SwigluDynamicQuant::Params{
+                qp = typename RoutedQuant::Params{
                     gmSwigluOutput + gmSwigluOutputOffset, n,
                     params.ptrDequantScale + gmDequantScaleOffset,
                     params.ptrOutput + gmPtrOutputOffset, nOut,
@@ -3823,7 +4072,7 @@ private:
 };
 
 // Bind both GEMMs to the same communication window and launch them in dependency order.
-template <TemplateMC2TypeClass>
+template <TemplateMC2TypeClass, bool IsInt4 = false>
 class FusedDeepMoe {
 public:
     __aicore__ inline FusedDeepMoe() = default;
@@ -3887,7 +4136,7 @@ public:
         GM_ADDR gmGmm2C = workspaceGM_ + w.gmm2COffset;
 
         {
-            using Gmm1 = Gmm1Pipeline<TemplateMC2TypeFunc>;
+            using Gmm1 = Gmm1Pipeline<TemplateMC2TypeFunc, IsInt4>;
             typename Gmm1::Params p1{
                 gmm1OutputDim_, tokenHiddenSize_, groupCount_,
                 reinterpret_cast<__gm__ int64_t *>(gmGroupList),
@@ -3917,7 +4166,7 @@ public:
         }
 
         {
-            using Gmm2 = Gmm2Pipeline<TemplateMC2TypeFunc>;
+            using Gmm2 = Gmm2Pipeline<TemplateMC2TypeFunc, IsInt4>;
             typename Gmm2::Params p2{
                 gmm2OutputDim_, gmm2InputDim_, groupCount_,
                 reinterpret_cast<__gm__ int64_t *>(gmGroupList),
@@ -4014,9 +4263,8 @@ __aicore__ inline uint64_t tensorNumel(__gm__ const ::Tensor *t) {
 }
 
 // Partition rank-local scratch workspace (shared rows precede routed rows).
-// X2 aliases X1 and swiglu aliases swapSpace across pipeline stages; swigluOffset advances by actualRows
-// to match GMM1 epilogue, while all upper-bound sizes stay parameterized by maxRows.
-__aicore__ inline void setOffsets(Cam::WorkSpaceOffset &w, uint32_t actualRows, uint32_t maxRows) {
+// In W8A8, swiglu aliases swapSpace in-place; in W4A8, 2-row (hi/lo) INT32 outputs stay disjoint from swiglu.
+__aicore__ inline void setOffsets(Cam::WorkSpaceOffset &w, uint32_t actualRows, uint32_t maxRows, bool isInt4) {
     const uint64_t count = static_cast<uint64_t>(maxRows) * peers * topk + maxRows;
     const uint64_t scales = align512(count * 4ULL);
     const uint64_t expandIdxBytes = align512(static_cast<uint64_t>(maxRows) * topk * 4ULL);
@@ -4026,31 +4274,39 @@ __aicore__ inline void setOffsets(Cam::WorkSpaceOffset &w, uint32_t actualRows, 
     w.x2TokenOffset = w.shareX2TokenOffset + static_cast<uint64_t>(maxRows) * intermediate;
     w.shareX1ScaleOffset = w.shareX2ScaleOffset = w.shareX1TokenOffset + count * hidden;
     w.x1ScaleOffset = w.x2ScaleOffset = w.shareX1ScaleOffset + static_cast<uint64_t>(maxRows) * 4ULL;
-    w.swapSpaceOffset = w.shareSwigluOffset = w.shareX1ScaleOffset + scales;
-    w.swigluOffset = w.shareSwigluOffset + static_cast<uint64_t>(actualRows) * 2ULL * intermediate * 4ULL;
-    // Deep-fuse writes routed GMM2 directly to Combine windows, so y2TokenOffset is unused and aliases groupList.
-    w.y2TokenOffset = w.groupListOffset = w.swapSpaceOffset + count * hidden * 4ULL;
+    w.swapSpaceOffset = w.shareX1ScaleOffset + scales;
+    if (isInt4) {
+        w.shareSwigluOffset = w.swapSpaceOffset + 2ULL * count * (2ULL * intermediate) * 4ULL;
+        w.swigluOffset = w.shareSwigluOffset + static_cast<uint64_t>(actualRows) * 2ULL * intermediate * 4ULL;
+        w.y2TokenOffset = w.groupListOffset = w.shareSwigluOffset + count * (2ULL * intermediate) * 4ULL;
+    } else {
+        w.shareSwigluOffset = w.swapSpaceOffset;
+        w.swigluOffset = w.shareSwigluOffset + static_cast<uint64_t>(actualRows) * 2ULL * intermediate * 4ULL;
+        // Deep-fuse writes routed GMM2 directly to Combine windows, so y2TokenOffset is unused and aliases groupList.
+        w.y2TokenOffset = w.groupListOffset = w.swapSpaceOffset + count * hidden * 4ULL;
+    }
     w.expandIdxOffset = w.groupListOffset + 512ULL + static_cast<uint64_t>(local) * 72ULL * 32ULL;
     w.epSendCountOffset = w.expandIdxOffset + expandIdxBytes;
     w.gmm2COffset = w.epSendCountOffset + static_cast<uint64_t>(experts) * 4ULL;
 }
 
 // Compute MiB-aligned symmetric window partitions matching decode_moe.py::_fdm_window_mib.
-__aicore__ inline WindowLayout windowLayout(uint32_t maxRows, const Cam::WorkSpaceOffset &w) {
+__aicore__ inline WindowLayout windowLayout(uint32_t maxRows, const Cam::WorkSpaceOffset &w, bool isInt4) {
     const uint64_t count = static_cast<uint64_t>(maxRows) * peers * topk + maxRows;
     const uint64_t dataBytes = ceilMiB(2ULL * experts * maxRows * hidden * 2ULL + peers * 512ULL);
     const uint64_t stateOffset = dataBytes;
     const uint64_t scratchOffset = stateOffset + 2ULL * MiB;
-    const uint64_t scratchBytes = ceilMiB(static_cast<uint64_t>(w.gmm2COffset) + count * hidden * 4ULL);
+    const uint64_t gmm2CBytes = (isInt4 ? 2ULL : 1ULL) * count * hidden * 4ULL;
+    const uint64_t scratchBytes = ceilMiB(static_cast<uint64_t>(w.gmm2COffset) + gmm2CBytes);
     const uint64_t weightsOffset = scratchOffset + scratchBytes;
     const uint64_t expertNumsOffset = weightsOffset + MiB;
     return {dataBytes, stateOffset, scratchOffset, scratchBytes, weightsOffset, expertNumsOffset,
             expertNumsOffset + MiB};
 }
 
-// Trap on malformed tensor shapes (NZ weight banks arrive blocked, so check total element count).
+// Trap on malformed tensor shapes (NZ/Zn weight banks arrive blocked, so check total element count).
 __aicore__ inline void validateShapes(__gm__ int64_t *args, uint32_t actualRows, uint32_t maxRows,
-                                      uint64_t windowBytes) {
+                                      uint64_t windowBytes, bool isInt4) {
     for (int i = 0; i < 15; ++i) {
         auto *t = tensorArg(args, i);
         if (!t->is_contiguous || t->ndims == 0 || t->ndims > MAX_TENSOR_DIMS) {
@@ -4081,11 +4337,17 @@ __aicore__ inline void validateShapes(__gm__ int64_t *args, uint32_t actualRows,
     }
     constexpr uint64_t routedUpElems = static_cast<uint64_t>(local) * hidden * intermediate;
     constexpr uint64_t routedDownElems = static_cast<uint64_t>(local) * intermediate * hidden;
+    constexpr uint64_t routedUpI4Elems =
+        static_cast<uint64_t>(local) * ((static_cast<uint64_t>(hidden) * intermediate) / 2ULL + intermediate * 4ULL);
+    constexpr uint64_t routedDownI4Elems =
+        static_cast<uint64_t>(local) * ((static_cast<uint64_t>(intermediate) * hidden) / 2ULL + hidden * 4ULL);
     constexpr uint64_t sharedUpElems = static_cast<uint64_t>(hidden) * 2 * intermediate;
     constexpr uint64_t sharedDownElems = static_cast<uint64_t>(intermediate) * hidden;
-    if (tensorNumel(tensorArg(args, 3)) != routedUpElems ||
-        tensorNumel(tensorArg(args, 4)) != routedUpElems ||
-        tensorNumel(tensorArg(args, 6)) != routedDownElems ||
+    const uint64_t expectedUp = isInt4 ? routedUpI4Elems : routedUpElems;
+    const uint64_t expectedDown = isInt4 ? routedDownI4Elems : routedDownElems;
+    if (tensorNumel(tensorArg(args, 3)) != expectedUp ||
+        tensorNumel(tensorArg(args, 4)) != expectedUp ||
+        tensorNumel(tensorArg(args, 6)) != expectedDown ||
         tensorNumel(tensorArg(args, 8)) != sharedUpElems ||
         tensorNumel(tensorArg(args, 10)) != sharedDownElems) {
         trap();
@@ -4097,7 +4359,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     // ABI (tensors first, scalars last): 0..2 x/ids/weights, 3..7 routed W1/W3/s13/W2/s2,
     // 8..11 shared W13/ss13/W2/ss2, 12 recv_meta window, 13..14 routed/shared outputs,
     // 15..16 actualRows/maxRows, 17 Simpler CommContext*.
-    // 1. Validate row bounds and compute dynamic tiling / window partitions.
+    // 1. Validate row bounds, invalidate descriptors, detect W8A8 vs W4A8 routed bank, and compute tiling.
     const int32_t actualRowsSigned = static_cast<int32_t>(args[15]);
     const int32_t maxRowsSigned = static_cast<int32_t>(args[16]);
     if (maxRowsSigned < 1 || maxRowsSigned > static_cast<int32_t>(maxSupportedRows) ||
@@ -4105,15 +4367,18 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
         trap();
     const uint32_t actualRows = static_cast<uint32_t>(actualRowsSigned);
     const uint32_t maxRows = static_cast<uint32_t>(maxRowsSigned);
-    Cam::FusedDeepMoeTilingData tiling{};
-    setOffsets(tiling.workSpaceOffset, actualRows, maxRows);
-    const WindowLayout layout = windowLayout(maxRows, tiling.workSpaceOffset);
 
     // 2. Invalidate descriptor and CommContext cache lines before reading metadata.
     for (int i = 0; i < 15; ++i) {
         dcci(reinterpret_cast<__gm__ void *>(args[i]), SINGLE_CACHE_LINE);
     }
-    validateShapes(args, actualRows, maxRows, layout.totalBytes);
+    constexpr uint64_t routedUpI4Elems =
+        static_cast<uint64_t>(local) * ((static_cast<uint64_t>(hidden) * intermediate) / 2ULL + intermediate * 4ULL);
+    const bool isInt4 = (tensorNumel(tensorArg(args, 3)) == routedUpI4Elems);
+    Cam::FusedDeepMoeTilingData tiling{};
+    setOffsets(tiling.workSpaceOffset, actualRows, maxRows, isInt4);
+    const WindowLayout layout = windowLayout(maxRows, tiling.workSpaceOffset, isInt4);
+    validateShapes(args, actualRows, maxRows, layout.totalBytes, isInt4);
     auto *ctx = reinterpret_cast<__gm__ CommContext *>(args[17]);
     const uintptr_t first = reinterpret_cast<uintptr_t>(ctx) & ~uintptr_t{63};
     const uintptr_t end = reinterpret_cast<uintptr_t>(&ctx->windowsIn[peers]);
@@ -4150,7 +4415,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
         rank,               // epRankId
         experts,            // moeExpertNum
         local,              // localExpertNum
-        0,                  // quantMode (W8A8 dynamic per-token)
+        0,                  // quantMode (W8A8/W4A8 dynamic per-token)
         maxRows * peers,    // globalBs
         actualRows,         // bs
         topk,               // topk
@@ -4165,12 +4430,22 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     };
     GM_ADDR windowBase = tiling.fusedDeepMoeInfo.window.data(rank);
     constexpr uint32_t flags = Cam::EXEC_FLAG_DEEP_FUSE | Cam::EXEC_FLAG_SHARED_EXPERT;
-    fdm::FusedDeepMoe<bfloat16_t, float, float, int32_t, flags> op;
-    op.Init(data<bfloat16_t>(args, 0), data<int32_t>(args, 1), data<int8_t>(args, 3), data<float>(args, 5),
-            data<int8_t>(args, 6), data<float>(args, 7), data<float>(args, 2), data<int8_t>(args, 8),
-            data<float>(args, 9), data<int8_t>(args, 10), data<float>(args, 11), data<float>(args, 13),
-            data<bfloat16_t>(args, 14), windowBase + layout.expertNumsOffset, windowBase + layout.scratchOffset,
-            nullptr, &tiling);
-    op.Process();
+    if (isInt4) {
+        fdm::FusedDeepMoe<bfloat16_t, float, float, int32_t, flags, true> op;
+        op.Init(data<bfloat16_t>(args, 0), data<int32_t>(args, 1), data<int8_t>(args, 3), data<float>(args, 5),
+                data<int8_t>(args, 6), data<float>(args, 7), data<float>(args, 2), data<int8_t>(args, 8),
+                data<float>(args, 9), data<int8_t>(args, 10), data<float>(args, 11), data<float>(args, 13),
+                data<bfloat16_t>(args, 14), windowBase + layout.expertNumsOffset, windowBase + layout.scratchOffset,
+                nullptr, &tiling);
+        op.Process();
+    } else {
+        fdm::FusedDeepMoe<bfloat16_t, float, float, int32_t, flags, false> op;
+        op.Init(data<bfloat16_t>(args, 0), data<int32_t>(args, 1), data<int8_t>(args, 3), data<float>(args, 5),
+                data<int8_t>(args, 6), data<float>(args, 7), data<float>(args, 2), data<int8_t>(args, 8),
+                data<float>(args, 9), data<int8_t>(args, 10), data<float>(args, 11), data<float>(args, 13),
+                data<bfloat16_t>(args, 14), windowBase + layout.expertNumsOffset, windowBase + layout.scratchOffset,
+                nullptr, &tiling);
+        op.Process();
+    }
 }
 // END PyPTO adapter

@@ -114,3 +114,61 @@ def test_decode_fwd_dspark_capacity_contract(monkeypatch, tp: int, capacity: int
         else:
             with pytest.raises(ValueError, match="decode_fwd_dspark"):
                 import decode_fwd_dspark  # noqa: F401
+
+
+def test_tp1_i4_prefill_fwd_compiles_without_dunder_variant_collision():
+    """Verify full-graph TP1/EP16 INT4 l3_prefill_fwd lowers and generates code cleanly."""
+    import os
+    import subprocess
+    import sys
+
+    pypto = pytest.importorskip("pypto")
+    if getattr(pypto, "__pypto_stub__", False):
+        pytest.skip("Full-graph prefill compilation requires real PyPTO compiler")
+
+    sys.path.insert(0, str(MODEL_DIR))
+    try:
+        from utils import cann_include_dirs
+
+        try:
+            cann_include_dirs()
+        except RuntimeError:
+            pytest.skip("Ascend CANN headers are required to bind W4A8 extern kernels")
+    finally:
+        if sys.path and sys.path[0] == str(MODEL_DIR):
+            sys.path.pop(0)
+
+    repo_root = MODEL_DIR.parents[1]
+    env = dict(os.environ)
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = os.pathsep.join(
+        part for part in (str(repo_root), str(MODEL_DIR), existing) if part
+    )
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import tempfile\n"
+                "from pypto.backend import BackendType\n"
+                "from pypto.ir import DistributedConfig\n"
+                "from pypto.runtime import ExecutionMode, RunConfig\n"
+                "import config as C\n"
+                "C.configure(tp=1, dp=16, ep=16, routed_weight_dtype='I4')\n"
+                "import prefill_fwd\n"
+                "backend = BackendType.Ascend910 if hasattr(BackendType, 'Ascend910') else BackendType.Ascend910B\n"
+                "with tempfile.TemporaryDirectory() as tmp:\n"
+                "    cfg = RunConfig(\n"
+                "        backend_type=backend,\n"
+                "        execution_mode=ExecutionMode.ONBOARD,\n"
+                "        codegen_only=True,\n"
+                "        save_kernels=True,\n"
+                "        save_kernels_dir=tmp,\n"
+                "        distributed_config=DistributedConfig(device_ids=list(range(16)), num_sub_workers=0),\n"
+                "    )\n"
+                "    prefill_fwd.l3_prefill_fwd.compile(config=cfg)\n"
+            ),
+        ],
+        check=True,
+        env=env,
+    )

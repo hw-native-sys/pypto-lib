@@ -33,10 +33,8 @@ TOPK = M.num_experts_per_tok
 ROUTE_SCALE = M.routed_scaling_factor
 
 # Tiling
-GATE_BIAS_ROW_TILE = 32
 GATE_T_TILE = 4
 GATE_M_TILE = 16
-GATE_GENERAL_N_TILE = 32
 GATE_SHORT_ROWS = 512
 # Cover the configured Decode extent and the documented 64-request, four-query case.
 GATE_NATIVE_DECODE_ROWS = (max(DECODE_MAX_TOKENS, 64 * 4) + GATE_M_TILE - 1) // GATE_M_TILE * GATE_M_TILE
@@ -98,66 +96,6 @@ def _gate_vector_rows(experts: int, tile_rows: int) -> int:
     if experts <= 64 or (experts == 128 and tile_rows > 64):
         return 4
     return 1 if tile_rows <= 32 else 2
-
-
-@pl.jit.inline
-def gather_routing_bias(
-    source: pl.Tensor,
-    row_ids: pl.Tensor,
-    output: pl.Tensor,
-    ready: pl.Scalar[pl.TASK_ID],
-    n_experts: pl.constexpr,
-    refresh_row_ids: pl.constexpr = False,
-):
-    """Gather token routing biases or copy one broadcast expert vector."""
-    source_rows = pl.tensor.dim(source, 0) // n_experts
-    output_rows = pl.tensor.dim(output, 0) // n_experts
-    source_matrix = pl.reshape(source, [source_rows, n_experts])
-    output_matrix = pl.reshape(output, [output_rows, n_experts])
-    if n_experts % 32 == 0:
-        tasks = (output_rows + GATE_BIAS_ROW_TILE - 1) // GATE_BIAS_ROW_TILE
-        workers = pl.min(tasks, pl.system.available_aiv_count())
-        for worker in pl.spmd(workers, name_hint="gate_bias_gather", deps=[ready]):
-            if refresh_row_ids:
-                if source_rows > 1:
-                    pl.system.cacheinvalid()
-            for task in pl.range(worker, tasks, workers):
-                begin = task * GATE_BIAS_ROW_TILE
-                end = pl.min(begin + GATE_BIAS_ROW_TILE, output_rows)
-                if source_rows == 1:
-                    shared_bias = pl.load(source_matrix, [0, 0], [1, n_experts], target_memory=pl.Mem.Vec)
-                    for row in pl.range(begin, end):
-                        pl.store(shared_bias, [row, 0], output_matrix)
-                else:
-                    row_zero = pl.tile.full([1, n_experts], dtype=pl.FP32, value=0.0)
-                    for row in pl.range(begin, end):
-                        source_row = pl.cast(0, pl.INT32)
-                        if source_rows > 1:
-                            source_row = pl.read(row_ids, [row])
-                        if source_row >= 0 and source_row < source_rows:
-                            token_bias = pl.load(source_matrix, [source_row, 0], [1, n_experts], target_memory=pl.Mem.Vec)
-                            pl.store(token_bias, [row, 0], output_matrix)
-                        else:
-                            pl.store(row_zero, [row, 0], output_matrix)
-    else:
-        workers = pl.min(output_rows, pl.system.available_aiv_count())
-        for worker in pl.spmd(workers, name_hint="gate_bias_gather", deps=[ready]):
-            if refresh_row_ids:
-                if source_rows > 1:
-                    pl.system.cacheinvalid()
-            for row in pl.range(worker, output_rows, workers):
-                source_row = pl.cast(0, pl.INT32)
-                if source_rows > 1:
-                    source_row = pl.read(row_ids, [row])
-                for column in pl.range(0, n_experts, 32):
-                    valid_columns = pl.min(32, n_experts - column)
-                    if source_row >= 0 and source_row < source_rows:
-                        bias_panel = pl.load(source_matrix, [source_row, column], [1, 32], valid_shape=[1, valid_columns])
-                        pl.store(bias_panel, [row, column], output_matrix)
-                    else:
-                        panel_zero = pl.tile.full([1, 32], dtype=pl.FP32, value=0.0)
-                        pl.store(pl.set_validshape(panel_zero, 1, valid_columns), [row, column], output_matrix)
-    return output
 
 
 @pl.jit.inline(auto_scope=False)
@@ -469,16 +407,11 @@ def _gate_vector(
     logical_k: pl.constexpr,
     route_mode: pl.constexpr,
     shared: pl.constexpr,
-    dual: pl.constexpr,
 ):
     """Select logical or physical experts from token-major partial sums."""
-    pl.func_attr({"split_aiv": dual, "split": pl.SplitMode.NONE})
-    if dual:
-        worker = pl.tile.get_block_idx() * 2 + pl.tile.get_subblock_idx()
-        workers = pl.tile.get_block_num() * 2
-    else:
-        worker = pl.tile.get_block_idx()
-        workers = pl.tile.get_block_num()
+    pl.func_attr({"split_aiv": True, "split": pl.SplitMode.NONE})
+    worker = pl.tile.get_block_idx() * 2 + pl.tile.get_subblock_idx()
+    workers = pl.tile.get_block_num() * 2
     if route_mode != _LOGICAL:
         topk = pl.tensor.dim(indices, 1)
         replicas = pl.tensor.dim(l2p, 1)
@@ -516,10 +449,7 @@ def _gate_vector(
                 bias_input, [0, 0], [batch, columns], valid_shape=[1, experts], target_memory=pl.Mem.Vec,
             )
             common_bias = pl.set_validshape(pl.tile.fillpad_inplace(shared_bias), batch, columns)
-        # The standalone selection task depends on the completed projection.
-        # Only EPLB consumes ready events from the paired Cube kernel.
-        if route_mode != _LOGICAL:
-            pl.system.wait_intra_block(9, pipe=pl.PipeType.MTE2)
+        pl.system.wait_intra_block(9, pipe=pl.PipeType.MTE2)
         for row in pl.range(first, active, workers * batch):
             valid_rows = pl.min(batch, active - row)
             raw = pl.load(
@@ -607,7 +537,7 @@ def _gate_vector(
                     route = selected
                 _physical = pl.reg.store(physical, 0, route, full)
             _gate_write_pairs(physical, values, indices, weights, row, valid_rows, topk, route_width)
-    elif route_mode != _LOGICAL:
+    else:
         pl.system.wait_intra_block(9, pipe=pl.PipeType.MTE2)
     return indices, weights
 
@@ -874,7 +804,6 @@ def _gate_cube_general(
     gate_splits: pl.constexpr,
     n_tile: pl.constexpr,
     k_step: pl.constexpr,
-    mixed: pl.constexpr,
 ):
     """Distribute output panels over the available clusters."""
     block = pl.tile.get_block_idx()
@@ -904,11 +833,11 @@ def _gate_cube_general(
             acc = pl.tile.matmul_acc(acc, left, right, init_cond=k == 0)
         panel_output = pl.tensor.view(logits, logits.shape, layout=pl.TensorLayout.ND)
         pl.store(pl.set_validshape(acc, live, width), [row, split * experts + column], panel_output)
-    if mixed:
-        pl.system.sync_set(9, pipe=pl.PipeType.FIX, ffts_mode=0, core_type=pl.KernelType.AIC)
-        pl.system.sync_wait(9, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
-        pl.system.set_intra_block(9, pipe=pl.PipeType.FIX)
-        pl.system.set_intra_block(25, pipe=pl.PipeType.FIX)
+    # Rows span multiple Cubes. Publish to both paired AIVs after all panels are visible.
+    pl.system.sync_set(9, pipe=pl.PipeType.FIX, ffts_mode=0, core_type=pl.KernelType.AIC)
+    pl.system.sync_wait(9, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
+    pl.system.set_intra_block(9, pipe=pl.PipeType.FIX)
+    pl.system.set_intra_block(25, pipe=pl.PipeType.FIX)
     return logits
 
 
@@ -1100,7 +1029,8 @@ def _gate_wave_vector(
                     zero = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
                     value = pl.reg.select(selected_mask, value, zero)
                     sum_value = value
-                    for distance in pl.unroll(3):
+                    # For Top-4 or smaller the upper four lanes contain only zeros.
+                    for distance in pl.unroll(1 - (topk - 1) // 4, 3):
                         bit = pl.reg.broadcast(pl.cast(4 >> distance, pl.UINT32), lanes=64, dtype=pl.UINT32)
                         shuffle_index = pl.reg.bitwise_xor(lane, bit, full)
                         shuffled = pl.reg.gather_lanes(sum_value, shuffle_index)
@@ -1240,7 +1170,7 @@ def _gate_eplb_group(
         logits = _gate_cube_general(
             x, gate_w, logits, active,
             experts, tile_rows, splits,
-            _gate_panel_width(experts, tile_rows, splits), 512 if splits == 1 and tile_rows <= 32 else GATE_K_TILE, True,
+            _gate_panel_width(experts, tile_rows, splits), 512 if splits == 1 and tile_rows <= 32 else GATE_K_TILE,
         )
     indices, weights = _gate_vector(
         logits, gate_bias, l2p, rc,
@@ -1251,7 +1181,7 @@ def _gate_eplb_group(
         _gate_vector_rows(experts, tile_rows),
         EPLB_TOPK_PAD, 4,
         rank, peers, balanced_slots, topk,
-        route_mode, shared, True,
+        route_mode, shared,
     )
     return logits, indices, weights
 
@@ -1317,7 +1247,7 @@ def _route_target(
     prefill: pl.constexpr,
 ):
     """Select the projection and vector schedule by expert count and planned rows."""
-    # Replay pairs one AIV with each AIC. Mid and large Prefill pair two.
+    # Prefill uses both AIVs above 128 rows. Decode keeps a single lane.
     if prefill and experts == GATE_SPLITK_EXPERTS and launch_rows > GATE_SPLITK_SHORT_ROWS:
         _route_waves(
             x, gate_w, bias, indices, weights, active, launch_rows, experts, topk, shared,
@@ -1342,7 +1272,8 @@ def _route_target(
     elif experts == GATE_SPLITK_EXPERTS:
         _route_waves(
             x, gate_w, bias, indices, weights, active, launch_rows, experts, topk, shared,
-            tile_rows=64, partitions=2, batch=GATE_REPLAY_BATCH, dual=False, splits=8,
+            tile_rows=64, partitions=2, batch=GATE_REPLAY_BATCH // 2 if prefill else GATE_REPLAY_BATCH,
+            dual=prefill, splits=8,
         )
     elif (experts == 128 or experts == 192) and launch_rows <= 64:
         _route_waves(
@@ -1363,6 +1294,34 @@ def _route_target(
         )
 
 
+@pl.jit.incore(level=pl.Level.CORE_GROUP)
+def _gate_logical_group(
+    x: pl.Tensor,
+    gate_w: pl.Tensor,
+    bias: pl.Tensor,
+    logits: pl.InOut[pl.Tensor],
+    indices: pl.InOut[pl.Tensor],
+    weights: pl.InOut[pl.Tensor],
+    active: pl.Scalar[pl.INDEX],
+    experts: pl.constexpr,
+    capacity: pl.constexpr,
+    topk: pl.constexpr,
+    shared: pl.constexpr,
+):
+    logits = _gate_cube_general(
+        x, gate_w, logits, active, experts, GATE_M_TILE, 1,
+        _gate_panel_width(experts, GATE_M_TILE, 1), 512,
+    )
+    indices, weights = _gate_vector(
+        logits, bias, bias, bias,
+        indices, weights, active, 0, 0,
+        experts, capacity, (experts + 63) // 64 * 64, 1,
+        GATE_T_TILE if capacity > 64 else 1,
+        TOPK_PAD, 3, 0, 1, 0, topk, _LOGICAL, shared,
+    )
+    return logits, indices, weights
+
+
 @pl.jit.inline(auto_scope=False)
 def _route_logical(
     x: pl.Tensor,
@@ -1377,24 +1336,14 @@ def _route_logical(
     topk: pl.constexpr,
     shared: pl.constexpr,
 ):
-    """Use independent projection and selection grids for the general path."""
-    planned = pl.max(launch_rows, 1)
-    row_tiles = (planned + GATE_M_TILE - 1) // GATE_M_TILE
-    column_tiles = (experts + GATE_GENERAL_N_TILE - 1) // GATE_GENERAL_N_TILE
-    cube_workers = pl.min(pl.system.available_cluster_count(), row_tiles * column_tiles)
-    select_tiles = (planned + GATE_T_TILE - 1) // GATE_T_TILE
-    select_workers = pl.min(pl.system.available_aiv_count(), select_tiles)
+    """Pair each projection worker with two selection lanes in one synchronized group."""
+    row_tiles = (launch_rows + GATE_M_TILE - 1) // GATE_M_TILE
     logits = pl.create_tensor([row_tiles * GATE_M_TILE, experts], dtype=pl.FP32)
-    with pl.spmd(cube_workers, name_hint="gate_project"):
-        logits = _gate_cube_general(
-            x, gate_w, logits, active, experts, GATE_M_TILE, 1, GATE_GENERAL_N_TILE, 512, False,
-        )
-    with pl.spmd(select_workers, name_hint="gate_select"):
-        indices, weights = _gate_vector(
-            logits, bias, bias, bias,
-            indices, weights, active, 0, 0,
-            experts, capacity, (experts + 63) // 64 * 64, 1, GATE_T_TILE,
-            TOPK_PAD, 3, 0, 1, 0, topk, _LOGICAL, shared, False,
+    # The cross-Cube barrier needs every available cluster, including idle workers.
+    with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="gate_routes"):
+        _gate_logical_group(
+            x, gate_w, bias, logits, indices, weights, active,
+            experts, capacity, topk, shared,
         )
 
 
@@ -1416,7 +1365,7 @@ def mega_gate(
     bias = pl.reshape(gate_bias, [pl.tensor.dim(gate_bias, 0) // n_experts, n_experts])
     limit = pl.min(capacity, pl.tensor.dim(xg_buf, 0))
     live_rows = pl.max(0, pl.min(pl.cast(num_tokens, pl.INDEX), limit))
-    # Decode keeps the launch and workspace fixed across Calendar replays, including idle ranks.
+    # Decode sizes the workspace for all planned rows across Calendar replays.
     if fused_prefill:
         launch_rows = live_rows
         active = live_rows
@@ -1452,16 +1401,17 @@ def mega_gate(
                     xg_buf, gate_w, bias, indices, weights,
                     active, launch_rows, n_experts, topk, False, fused_prefill,
                 )
-        elif shared:
-            _route_logical(
-                xg_buf, gate_w, bias, indices, weights,
-                active, launch_rows, n_experts, capacity, topk, True,
-            )
-        else:
-            _route_logical(
-                xg_buf, gate_w, bias, indices, weights,
-                active, launch_rows, n_experts, capacity, topk, False,
-            )
+        elif active > 0:
+            if shared:
+                _route_logical(
+                    xg_buf, gate_w, bias, indices, weights,
+                    active, launch_rows, n_experts, capacity, topk, True,
+                )
+            else:
+                _route_logical(
+                    xg_buf, gate_w, bias, indices, weights,
+                    active, launch_rows, n_experts, capacity, topk, False,
+                )
     return weights
 
 
@@ -1679,6 +1629,7 @@ def l2_gate(
     weights: pl.Out[pl.Tensor[[T, TOPK], pl.FP32]],
 ):
     gate_bias.bind_dynamic(0, BIAS_DYN)
+    pl.system.set_outer_calendar_hash(pl.cast(BIAS_DYN, pl.INT64) * 4294967296 + num_tokens)
     gate(
         x_normed, gate_w, gate_bias,
         num_tokens,
@@ -1706,6 +1657,7 @@ def _make_route_validation(capacity, experts, topk, *, fused_prefill, output_wid
         weights: pl.InOut[pl.Tensor[[capacity, width], pl.FP32]],
     ):
         gate_bias.bind_dynamic(0, BIAS_DYN)
+        pl.system.set_outer_calendar_hash(pl.cast(BIAS_DYN, pl.INT64) * 4294967296 + num_tokens)
         mega_gate(
             x_normed, gate_w, gate_bias, num_tokens, indices, weights,
             experts, topk, capacity, fused_prefill, capacity,
@@ -1900,6 +1852,7 @@ def _eplb_gate_validation(
     weights: pl.InOut[pl.Tensor[[_EPLB_VALIDATION_CAPACITY, DSPARK_NUM_EXPERTS_PER_TOK], pl.FP32]],
 ):
     """Use the second bank and a seed beyond the range of exact FP32 integers."""
+    pl.system.set_outer_calendar_hash(pl.cast(balanced_slots, pl.INT64) * 4294967296 + num_tokens)
     bias = pl.reshape(gate_bias, [1, _EPLB_VALIDATION_EXPERTS])
     table_start = pl.cast(_EPLB_VALIDATION_EXPERTS, pl.INT32)
     seed = pl.cast(_EPLB_VALIDATION_SEED, pl.INT32)
@@ -2266,6 +2219,7 @@ if __name__ == "__main__":
             (96, TOPK, min(72, T), True, False),
             (160, TOPK, 41, False, False),
             (70, 4, 17, True, False),
+            (384, TOPK, 129, False, False, 130, TOPK),
             (70, 4, 17, True, False, 32, TOPK_PAD),
             (16, DSPARK_NUM_EXPERTS_PER_TOK, decode_capacity, False, False),
         ]

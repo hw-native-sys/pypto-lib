@@ -480,7 +480,8 @@ def _decode_encoder_impl(
     topk_indices = pl.create_tensor([tokens, INDEX_TOPK], dtype=pl.INT32)
     ordinary_query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     has_local_work = local_attn_tokens > 0 or local_moe_tokens > 0
-    moe_calendar_hash = pl.cast(not has_local_work, pl.INT64)
+    # Distinguish an idle rank from attention-only work and live Gate routes.
+    moe_calendar_hash = pl.cast(not has_local_work, pl.INT64) + pl.cast(local_moe_tokens == 0, pl.INT64)
     # HC operates on the planned rows. Attention and routing use the live prefixes.
     mhc_tokens = pl.cast(0, pl.INDEX)
     if has_local_work:
@@ -788,7 +789,8 @@ def decode_decoder(
     # Sparse prepare reads candidate IDs with a fixed 2048-block pitch.
     pool_block_ids = pl.create_tensor([tokens, CANDIDATE_TOPK_BLOCKS], dtype=pl.INT32)
     has_local_work = local_attn_tokens > 0 or local_moe_tokens > 0
-    moe_calendar_hash = pl.cast(not has_local_work, pl.INT64)
+    # Distinguish an idle rank from attention-only work and live Gate routes.
+    moe_calendar_hash = pl.cast(not has_local_work, pl.INT64) + pl.cast(local_moe_tokens == 0, pl.INT64)
     mhc_tokens = pl.cast(0, pl.INDEX)
     if has_local_work:
         mhc_tokens = max_token
