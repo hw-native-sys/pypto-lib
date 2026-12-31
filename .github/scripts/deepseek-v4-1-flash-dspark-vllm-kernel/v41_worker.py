@@ -9,6 +9,7 @@
 
 """vLLM Ascend owns prefill and the first sample. PyPTO owns the full DSpark step."""
 
+import logging
 from concurrent.futures import Future
 
 import torch
@@ -31,6 +32,7 @@ class V41Worker(NPUWorker):
     """Serve one request on DP rank zero. All eight ranks execute the same EP steps."""
 
     rank_type = DecodeRank
+    pre_record = False
     active = False
     pending = None
 
@@ -39,7 +41,17 @@ class V41Worker(NPUWorker):
         self.group = get_dp_group().cpu_group
         with torch.inference_mode(False):
             torch.npu.empty_cache()
-            self.fused = self.rank_type(self.group, self)
+            rank = self.rank_type(self.group, self)
+            try:
+                if rank.capture and self.vllm_config.additional_config.get("dspark_pre_record", self.pre_record):
+                    rank.prepare_graph()
+            except BaseException:
+                try:
+                    rank.close()
+                except Exception:
+                    logging.exception("V4.1 cleanup failed after graph preparation")
+                raise
+            self.fused = rank
         return result
 
     def start_v41(self, limit):
