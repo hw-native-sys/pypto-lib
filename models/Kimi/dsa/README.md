@@ -30,8 +30,11 @@ The indexer maintains separate key and scale pages.
   A mixed CCE launch reduces each Q-A tile across the full input width,
   stores BF16 and overlaps its RMSNorm with the KV-A projection. Both
   weights must use FRACTAL_NZ. Q-B and the Indexer share the normalized
-  BF16 rows. Decode uses NZ Indexer query and key weights. It rotates
-  and quantizes the two projections together, with query rows first.
+  BF16 rows. Decode uses a transposed view of the Indexer query
+  weight and an NZ copy of the key weight. The query projection
+  writes directly into the leading rows of a BF16 buffer. The
+  normalized keys fill the remaining rows before joint rotation
+  and MX quantization.
   The Indexer uses eight queries per request in BSND layout with
   per-request KV lengths and a paged key cache. Prefill keeps TND.
   A second CCE kernel normalizes the latent KV in FP32 and quantizes
@@ -45,16 +48,20 @@ The indexer maintains separate key and scale pages.
   dequantizes each row in four groups of 128 and copies its 64 BF16
   auxiliary channels into the same NZ tile. Both Cubes share three
   dequantized 128-row tiles in a temporary workspace.
-  Each layer uses a projection stream during Decode. Q-B, key absorption
-  and the Indexer input projections run alongside the TP16 AllGather
-  of the gate input. Cache writes and selection wait for those
-  projections. The value projection packs the shards for the TP16
-  transpose, which runs alongside the gate projection. All collectives
-  stay on the transport stream. Both branches rejoin it before their
-  outputs are used. The CCE gate rounds sigmoid to BF16 before
-  multiplication. With 12 or more Verify requests per rank, Decode
-  projects the first 3072 output columns and runs TP16 ReduceScatter
-  while the projection stream computes the remaining 4096 columns.
+  Each layer uses a projection stream during Decode. Prefill and
+  Decode use the same transpose batch matmul for key absorption.
+  During Decode, Q-B, key absorption and the Indexer query and key
+  transforms run alongside the TP16 AllGather of the gate input.
+  The transport stream computes local FP32 Indexer scores after
+  AllGather and applies the two scales in order. Cache writes and
+  selection follow the stream join. The value projection packs
+  the shards for the TP16 transpose, which runs alongside the gate
+  projection. All collectives stay on the transport stream. Both
+  branches rejoin it before their outputs are used. The CCE gate
+  rounds sigmoid to BF16 before multiplication. With 12 or more
+  Verify requests per rank, Decode projects the first 3072 output
+  columns and runs TP16 ReduceScatter while the projection stream
+  computes the remaining 4096 columns.
   Both projections read views of the original BF16 weight and keep
   the full input width. The two reductions preserve the TP16 order.
   Only the local rows are concatenated. Prefill and smaller batches

@@ -18,7 +18,7 @@ import torch.nn.functional as F
 
 from golden import validate_golden
 from models.Kimi.dsa.attention import (
-    BF, DSA, FP8, SPLIT_ROWS, Weights, _index, _latent, select, sparse_attention,
+    BF, DSA, FP8, SPLIT_ROWS, Weights, _absorb, _index, _index_scores, _latent, select, sparse_attention,
 )
 from models.Kimi.dsa.cache import allocate, decode_step, prefill_step, write, zigzag
 from models.Kimi.dsa.config import (
@@ -48,13 +48,30 @@ def _index_projection_check(layer):
         rows = requests * STEPS
         x = torch.randn(rows, WIDTH, generator=gen).bfloat16().to(layer.pair.device)
         norm = torch.randn(rows, Q_RANK, generator=gen).bfloat16().to(layer.pair.device)
-        args = (x, norm, layer.weights, layer.rotate, layer.scores)
+        args = (x, norm, layer.weights, layer.rotate)
         expected = _index(*args)
         actual = _index(*args, layer.index_projections)
-        for name, a, b in zip(("q", "qs", "scores", "k", "ks"), actual, expected, strict=True):
+        scores = _index_scores(x, layer.scores) * (DIM ** -0.5)
+        reference = F.linear(x.float(), layer.weights.score.float()) * (INDEX ** -0.5) * (DIM ** -0.5)
+        if not torch.equal(scores.view(torch.uint8).cpu(), reference.view(torch.uint8).cpu()):
+            raise AssertionError(f"Decode Indexer scores differ at {requests} requests")
+        for name, a, b in zip(("q", "qs", "k", "ks"), actual, expected, strict=True):
             same = torch.equal(a.view(torch.uint8).cpu(), b.view(torch.uint8).cpu())
             if a.shape != b.shape or a.dtype != b.dtype or not same:
                 raise AssertionError(f"Decode Indexer {name} differs at {requests} requests")
+
+
+def _absorb_check(layer):
+    # Compare the combined content and auxiliary channels before sparse attention.
+    gen = torch.Generator().manual_seed(832)
+    for requests in (1, MAX_REQUESTS // 2, MAX_REQUESTS):
+        shape = (requests * STEPS, HEADS, DIM + AUX)
+        query = torch.randn(shape, generator=gen).bfloat16().to(layer.pair.device)
+        content, extra = query.split([DIM, AUX], dim=-1)
+        absorbed = (content.transpose(0, 1) @ layer.k).transpose(0, 1)
+        expected = torch.cat((absorbed, extra), dim=-1)
+        actual = _absorb(query, layer.k)
+        validate_golden({"absorbed": actual}, {"absorbed": expected}, atol=0, rtol=0)
 
 
 def _index_check(p):
@@ -330,6 +347,7 @@ def _run(p):
     w = example_weights()
     layer = DSA(p, w)
     _index_projection_check(layer)
+    _absorb_check(layer)
     _index_check(p)
     _prefill_pack_check(p.device)
     _prefill_check(layer)

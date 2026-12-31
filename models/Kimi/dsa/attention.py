@@ -52,14 +52,22 @@ def _validate(t, shape, dtype):
         raise ValueError(f"Expected a contiguous inference tensor of shape {shape} and type {dtype}")
 
 
-def _index(x, normalized, weights, rotate, scores, packed=None):
+def _index_scores(x, scores):
+    return F.linear(x.float(), scores) * (INDEX ** -0.5)
+
+
+def _index(x, normalized, weights, rotate, packed=None):
     import torch_npu
 
     if packed is None:
         q = F.linear(normalized, weights.index_q)
         k = F.linear(x, weights.index_k)
     else:
-        q = normalized @ packed[0]
+        # Write the query projection directly into the leading rows of the rotation input.
+        rows = len(x) * INDEX
+        joined = x.new_empty((rows + len(x), DIM))
+        query = joined[:rows].view(len(x), INDEX * DIM)
+        torch.mm(normalized, packed[0], out=query)
         k = x @ packed[1]
     k = F.layer_norm(k, (DIM,), weights.norm_weight, weights.norm_bias, 1.0e-6)
     if packed is None:
@@ -68,15 +76,22 @@ def _index(x, normalized, weights, rotate, scores, packed=None):
         k, ks = torch_npu.npu_dynamic_mx_quant(k[:, None] @ rotate, dst_type=FP8, block_size=32)
         k = k[:, 0]
     else:
-        # Decode rotates and quantizes whole rows. Keep the BF16 boundary and all 32-channel groups.
-        rows = len(x) * INDEX
-        joined = torch.cat((q.view(rows, DIM), k), dim=0)
+        joined[rows:].copy_(k)
         data, scales = torch_npu.npu_dynamic_mx_quant(joined @ rotate, dst_type=FP8, block_size=32)
         q = data[:rows].view(-1, INDEX, DIM)
         qs = scales[:rows].view(-1, INDEX, DIM // 64, 2)
         k, ks = data[rows:], scales[rows:]
-    importance = F.linear(x.float(), scores) * (INDEX ** -0.5)
-    return q.view(torch.uint8), qs.view(torch.uint8), importance, k.view(torch.uint8), ks.view(-1, DIM // 32)
+    return q.view(torch.uint8), qs.view(torch.uint8), k.view(torch.uint8), ks.view(-1, DIM // 32)
+
+
+def _absorb(query, weight):
+    import torch_npu
+
+    content, extra = query.split([DIM, AUX], dim=-1)
+    absorbed = torch_npu.npu_transpose_batchmatmul(
+        content.contiguous(), weight, perm_x1=(1, 0, 2), perm_x2=(0, 1, 2), perm_y=(1, 0, 2),
+    ).view(len(query), query.size(1), KV_RANK)
+    return torch.cat((absorbed, extra), dim=-1)
 
 
 def _latent(latent, aux):
@@ -167,7 +182,7 @@ class DSA:
 
         self.qa, self.qb, self.kva = nz(w.qa), nz(w.qb), nz(w.kva)
         self.local_qb = nz(w.qb.view(HEADS, DIM + AUX, Q_RANK)[self.lanes].flatten(0, 1))
-        self.index_projections = nz(w.index_q), nz(w.index_k)
+        self.index_projections = w.index_q.t(), nz(w.index_k)
         self.gate, self.out = nz(w.gate), nz(w.out)
         self.out_parts = w.out[:SPLIT_COLUMNS].t(), w.out[SPLIT_COLUMNS:].t()
         if library is None:
@@ -328,13 +343,10 @@ class DSA:
         query = (norm @ self.local_qb).view(-1, LOCAL, DIM + AUX)
         kv, aux = (hidden @ self.kva).split([KV_RANK, AUX], dim=1)
         kv, _ = torch_npu.npu_rms_norm(kv, w.kv_gamma, 1.0e-6)
-        q, qs, scores, keys, scales = _index(hidden, norm, w, self.rotate, self.scores)
+        q, qs, keys, scales = _index(hidden, norm, w, self.rotate)
+        scores = _index_scores(hidden, self.scores)
         pages = gather_pages(p, step, (_latent(kv, aux), keys, scales), cache)
-        content, extra = query.split([DIM, AUX], dim=-1)
-        absorbed = torch_npu.npu_transpose_batchmatmul(
-            content.contiguous(), self.k[self.lanes], perm_x1=(1, 0, 2), perm_x2=(0, 1, 2), perm_y=(1, 0, 2),
-        ).view(-1, LOCAL, KV_RANK)
-        combined = torch.cat((absorbed, extra), dim=-1)
+        combined = _absorb(query, self.k[self.lanes])
         indices = select(q, qs, zigzag(p, scores), pages, step)
         latent = self._prefill_sfa(combined, pages, indices, step)
         value = torch_npu.npu_transpose_batchmatmul(
@@ -354,19 +366,15 @@ class DSA:
         try:
             with torch.npu.stream(self.projections):
                 query = (norm @ self.qb).view(-1, HEADS, DIM + AUX)
-                content, extra = query.split([DIM, AUX], dim=-1)
-                absorbed = (content.transpose(0, 1) @ self.k).transpose(0, 1)
-                combined = torch.cat((absorbed, extra), dim=-1)
-                q, qs, scores, keys, scales = _index(
-                    x, norm, w, self.rotate, self.scores, self.index_projections,
-                )
-                # Apply both FP32 scales in order before joining the transport stream.
-                scores = scores * (DIM ** -0.5)
+                combined = _absorb(query, self.k)
+                q, qs, keys, scales = _index(x, norm, w, self.rotate, self.index_projections)
             full = self.pair.gather(x, TP)
+            # Overlap the FP32 score projection and both scales with the Indexer transforms.
+            scores = _index_scores(x, self.scores) * (DIM ** -0.5)
         finally:
             self.pair.stream.wait_stream(self.projections)
         # Keep the projection buffers live through their consumers on the transport stream.
-        for tensor in (combined, q, qs, scores, keys, scales):
+        for tensor in (combined, q, qs, keys, scales):
             tensor.record_stream(self.pair.stream)
         self._write_decode(cache, step.slots, kva, keys, scales)
         indices = select(q, qs, scores, cache, step, scaled=True)
