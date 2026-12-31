@@ -15,6 +15,12 @@ import torch
 from models.Kimi.dsa.config import CACHE_BYTES, DIM, INDEX, MAX_PROMPT, MAX_REQUESTS, PAGE, STEPS, TOP_K, TP
 
 
+# Two four-query tiles per request fill 32 Cubes at 16 requests.
+INDEX_BATCH = 16
+SPLIT_REQUESTS = 28
+SPLIT_PAGES = 512
+
+
 class Cache(NamedTuple):
     kv: torch.Tensor
     keys: torch.Tensor
@@ -60,7 +66,12 @@ def _step(table, lengths, cumulative, slots, pages, tokens, device, *, decode=Fa
     ends = torch.tensor(cumulative, device=device, dtype=torch.int32)
     indexer = torch.tensor([0, *cumulative], device=device, dtype=torch.int32)
     sizes = torch.tensor(lengths, device=device, dtype=torch.int32)
-    meta = _index_metadata(indexer, sizes, decode=decode)
+    # Use capture-stable dimensions. Replay updates the schedules together with the live lengths.
+    if decode and len(sizes) >= SPLIT_REQUESTS and table.size(1) >= SPLIT_PAGES:
+        parts = [_index_metadata(None, group, decode=True) for group in sizes.split(INDEX_BATCH)]
+        meta = torch.stack(parts)
+    else:
+        meta = _index_metadata(indexer, sizes, decode=decode)
     return Step(table.to(device), sizes, ends, indexer, slots.to(device), meta, pages, tokens, decode=decode)
 
 
@@ -79,10 +90,13 @@ def decode_step(device, lengths, table=None):
     if (table.device.type != "cpu" or table.dtype != torch.int32 or table.ndim != 2 or
             len(table) != count or table.size(1) < blocks or (table < 0).any()):
         raise ValueError("Invalid physical page table")
-    for row, n in zip(table, lengths, strict=True):
-        if (row[:(n + PAGE - 1) // PAGE] == 0).any():
+    # Page zero is valid only beyond a request's live prefix.
+    sizes = torch.tensor(lengths).view(-1, 1)
+    if (table == 0).any():
+        live = torch.arange(blocks) < (sizes + PAGE - 1) // PAGE
+        if ((table[:, :blocks] == 0) & live).any():
             raise ValueError("Page zero cannot be used by a valid request")
-    positions = torch.tensor(lengths).view(-1, 1) + torch.arange(-STEPS, 0)
+    positions = sizes + torch.arange(-STEPS, 0)
     slots = table.gather(1, positions // PAGE).long() * PAGE + positions % PAGE
     if slots.unique().numel() != slots.numel():
         raise ValueError("Verify requests need disjoint write positions")

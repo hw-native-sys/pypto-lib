@@ -16,7 +16,7 @@ from typing import NamedTuple
 import torch
 import torch.nn.functional as F
 
-from models.Kimi.dsa.cache import Cache, Step, gather_pages, zigzag
+from models.Kimi.dsa.cache import INDEX_BATCH, Cache, Step, gather_pages, zigzag
 from models.Kimi.dsa.config import (
     AUX, CACHE_BYTES, DIM, HEADS, INDEX, KV_RANK, LOCAL, MAX_PROMPT, MAX_REQUESTS, PAGE, Q_RANK, STEPS, TOP_K, TP, WIDTH,
 )
@@ -126,6 +126,15 @@ def select(q, qs, scores, cache: Cache, step: Step, *, scaled=False):
         )
         return result.view(-1, 1, TOP_K).int()
 
+    if step.decode and step.metadata.ndim == 2:
+        # Split on request boundaries. Each launch sees all eight queries and all its keys.
+        outputs = []
+        for i, meta in enumerate(step.metadata.unbind()):
+            start = i * INDEX_BATCH
+            batch = slice(start, start + INDEX_BATCH)
+            rows = slice(start * STEPS, (start + INDEX_BATCH) * STEPS)
+            outputs.append(run(rows, step.table[batch], step.lengths[batch], None, meta))
+        return torch.cat(outputs)
     if not step.index_parts:
         return run(slice(None), step.table, step.lengths, step.indexer, step.metadata)
     half = step.tokens // 2

@@ -20,7 +20,9 @@ from golden import validate_golden
 from models.Kimi.dsa.attention import (
     BF, DSA, FP8, SPLIT_ROWS, Weights, _absorb, _index, _index_scores, _latent, select, sparse_attention,
 )
-from models.Kimi.dsa.cache import allocate, decode_step, prefill_step, write, zigzag
+from models.Kimi.dsa.cache import (
+    SPLIT_PAGES, SPLIT_REQUESTS, _index_metadata, allocate, decode_step, prefill_step, write, zigzag,
+)
 from models.Kimi.dsa.config import (
     AUX, DIM, HEADS, INDEX, KV_RANK, LOCAL, MAX_REQUESTS, PAGE, Q_RANK, STEPS, TOP_K, TP, WIDTH,
 )
@@ -94,6 +96,54 @@ def _index_check(p):
     offsets = torch.tensor(starts, dtype=torch.int32).repeat_interleave(STEPS)
     truth = offsets[:, None, None] + torch.arange(TOP_K, dtype=torch.int32)
     validate_golden({"topk": result}, {"topk": truth}, atol=0, rtol=0)
+
+
+def _index_batch_check(p):
+    # Reuse read-only prefix pages. Give every request its own final two pages across the boundary.
+    gen = torch.Generator().manual_seed(557 + p.rank)
+    for count, width in ((SPLIT_REQUESTS - 1, SPLIT_PAGES), (SPLIT_REQUESTS, SPLIT_PAGES - 1),
+                         (SPLIT_REQUESTS, SPLIT_PAGES), (MAX_REQUESTS, SPLIT_PAGES + 1)):
+        table = torch.arange(width, 0, -1, dtype=torch.int32).repeat(count, 1)
+        table[:, -2:] = torch.arange(width + 1, width + 2 * count + 1, dtype=torch.int32).view(count, 2)
+        lengths = [width * PAGE] * count
+        padded = table.clone()
+        padded[0, -1] = 0
+        try:
+            decode_step(p.device, lengths, padded)
+        except ValueError as exc:
+            if "Page zero" not in str(exc):
+                raise
+        else:
+            raise AssertionError("Decode accepted a null page inside the live prefix")
+        lengths[0] -= PAGE
+        step = decode_step(p.device, lengths, padded)
+        grouped = count >= SPLIT_REQUESTS and width >= SPLIT_PAGES
+        if (step.metadata.ndim == 2) != grouped:
+            raise AssertionError("Unexpected Decode Indexer grouping")
+        cache = allocate(p.device, step.pages)
+        # Repeated keys produce ties. Compare IDs in selection order before sparse attention.
+        code = torch.tensor(1.).to(FP8).view(torch.uint8).item()
+        cache.keys.fill_(code)
+        cache.scales.fill_(127)
+        q = torch.randn(step.tokens, INDEX, DIM, generator=gen).to(FP8).view(torch.uint8).to(p.device)
+        qs = torch.full((step.tokens, INDEX, DIM // 64, 2), 127, device=p.device, dtype=torch.uint8)
+        scores = torch.randn(step.tokens, INDEX, generator=gen).to(p.device)
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph, stream=p.stream):
+            actual = select(q, qs, scores, cache, step)
+        for turn in range(2):
+            if turn:
+                lengths = [width * PAGE - (i * 17) % PAGE for i in range(count)]
+                updated = decode_step(p.device, lengths, table.flip(0))
+                for dst, source in zip(step[:6], updated[:6], strict=True):
+                    dst.copy_(source)
+                keys = torch.randn(cache.keys.shape, generator=gen).to(FP8)
+                cache.keys.copy_(keys.view(torch.uint8))
+            meta = _index_metadata(None, step.lengths, decode=True)
+            expected = select(q, qs, scores, cache, step._replace(metadata=meta))
+            graph.replay()
+            p.check()
+            validate_golden({"index_batch": actual}, {"index_batch": expected}, atol=0, rtol=0)
 
 
 def _prefill_pack_check(device):
@@ -349,6 +399,7 @@ def _run(p):
     _index_projection_check(layer)
     _absorb_check(layer)
     _index_check(p)
+    _index_batch_check(p)
     _prefill_pack_check(p.device)
     _prefill_check(layer)
     _decode_sfa_check(layer)

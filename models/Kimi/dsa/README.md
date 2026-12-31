@@ -36,7 +36,12 @@ The indexer maintains separate key and scale pages.
   normalized keys fill the remaining rows before joint rotation
   and MX quantization.
   The Indexer uses eight queries per request in BSND layout with
-  per-request KV lengths and a paged key cache. Prefill keeps TND.
+  per-request KV lengths and a paged key cache. For 28 or more
+  requests with at least 512 columns in the page table, Decode
+  selects the first 16 requests and the remainder separately.
+  Each call sees the complete visible history for its requests.
+  Concatenation restores request order without merging TopK lists.
+  Prefill keeps TND.
   A second CCE kernel normalizes the latent KV in FP32 and quantizes
   each group of 128 channels directly to E4M3. The descale is
   the larger of the absolute maximum and 1e-4, divided by 448. It stores
@@ -70,8 +75,11 @@ The indexer maintains separate key and scale pages.
   existing CPU block table for a persistent batch. Page zero is
   reserved. Live Verify destinations must not overlap. The caller
   controls speculative positions by supplying the updated lengths.
-  Prepare metadata outside the layer for every new batch. A shorter
-  block table can reuse a larger resident allocation. All three cache
+  Prepare metadata outside the layer for every new batch. The
+  grouping depends on the captured batch size and table width.
+  For grouped Decode, the metadata tensor stacks both schedules.
+  Update it together with the live lengths and page table on replay.
+  A shorter block table can reuse a larger resident allocation. All three cache
   tensors must still cover the same physical pages.
 * Load the same CP head partition on both ranks, including its local
   gate and output projection. The pair folds the other TP streams
@@ -133,6 +141,9 @@ Both replays must exactly match eager outputs after clearing the cache.
 Decode Indexer projections match the separate BF16 transforms byte for
 byte at 1, 16 and 32 requests. Two unequal contexts check selection
 with 2048 positive-scoring positions at different offsets.
+At the request and table-width thresholds, graph replay compares
+ordered IDs against a single Indexer call. It covers tied keys,
+unequal lengths, changed page mappings and a partial request group.
 Decode projections and Q-A normalization are compared with Torch
 at 8, 136 and 256 tokens.
 Two 32-request cases exercise reversed physical pages, zero groups,
