@@ -51,6 +51,7 @@ the table below lists common entry points, not an exhaustive skill catalog.
 | Performance measurement or tuning | [Benchmarking rules](rules/benchmarking.md) and [performance guide](../docs/debug-and-tune/performance-tuning.md); use [perf](skills/perf/SKILL.md) to run a case and collect a chip swimlane or raw timing, or the matching tuning skill |
 | Resource-constrained ideal schedule estimates | [Ideal schedule performance](skills/perf-ideal-schedule/SKILL.md) for level-1 capture, finite-core task scheduling, and model-bound verification |
 | Cube tile tuning | [Cube tile tuning skill](skills/cube-tile-tuning/SKILL.md) |
+| Ascend chip capabilities, memory limits, or data paths | [NPU architecture lookup](skills/npu-arch/SKILL.md) |
 | In-core profiling | [In-core profiling skill](skills/incore-profiling/SKILL.md) |
 | Hardware utilization analysis | [Hardware utilization skill](skills/hw-util/SKILL.md) |
 | Precision debugging | [Precision guide](../docs/debug-and-tune/precision-tuning.md); use [precision bisect](skills/bisect-precision/SKILL.md) for a reproducible revision regression |
