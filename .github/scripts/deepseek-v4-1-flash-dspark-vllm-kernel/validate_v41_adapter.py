@@ -340,32 +340,47 @@ def _check_drive_errors(rank, group):
     def reject(*args):
         raise ValueError("invalid request")
 
-    engine = SimpleNamespace(add_request=reject)
+    engine = SimpleNamespace(add_request=reject, dp_group=group, external_launcher_dp=True)
     with pytest.raises(RuntimeError, match="rank 0.*invalid request"):
         _drive(engine, rank == 0, [1, 2, 3], None, "9", group)
 
     steps = [[SimpleNamespace(request_id="wrong")] if rank == 0 else [], []]
     engine.add_request = lambda *args: None
-    engine.has_unfinished_requests = lambda: bool(steps)
-    engine.step = lambda: steps.pop(0)
+    engine.get_num_unfinished_requests = lambda: len(steps) if rank == 0 else 0
+
+    def step():
+        assert engine.should_execute_dummy_batch == (rank != 0)
+        engine.should_execute_dummy_batch = False
+        return steps.pop(0)
+
+    engine.should_execute_dummy_batch = False
+    engine.step = step
     with pytest.raises(RuntimeError, match="rank 0.*Unexpected DP"):
         _drive(engine, rank == 0, [1, 2, 3], None, "9", group)
     assert not steps
 
     # Fail the second poll on the peer. Neither rank may enter the second step.
     poll = ValueError("poll failure") if rank == 1 else True
-    engine.has_unfinished_requests = Mock(side_effect=[True, poll, False])
+    engine.get_num_unfinished_requests = Mock(side_effect=[True, poll, False])
     engine.step = Mock(return_value=[])
     with pytest.raises(RuntimeError, match="rank 1.*ValueError: poll failure"):
         _drive(engine, rank == 0, [1, 2, 3], None, "9", group)
     engine.step.assert_called_once_with()
 
-    # Fail the second step on the owner. Neither rank may poll a third time.
-    engine.has_unfinished_requests = Mock(side_effect=[True, True, False])
+    # The peer can read its local count, but neither rank may launch a third step.
+    engine.get_num_unfinished_requests = Mock(side_effect=[True, True, False])
     engine.step = Mock(side_effect=[[], ValueError("step failure") if rank == 0 else []])
     with pytest.raises(RuntimeError, match="rank 0.*ValueError: step failure"):
         _drive(engine, rank == 0, [1, 2, 3], None, "9", group)
-    assert engine.has_unfinished_requests.call_count == 2
+    assert engine.get_num_unfinished_requests.call_count == (2 if rank == 0 else 3)
+    assert engine.step.call_count == 2
+
+    # A simultaneous poll failure must not obscure the previous step failure.
+    engine.get_num_unfinished_requests = Mock(side_effect=[True, ValueError("secondary poll")])
+    engine.step = Mock(side_effect=[ValueError("first failure") if rank == 1 else []])
+    with pytest.raises(RuntimeError, match="rank 1.*ValueError: first failure"):
+        _drive(engine, rank == 0, [1, 2, 3], None, "9", group)
+    engine.step.assert_called_once_with()
 
 
 def _gloo_rank(rank, rendezvous):
@@ -631,14 +646,18 @@ def test_cumulative_delivery_marks_all_tokens_in_a_step(monkeypatch):
     steps = [[], [result([1])], [result([1, 2, 3])], [result([1, 2, 3, 4], "length")]]
     requests = []
     engine = SimpleNamespace(
-        add_request=lambda *args: requests.append(args), has_unfinished_requests=lambda: bool(steps),
+        add_request=lambda *args: requests.append(args), get_num_unfinished_requests=lambda: len(steps),
+        dp_group=None, external_launcher_dp=True,
         step=lambda: steps.pop(0),
     )
+    votes = []
+    monkeypatch.setattr(smoke_v41.dist, "all_reduce", lambda vote, **kw: votes.append(vote.item()))
     clock = iter([10, 11, 14, 15, 19, 20])
     monkeypatch.setattr(smoke_v41, "perf_counter", lambda: next(clock))
     assert smoke_v41._drive(engine, True, [2, 3, 4], None, "9", None) == (
         [1, 2, 3, 4], [4, 5, 5, 9], "length", 10, 10,
     )
+    assert votes == [1, 1, 1, 1, 0]
     assert requests == [("9", {"prompt_token_ids": [2, 3, 4]}, None)]
 
 
