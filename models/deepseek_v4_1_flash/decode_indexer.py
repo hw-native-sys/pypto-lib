@@ -16,7 +16,7 @@ from config import FLASH, INDEX_CACHE_GROUP, T_DYN
 from lightning_indexer import (
     CANDIDATE_BLOCK_SIZE, CANDIDATE_TOPK_BLOCKS, INDEX_DIM, INDEX_H, LI_INCLUDES, deep_select,
     golden_index_query_and_weights, golden_index_weighted_sum, golden_select, golden_select_candidate_block_pool,
-    indexer_source, publish_index_rows,
+    indexer_source,
 )
 from quant import dequantize_mxfp4_cache
 
@@ -146,28 +146,6 @@ def _select_request_pages(
     table_width: pl.Scalar[pl.INDEX],
 ) -> pl.Tensor:
     ...
-
-
-@pl.jit.inline(auto_scope=False)
-def index_k_publish(
-    input: pl.Tensor,
-    weight: pl.Tensor,
-    angles: pl.Tensor,
-    positions: pl.Tensor,
-    slots: pl.Tensor,
-    key_cache: pl.Tensor,
-    num_tokens: pl.Scalar[pl.INT32],
-    page_rows: pl.Scalar[pl.INDEX],
-    index_scales: pl.Tensor,
-    pair_start: pl.constexpr,
-):
-    """Index-K RMSNorm, BF16 RoPE, group-32 UE8M0 quantization, and page-owned cache publication."""
-    # Page ownership keeps payload and adjacent scale writes on the same AIV.
-    workers = pl.max(1, pl.min(pl.tensor.dim(input, 0), pl.system.available_aiv_count()))
-    with pl.spmd(workers, name_hint="index_k_publish"):
-        publish_index_rows(
-            input, weight, angles, angles, slots, positions, index_scales, key_cache, num_tokens, page_rows, pair_start,
-        )
 
 
 @pl.jit.inline(auto_scope=False)

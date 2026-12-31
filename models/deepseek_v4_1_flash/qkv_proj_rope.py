@@ -3874,6 +3874,44 @@ def _qkv_proj(
     ...
 
 
+INDEXED_QKV_SOURCE = materialize_kernel_source(
+    '#define QKV_INDEXED\n#include "qkv.cpp"\n', QKV_PROJ_SOURCE, KERNELS / "index_query.hpp",
+)
+
+
+@pl.jit.extern(core_type="mixed", aic_source=INDEXED_QKV_SOURCE, aiv_source=INDEXED_QKV_SOURCE,
+               dual_aiv_dispatch=True, include_dirs=INCLUDES)
+def _indexed_qkv_proj(
+    x: pl.Tensor, scales: pl.Tensor, weights: pl.Tensor, kv_norm: pl.Tensor,
+    angles: pl.Tensor, rows: pl.Tensor, native_slots: pl.Tensor,
+    window_cache: pl.InOut[pl.Tensor],
+    qkv: pl.Out[pl.Tensor], qa: pl.Out[pl.Tensor], qa_scales: pl.Out[pl.Tensor], query: pl.Out[pl.Tensor],
+    index_query: pl.Out[pl.Tensor], index_scales: pl.Out[pl.Tensor], num_tokens: pl.Scalar[pl.INT32],
+) -> None:
+    ...
+
+
+@pl.jit.inline(auto_scope=False)
+def indexed_qkv_proj(
+    payload: pl.Tensor, native_scales: pl.Tensor, kv_norm: pl.Tensor,
+    wqkv: pl.Tensor, rope_table: pl.Tensor, positions: pl.Tensor, slots: pl.Tensor,
+    window_cache: pl.InOut[pl.Tensor], rows: pl.Scalar[pl.INDEX], query: pl.Out[pl.Tensor],
+    index_query: pl.Out[pl.Tensor], index_scales: pl.Out[pl.Tensor], num_tokens: pl.Scalar[pl.INT32],
+):
+    """Publish MLA queries, the window cache, and packed Index-Q in one mixed task."""
+    clusters = pl.system.available_cluster_count()
+    workers = pl.min(NATIVE_CORES, pl.min(clusters, pl.max(1, pl.system.available_aiv_count() // 2)))
+    qkv = pl.create_tensor([rows, QKV_WIDTH], dtype=pl.BF16)
+    qa = pl.create_tensor([rows, Q_LORA], dtype=pl.FP8E4M3FN)
+    qa_scales = pl.create_tensor([rows, Q_LORA // 64], dtype=pl.INT16)
+    with pl.spmd(workers, sync_start=True, name_hint="indexed_qkv_proj"):
+        _indexed_qkv_proj(
+            payload, native_scales, wqkv, kv_norm, rope_table, positions, slots,
+            window_cache, qkv, qa, qa_scales, query, index_query, index_scales, num_tokens,
+        )
+    return query, index_query, index_scales
+
+
 @pl.jit.inline(auto_scope=False)
 def qkv_proj(
     payload: pl.Tensor, native_scales: pl.Tensor, kv_norm: pl.Tensor,

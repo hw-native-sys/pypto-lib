@@ -24,17 +24,17 @@ from config import (
     WINDOW_CACHE_BYTES, COMPRESSED_CACHE_BYTES,
 )
 from compressor import (
-    C2A_PROJ_K_TILE, C2A_PROJ_M_TILE, PROJ_NARROW_N, STATE_WIDTH, c2a_compressor_project, c2a_compressor_publish,
+    C2A_PROJ_K_TILE, C2A_PROJ_M_TILE, PROJ_NARROW_N, STATE_WIDTH, c2a_compressor_project, c2a_index_key,
 )
 from hc import (
     build_decode_attention_hc_specs, decode_attention_fixture_inputs, golden_decode_attention_hc, mega_mhc,
 )
 from qkv_proj_rope import (
     DECODE_ROPE_ROWS_DYN, INDEX_QUERY_WIDTH, NATIVE_INDEXED_WEIGHT_BYTES,
-    decode_qkv_fixture_names, prepare_decode_qkv_specs, qkv_proj,
+    decode_qkv_fixture_names, prepare_decode_qkv_specs, indexed_qkv_proj,
 )
-from decode_indexer import index_k_publish, prepare_dense_decode, score_dense_native
-from lightning_indexer import index_projection, index_q_postprocess
+from decode_indexer import prepare_dense_decode, score_dense_native
+from lightning_indexer import index_projection
 from flashmla import decode_mla
 from o_proj import o_proj
 
@@ -113,15 +113,9 @@ def decode_c2a_full(
     index_query_scale = pl.create_tensor([2 * tokens * INDEX_H, 2], dtype=pl.FP8E8M0)
     index_weights = pl.create_tensor([tokens, INDEX_H], dtype=pl.BF16)
     projected_query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM + INDEX_QUERY_WIDTH], dtype=pl.BF16)
-    qkv_proj(
+    indexed_qkv_proj(
         payload, scales, kv_norm_weight, wqkv, qkv_rope_table, qkv_positions,
-        window_slots, window_cache, tokens, projected_query, None, 0,
-        query_width=LOCAL_H * HEAD_DIM + INDEX_QUERY_WIDTH,
-    )
-    index_q_b = pl.slice(projected_query, [tokens, INDEX_H * INDEX_DIM], [0, LOCAL_H * HEAD_DIM])
-    index_q_postprocess(
-        index_q_b, qkv_rope_table, qkv_rope_table, index_query, index_query_scale,
-        num_tokens, LOCAL_H * HEAD_DIM + INDEX_QUERY_WIDTH, qkv_positions,
+        window_slots, window_cache, tokens, projected_query, index_query, index_query_scale, num_tokens,
     )
     index_projection(x_norm, index_weights_proj, index_weights, num_tokens)
 
@@ -132,26 +126,14 @@ def decode_c2a_full(
         m_tile=C2A_PROJ_M_TILE, n_tile=PROJ_NARROW_N, k_tile=C2A_PROJ_K_TILE,
         m_group=1, weight_cache=pl.CachePolicy.NOT_ALLOC_KEEP,
     )
-    latent = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    c2a_compressor_publish(
-        compressor_kv, compressor_score, query_start_loc, position_ids, token_to_req_indices,
-        state_block_table, state_cache, compressor_norm_weight, latent, num_tokens,
-        qkv_rope_table, qkv_rope_table, compressed_slots, compressed_cache,
-        rope_positions=position_ids, rope_position_offset=-1,
-        planned_requests=pl.tensor.dim(query_start_loc, 0) - 1,
-    )
-
-    projected_key_storage = pl.create_tensor([tokens, INDEX_DIM], dtype=pl.BF16)
-    projected_key = projected_key_storage[:max_token, :]
-    index_projection(latent, index_wk, projected_key, num_tokens)
     # Share the flat cache view between publication and scoring.
     page_rows = pl.tensor.dim(index_cache, 1)
     cache_bytes = pl.tensor.dim(index_cache, 0) * page_rows * pl.tensor.dim(index_cache, 3)
     index_cache_view = pl.reshape(index_cache, [cache_bytes])
-    index_k_publish(
-        projected_key, index_norm_weight, qkv_rope_table, position_ids,
-        compressed_slots, index_cache_view, num_tokens, page_rows,
-        index_scales=index_scales, pair_start=1,
+    c2a_index_key(
+        compressor_kv, compressor_norm_weight, index_wk, index_norm_weight, qkv_rope_table, position_ids,
+        compressed_slots, compressor_score, token_to_req_indices, query_start_loc, state_block_table,
+        state_cache, compressed_cache, index_cache_view, index_scales, num_tokens,
     )
     score_table_view = pl.reshape(
         index_block_table, [pl.tensor.dim(index_block_table, 0) * pl.tensor.dim(index_block_table, 1)],
