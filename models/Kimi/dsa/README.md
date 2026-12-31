@@ -42,12 +42,18 @@ The indexer maintains separate key and scale pages.
   into disjoint ranges. They write into the same eight score rows.
   A Vector barrier orders the score writes before TopK in the same
   launch. All Vector cores participate, including those with no pages.
-  Both paths apply ReLU before weighting and read each complete
-  causal prefix in logical page order. TopK prefetches the next
-  14,336 scores while processing the current chunk. It keeps the
-  previous 2,048 winners first and admits new scores only above the
-  previous cutoff. Earlier keys thus win ties at that cutoff.
-  The result contains ordered logical IDs.
+  Each Vector core reduces four query rows together, applying
+  ReLU before weighting and accumulating the 32 heads in order.
+  Both paths read the causal prefix in logical page order.
+  TopK prefetches the next 14,336 scores while processing the
+  current chunk. It keeps the previous 2,048 winners first and
+  admits new scores only above the previous cutoff.
+  Earlier keys win ties at that cutoff.
+  TopK can collect candidates from up to four consecutive chunks
+  before the next selection. It selects earlier when the next
+  chunk would overflow the buffer. A dense chunk can use its
+  original positions directly. The result contains ordered
+  logical IDs.
   Other batches, narrower tables and devices with too few available
   cores use the CANN operator. For 28 or more requests with at least
   512 columns, that fallback selects 16 requests and then the rest.
@@ -165,6 +171,8 @@ after changing two live lengths to 8 and 2049. Another replay shortens
 every request to one page, leaving the second Cube in each pair idle.
 Two further replays use rising and falling score levels to check the
 cases where every new score clears the cutoff and where none do.
+Two mixed cases force an early selection before buffer overflow
+and exercise 16-bit positions across four chunks.
 Decode projections and Q-A normalization are compared with Torch
 at 8, 136 and 256 tokens.
 Two 32-request cases exercise reversed physical pages, zero groups,

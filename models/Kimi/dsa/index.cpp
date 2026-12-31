@@ -24,97 +24,198 @@ using KimiIndex = QLIV2Common::QLIV2Type<fp8_e4m3fn_t, fp8_e4m3fn_t, float, uint
 static_assert(CVRATIO == 2 && KimiIndex::isMxFp8);
 
 namespace vector1 {
-// A5 requires ReLU in the vector path. Use two pairs of queries per AIV.
+// One AIV owns four queries. Each head contributes to two 64-key vectors.
+// Interleave the independent queries while keeping head order within each sum.
+__simd_vf__ void KimiReduceFour(__ubuf__ uint16_t *out, __ubuf__ float *qk, __ubuf__ float *weights,
+                                uint32_t pitch, uint32_t plane, uint32_t queryStride, uint32_t weightStride) {
+    constexpr uint32_t row = UB_BANK_DEPTH_STRIDE / sizeof(float);
+    static_assert(row >= 64);
+    auto active = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
+    Reg::RegTensor<float> sum[8], x[8], w[4], gain[4];
+#pragma unroll 4
+    for (uint16_t r = 0; r < 4; ++r) {
+        Reg::Duplicate(sum[r * 2], 0.0f);
+        Reg::Duplicate(sum[r * 2 + 1], 0.0f);
+        Reg::LoadAlign<float>(w[r], weights + r * weightStride);
+    }
+#pragma unroll 1
+    for (uint16_t head = 0; head < 32; ++head) {
+#pragma unroll 4
+        for (uint16_t r = 0; r < 4; ++r) {
+            auto base = qk + r * queryStride + head * row;
+            Reg::LoadAlign<float>(x[r * 2], base);
+            Reg::LoadAlign<float>(x[r * 2 + 1], base + plane);
+            liV2Vector1::BroadcastLane(gain[r], w[r], head);
+        }
+#pragma unroll 8
+        for (uint16_t lane = 0; lane < 8; ++lane) {
+            Reg::Relu(x[lane], x[lane], active);
+            Reg::MulAddDst(sum[lane], x[lane], gain[lane / 2], active);
+        }
+    }
+    constexpr static Reg::CastTrait odd = {
+        Reg::RegLayout::ONE, Reg::SatMode::NO_SAT, Reg::MaskMergeMode::ZEROING, RoundMode::CAST_ROUND};
+    constexpr static Reg::CastTrait even = {
+        Reg::RegLayout::ZERO, Reg::SatMode::NO_SAT, Reg::MaskMergeMode::MERGING, RoundMode::CAST_ROUND};
+    auto full = Reg::CreateMask<bfloat16_t, Reg::MaskPattern::ALL>();
+    liV2Vector1::FloatSortConstCtx<bfloat16_t> ctx;
+    liV2Vector1::InitFloatSortConstCtx(ctx, full);
+    Reg::RegTensor<bfloat16_t> bf[4];
+    Reg::RegTensor<uint16_t> key[4];
+#pragma unroll 4
+    for (uint16_t r = 0; r < 4; ++r) {
+        Reg::DeInterleave(sum[2 * r], sum[2 * r + 1], sum[2 * r], sum[2 * r + 1]);
+        Reg::Cast<bfloat16_t, float, odd>(bf[r], sum[2 * r + 1], active);
+        Reg::Cast<bfloat16_t, float, even>(bf[r], sum[2 * r], active);
+    }
+#pragma unroll 2
+    for (uint16_t r = 0; r < 4; r += 2) {
+        liV2Vector1::FloatX2ToSortableKey<bfloat16_t>(key[r], key[r + 1], bf[r], bf[r + 1], ctx, full);
+        Reg::StoreAlign<uint16_t, Reg::StoreDist::DIST_NORM>(out + r * pitch, key[r], full);
+        Reg::StoreAlign<uint16_t, Reg::StoreDist::DIST_NORM>(out + (r + 1) * pitch, key[r + 1], full);
+    }
+}
+
 template <>
 __aicore__ inline void BatchMulWeightAndReduceSumMX<float, uint16_t, float>(
     const LocalTensor<uint16_t> &out, uint32_t outStride, const LocalTensor<float> &qk,
     uint32_t vlStride, uint32_t qkStride, const LocalTensor<float> &weights,
-    uint32_t wStride, const LocalTensor<float> &temp, const int gSize, const int) {
-    MulWeightAndReduceSumMX2(out, outStride, qk, vlStride, qkStride, weights, wStride, temp, gSize);
-    MulWeightAndReduceSumMX2(out[2 * outStride], outStride, qk[2 * qkStride], vlStride, qkStride,
-                             weights[2 * wStride], wStride, temp[2 * wStride], gSize);
+    uint32_t wStride, const LocalTensor<float> &, const int, const int) {
+    KimiReduceFour(reinterpret_cast<__ubuf__ uint16_t *>(out.GetPhyAddr()),
+                   reinterpret_cast<__ubuf__ float *>(qk.GetPhyAddr()),
+                   reinterpret_cast<__ubuf__ float *>(weights.GetPhyAddr()),
+                   outStride, vlStride, qkStride, wStride);
 }
 } // namespace vector1
 
 namespace QLIV2Kernel {
-__simd_vf__ void GatherCandidates(__ubuf__ uint16_t *dst, __ubuf__ uint16_t *src,
-                                  __ubuf__ uint16_t *positions, uint32_t valid, uint16_t repeats) {
+constexpr uint32_t Keep = 2048;
+constexpr uint32_t Chunk = TRUNK_LEN_14K;
+constexpr uint32_t Window = Chunk + Keep;
+constexpr uint32_t MergeSpan = 4;
+static_assert(Window == 16384 && Keep + MergeSpan * Chunk <= 65536);
+
+// Append the filtered scores with their 16-bit positions relative to the first chunk in the group.
+__simd_vf__ void AppendCandidates(__ubuf__ uint16_t *dst, __ubuf__ uint16_t *indices,
+                                __ubuf__ uint16_t *src, __ubuf__ uint16_t *positions,
+                                uint32_t valid, uint16_t repeats, uint16_t base) {
     auto all = Reg::CreateMask<uint16_t, Reg::MaskPattern::ALL>();
     Reg::RegTensor<uint16_t> ids, values, zero;
     Reg::Duplicate(zero, uint16_t{0});
     for (uint16_t i = 0; i < repeats; ++i) {
         auto active = Reg::UpdateMask<uint16_t>(valid);
         Reg::LoadAlign<uint16_t, Reg::LoadDist::DIST_NORM>(ids, positions + i * 128);
-        // Explicitly zero masked indices, including every lane of a fully padded vector.
         Reg::Select(ids, ids, zero, active);
         Reg::Gather(values, src, ids, all);
         Reg::Select(values, values, zero, active);
+        Reg::Adds(ids, ids, base, all);
         Reg::StoreAlign<uint16_t, Reg::StoreDist::DIST_NORM>(dst + i * 128, values, all);
+        Reg::StoreAlign<uint16_t, Reg::StoreDist::DIST_NORM>(indices + i * 128, ids, all);
     }
 }
 
-constexpr uint32_t Keep = 2048;
-constexpr uint32_t Chunk = TRUNK_LEN_14K;
-constexpr uint32_t Window = Chunk + Keep;
-static_assert(Window == 16384);
+// Group bases count chunks. Used positions include padding to the next 256 entries.
+// Index history alternates on each selection, independently of the DMA buffer.
+struct CandidateGroup {
+    uint32_t begin = 0;
+    uint32_t used = 0;
+    uint32_t parity = 0;
+};
 
-// Positions below Keep refer to the previous winners. The rest index the new chunk.
-__aicore__ inline void MergeChunk(LocalTensor<uint16_t> input, LocalTensor<uint16_t> output,
+// The compacted winners occupy the first Keep entries of the third QK quarter.
+__aicore__ inline void MergeChunk(LocalTensor<uint16_t> input, LocalTensor<uint16_t> winners,
                                   LocalTensor<uint16_t> qk, LocalTensor<uint32_t> ids,
-                                  LocalTensor<uint32_t> scratch, uint32_t count, uint32_t j, bool last) {
-    // The 128 KiB QK buffer is idle after the last page. Its first quarter holds a score window.
+                                  LocalTensor<uint32_t> scratch, uint32_t count, uint32_t j, bool last,
+                                  CandidateGroup &group) {
     auto positions = qk[Window];
     auto compact = qk[2 * Window];
-    auto remapped = qk[3 * Window];
-    // Match the arch35 B16 TopK workspace, including its 64-word threshold slot.
+    // The last quarter holds one chunk of positions and the remapped TopK indices.
+    auto incoming = qk[3 * Window];
+    auto remapped = incoming[Chunk];
     LocalTensor<uint32_t> history[2] = {ids, scratch};
     auto histogram = scratch[Keep];
     auto high = histogram[256];
     auto low = high[256];
     auto kth = low[256];
     auto chosen = kth[64].ReinterpretCast<uint16_t>();
+    uint32_t valid = 0;
+    // Earlier ties win. A completed cutoff can only stay the same or rise as keys arrive.
     if (j == 1) {
         CreateVecIndex(positions.ReinterpretCast<int16_t>(), int16_t{0}, Keep);
     } else {
-        // The old winners precede the new scores. A tie at the previous cutoff cannot displace one.
         topkb16gather::FindIdxGTOutputVFImpl(
-            reinterpret_cast<__ubuf__ uint16_t *>(positions[Keep].GetPhyAddr()),
+            reinterpret_cast<__ubuf__ uint16_t *>(incoming.GetPhyAddr()),
             reinterpret_cast<__ubuf__ uint16_t *>(input[Keep].GetPhyAddr()), Keep,
             reinterpret_cast<__ubuf__ uint32_t *>(kth.GetPhyAddr()), (count - Keep) / 128);
-        uint32_t valid = GetSpr<SpecialPurposeReg::AR>() / sizeof(uint16_t);
-        uint32_t aligned = QLIV2Common::Align(valid, 256U);
-        DataCopy(compact, input, Keep);
-        PipeBarrier<PIPE_V>();
-        if (aligned) {
-            GatherCandidates(reinterpret_cast<__ubuf__ uint16_t *>(compact[Keep].GetPhyAddr()),
-                             reinterpret_cast<__ubuf__ uint16_t *>(input.GetPhyAddr()),
-                             reinterpret_cast<__ubuf__ uint16_t *>(positions[Keep].GetPhyAddr()),
-                             valid, aligned / 128);
+        valid = GetSpr<SpecialPurposeReg::AR>() / sizeof(uint16_t);
+    }
+    const uint32_t aligned = QLIV2Common::Align(valid, 256U);
+    // Scores retained using the old cutoff remain a safe superset after a flush.
+    const bool overflow = group.used + aligned > Chunk;
+    // On overflow run one extra pass over the old group before admitting this chunk.
+    for (uint32_t pass = overflow ? 0 : 1; pass < 2; ++pass) {
+        const bool final = last && pass == 1;
+        auto values = compact;
+        bool direct = j == 1;
+        if (j == 1) {
+            values = input;
+        } else if (pass == 1) {
+            if (!group.used) {
+                group.begin = j - 1;
+            }
+            // Keep the original window when compaction saves no aligned blocks.
+            direct = !group.used && Keep + aligned == count;
+            if (direct) {
+                DataCopy(input, compact, Keep);
+                values = input;
+            } else {
+                if (aligned) {
+                    uint32_t offset = Keep + group.used;
+                    AppendCandidates(
+                        reinterpret_cast<__ubuf__ uint16_t *>(compact[offset].GetPhyAddr()),
+                        reinterpret_cast<__ubuf__ uint16_t *>(positions[offset].GetPhyAddr()),
+                        reinterpret_cast<__ubuf__ uint16_t *>(input.GetPhyAddr()),
+                        reinterpret_cast<__ubuf__ uint16_t *>(incoming.GetPhyAddr()),
+                        valid, aligned / 128, (j - 1 - group.begin) * Chunk);
+                    group.used += aligned;
+                }
+                if (!group.used || (!final && j - group.begin < MergeSpan && group.used < Chunk)) {
+                    continue;
+                }
+            }
         }
-        count = Keep + aligned;
-        input = compact;
+        uint32_t length = direct ? count : Keep + group.used;
+        PipeBarrier<PIPE_V>();
+        if (final) {
+            topkb16gather::QLiV2TopKVF<false>(chosen, winners, values, histogram, high, low, kth, Keep, length);
+        } else {
+            topkb16gather::QLiV2TopKVF<true>(chosen, winners, values, histogram, high, low, kth, Keep, length);
+        }
+        PipeBarrier<PIPE_V>();
+        group.parity ^= 1;
+        if (j == 1) {
+            Cast(history[1], chosen, RoundMode::CAST_NONE, Keep);
+        } else {
+            auto picks = chosen;
+            if (!direct) {
+                topkb16gather::FindValueOutputVFImpl(
+                    reinterpret_cast<__ubuf__ uint16_t *>(remapped.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ uint16_t *>(positions.GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ uint16_t *>(chosen.GetPhyAddr()), Keep / 128);
+                PipeBarrier<PIPE_V>();
+                picks = remapped;
+            }
+            topkb16gather::QLiV2TopKGatherVF(history[group.parity], winners, values, picks,
+                                             history[group.parity ^ 1], Keep, group.begin * Chunk - Keep, length);
+        }
+        group.used = 0;
+        if (!final) {
+            PipeBarrier<PIPE_V>();
+            DataCopy(compact, winners, Keep);
+        }
         PipeBarrier<PIPE_V>();
     }
-    if (last) {
-        topkb16gather::QLiV2TopKVF<false>(chosen, output, input, histogram, high, low, kth, Keep, count);
-    } else {
-        topkb16gather::QLiV2TopKVF<true>(chosen, output, input, histogram, high, low, kth, Keep, count);
-    }
-    PipeBarrier<PIPE_V>();
-    if (j == 1) {
-        Cast(history[1], chosen, RoundMode::CAST_NONE, Keep);
-    } else {
-        // Restore each compacted position before resolving the logical ID in the full key sequence.
-        topkb16gather::FindValueOutputVFImpl(
-            reinterpret_cast<__ubuf__ uint16_t *>(remapped.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ uint16_t *>(positions.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ uint16_t *>(chosen.GetPhyAddr()), Keep / 128);
-        PipeBarrier<PIPE_V>();
-        topkb16gather::QLiV2TopKGatherVF(history[j % 2], output, input, remapped,
-                                         history[(j + 1) % 2], Keep, (j - 1) * Chunk - Keep, count);
-    }
-    if (last && j % 2) {
-        PipeBarrier<PIPE_V>();
+    if (last && group.parity) {
         DataCopy(ids, history[1], Keep);
     }
 }
@@ -143,9 +244,9 @@ __aicore__ inline void QLIV2Vector<KimiIndex>::ProcessTopK(const QLIV2Common::Ru
         } else {
             const uint64_t base = static_cast<uint64_t>(row) * constInfo_.kSeqSize;
             const uint32_t chunks = (visible + Chunk - 1) / Chunk;
+            CandidateGroup group{};
             uint32_t count = 0;
-            // Prefetch chunk j into the suffix as the SDK writes survivors from j-1
-            // into the prefix. Retain 14K chunk boundaries and the SDK tie order.
+            // Prefetch the next chunk into the suffix of the other score buffer.
             for (uint32_t j = 0; j <= chunks; ++j) {
                 auto input = slots[(j + 1) % 2];
                 auto output = slots[j % 2];
@@ -170,7 +271,8 @@ __aicore__ inline void QLIV2Vector<KimiIndex>::ProcessTopK(const QLIV2Common::Ru
                     SetFlag<HardEvent::MTE2_V>(TOPK_MTE2_V_EVENT);
                 }
                 if (j > 0) {
-                    MergeChunk(input, output, slots[1], indicesOutLocal_, topkSharedTmpLocal_, count, j, j == chunks);
+                    MergeChunk(input, scoreOutLocal_, slots[1], indicesOutLocal_, topkSharedTmpLocal_,
+                               count, j, j == chunks, group);
                     if (j + 1 < chunks) {
                         SetFlag<HardEvent::V_MTE2>(V_MTE2_EVENT2);
                     }

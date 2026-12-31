@@ -177,12 +177,18 @@ def _index_batch_check(layer):
             for dst, source in zip(step[:6], updated[:6], strict=True):
                 dst.copy_(source)
             q.fill_(code)
-            values = (1 + torch.arange(width) // 112).float().to(FP8).view(torch.uint8)
+            page = torch.arange(width)
+            chunk = page // 112
+            # Three quarters of each chunk clear the cutoff. Two chunks overflow the pending buffer.
+            dense = (chunk + 1) * (page % 4 != 0)
+            # Eight pages per chunk pass. The fourth chunk needs a relative position above 32767.
+            sparse = (chunk + 1) * (page % 112 < 8)
             levels = torch.zeros(len(cache.keys), dtype=torch.uint8)
-            levels[table[0, :-2].long()] = values[:-2]
-            levels[width + 1:] = values[-2:].repeat(count)
-            cache.keys.copy_(levels[:, None, None, None].expand(cache.keys.shape).contiguous())
-            for sign in (1., -1.):
+            for pattern, sign in ((chunk + 1, 1.), (chunk + 1, -1.), (dense, 1.), (sparse, 1.)):
+                values = pattern.float().to(FP8).view(torch.uint8)
+                levels[table[0, :-2].long()] = values[:-2]
+                levels[width + 1:] = values[-2:].repeat(count)
+                cache.keys.copy_(levels[:, None, None, None].expand(cache.keys.shape).contiguous())
                 scores.fill_(sign)
                 expected = select(q, qs, scores, cache, step, scaled=True)
                 graph.replay()
