@@ -1854,12 +1854,11 @@ def prefill_c1a_compressor_lowlat(
                     pos = pl.read(positions, [start + i])
                     c = pl.tile.gather_row(c, cos, [i, 0], [pos, 0], [1, 32])
                     s = pl.tile.gather_row(s, sin, [i, 0], [pos, 0], [1, 32])
+                # Keep automatic pipe synchronization across the in-place vector calls and stores.
                 norm = _c1a_publish_normalize(values, gain, live)
                 pl.store(
                     pl.set_validshape(pl.reshape(norm, [8, HEAD_DIM]), live, HEAD_DIM), [start, 0], latent
                 )
-                pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
-                pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
                 rotated = _c1a_publish_rotate(norm, pl.reshape(c, [512]), pl.reshape(s, [512]), live)
                 data, factors = _c1a_publish_quantize(rotated, live)
                 pl.store(pl.set_validshape(pl.reshape(data, [8, 512]), live, 256), [start, 0], packed)

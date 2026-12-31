@@ -90,7 +90,7 @@ HC_SCRATCH = max((HC_TILE + 63) // 64 * 64 * 8 * (MIX_HC + 2), HC_TILE * 8 * BIN
 
 KERNELS = Path(__file__).resolve().parent / "kernels"
 _HC_GATE = materialize_kernel_source(
-    f'#define MEGA_MHC_GATE\n#define MHC_FIXED_ROWS {HC_TILE}\n#include "mhc.cpp"\n',
+    '#define MEGA_MHC_GATE\n#include "mhc.cpp"\n',
     FLASH_KERNELS_DIR / "mhc.cpp",
     FLASH_KERNELS_DIR / "mega_gate.cpp",
 )
@@ -402,7 +402,7 @@ def prefill_moe_compute(
 
 @pl.jit.inline(auto_scope=False)
 def _gather(
-    payload: pl.Tensor,
+    normalized: pl.Tensor,
     ids: pl.Tensor,
     coeff: pl.Tensor,
     x: pld.DistributedTensor,
@@ -419,64 +419,50 @@ def _gather(
         for peer in pl.range(TP_SIZE):
             pld.system.wait(arrived, [peer, 0], 2 * (epoch - 1), cmp=pld.WaitCmp.Ge)
 
-    rows = pl.reshape(payload[: T_LOCAL * D], [T_LOCAL, D])
-    scales = pl.reshape(payload[T_LOCAL * D :], [T_LOCAL, GROUPS])
     routes = pl.reshape(ids, [1, T_LOCAL * TOPK])
     values = pl.reshape(coeff, [1, T_LOCAL * TOPK])
     id_window = pl.tensor.view(indices, [1, C * TOPK])
     weight_window = pl.tensor.view(weights, [1, C * TOPK])
     local = local_active_rows(active, rank)
     base = _shard_offset(active, rank)
-    blocks = (local + 3) // 4 * TP_SIZE
-    workers = pl.max(1, pl.min(blocks, pl.system.available_aiv_count()))
+    workers = pl.max(1, pl.min(local, pl.system.available_aiv_count()))
     with pl.spmd(workers, name_hint="prefill_moe_allgather", deps=[free]) as sent:
-        for block in pl.range(pl.tile.get_block_idx(), blocks, workers):
-            peer = block % TP_SIZE
-            first = block // TP_SIZE * 4
+        for first in pl.range(pl.tile.get_block_idx(), local, workers):
             target = base + first
-            count = pl.min(local - first, 4)
-            pld.tensor.put(
-                x,
-                peer,
-                rows,
-                dst_offsets=[target, 0],
-                src_offsets=[first, 0],
-                shape=[count, D],
-                chunk_rows=4,
-                chunk_cols=D,
-            )
+            # Flash HC emits upward-rounded FP8. Quantize its BF16 router input once per
+            # row with decode's OCP rule and send the raw row-major E8M0 pairs.
+            row = pl.load(normalized, [first, 0], [1, D])
+            maxima = pl.create_tile([1, 256], dtype=pl.BF16)
+            inverse = pl.create_tile([1, 256], dtype=pl.BF16)
+            packed, codes = pl.tile.quant_mx_raw(row, maxima, inverse, group_axis=1, quant_scale_alg="ocp")
+            raw = pl.reinterpret_view(packed, pl.UINT8)
+            for peer in pl.range(TP_SIZE):
+                pld.tile.remote_store(raw, x, peer, [target, 0])
+                pld.tile.remote_store(codes, sx, peer, [target, 0])
             if first % 16 == 0:
                 live = pl.min(local - first, 16)
-                pld.tensor.put(
-                    sx,
-                    peer,
-                    scales,
-                    dst_offsets=[target, 0],
-                    src_offsets=[first, 0],
-                    shape=[live, GROUPS],
-                    chunk_rows=16,
-                    chunk_cols=GROUPS,
-                )
-                pld.tensor.put(
-                    id_window,
-                    peer,
-                    routes,
-                    dst_offsets=[0, target * TOPK],
-                    src_offsets=[0, first * TOPK],
-                    shape=[1, live * TOPK],
-                    chunk_rows=1,
-                    chunk_cols=ROUTE_TILE,
-                )
-                pld.tensor.put(
-                    weight_window,
-                    peer,
-                    values,
-                    dst_offsets=[0, target * TOPK],
-                    src_offsets=[0, first * TOPK],
-                    shape=[1, live * TOPK],
-                    chunk_rows=1,
-                    chunk_cols=ROUTE_TILE,
-                )
+                for peer in pl.range(TP_SIZE):
+                    pld.tensor.put(
+                        id_window,
+                        peer,
+                        routes,
+                        dst_offsets=[0, target * TOPK],
+                        src_offsets=[0, first * TOPK],
+                        shape=[1, live * TOPK],
+                        chunk_rows=1,
+                        chunk_cols=ROUTE_TILE,
+                    )
+                    pld.tensor.put(
+                        weight_window,
+                        peer,
+                        values,
+                        dst_offsets=[0, target * TOPK],
+                        src_offsets=[0, first * TOPK],
+                        shape=[1, live * TOPK],
+                        chunk_rows=1,
+                        chunk_cols=ROUTE_TILE,
+                    )
+        pl.system.fence()
     return prefill_cp_ready(arrived, 0, rank, sent, TP_SIZE, epoch * 2 - 1)
 
 
@@ -530,10 +516,10 @@ def prefill_moe(
     replicas = pl.reshape(ones, [BINS, 1])
 
     bias = pl.reshape(correction_bias, [1, N_EXPERTS])
-    payload = pl.create_tensor([T_LOCAL * (D + GROUPS)], dtype=pl.UINT8)
+    payload = pl.create_tensor([HC_TILE * (D + GROUPS)], dtype=pl.UINT8)
     ids = pl.create_tensor([T_LOCAL, TOPK], dtype=pl.INT32)
     coeff = pl.create_tensor([T_LOCAL, TOPK], dtype=pl.FP32)
-    normalized = pl.create_tensor([HC_TILE, D], dtype=pl.BF16)
+    normalized = pl.create_tensor([T_LOCAL, D], dtype=pl.BF16)
     scratch = pl.create_tensor([HC_SCRATCH], dtype=pl.FP32)
     local = local_active_rows(active, rank)
     for start in pl.range(0, T_LOCAL, HC_TILE):
@@ -559,12 +545,12 @@ def prefill_moe(
                 next_pre_mix[start:stop, :, :],
                 next_post_mix[start:stop, :, :],
                 next_residual_mix[start:stop, :, :],
-                normalized,
+                normalized[start:stop, :],
                 scratch,
                 ids[start:stop, :],
                 coeff[start:stop, :],
-                pl.cast(start * D, pl.INT64),
-                pl.cast(T_LOCAL * D + start * GROUPS, pl.INT64),
+                pl.cast(0, pl.INT64),
+                pl.cast(HC_TILE * D, pl.INT64),
                 1,
                 live,
                 0,
@@ -573,7 +559,7 @@ def prefill_moe(
                 TP_SIZE,
                 0,
             )
-    received = _gather(payload, ids, coeff, x, sx, indices, weights, arrived, rank, epoch, active)
+    received = _gather(normalized, ids, coeff, x, sx, indices, weights, arrived, rank, epoch, active)
     partial = pl.create_tensor([C, D], dtype=pl.BF16)
     rounded = prefill_moe_compute(
         x,

@@ -212,15 +212,19 @@ using Acc = Tile<TileType::Acc, float, M, N, BLayout::ColMajor, M, N, SLayout::R
 template <int Step>
 __aicore__ inline void mad(Mat<M, K>& x, ScaleA& sx, Mat<PACKET, N>& w, ScaleB& sw,
                            Acc& acc, int k, int wk, int bank) {
-    static_assert(M * Step <= 32768 && Step * N <= 32768);
+    // A5 mad_mx infers each scale address from its L0 operand address / 16.
+    // This bank pitch is independent of the number of live E8M0 bytes.
+    constexpr int L0_PITCH = 32768, SCALE_PITCH = L0_PITCH / 16;
+    static_assert(M * Step <= L0_PITCH && Step * N <= L0_PITCH);
+    static_assert(2 * SCALE_PITCH <= PTO_SCALELEFT_SIZE_BYTES && 2 * SCALE_PITCH <= PTO_SCALERIGHT_SIZE_BYTES);
     Tile<TileType::Left, F8, M, Step, BLayout::ColMajor, M, Step, SLayout::RowMajor, 512> a;
     Tile<TileType::Right, F8, Step, N, BLayout::RowMajor, Step, N, SLayout::ColMajor, 512> b;
     Tile<TileType::ScaleLeft, E8, M, Step / 32, BLayout::RowMajor, M, Step / 32, SLayout::RowMajor, 32> sa;
     Tile<TileType::ScaleRight, E8, Step / 32, N, BLayout::ColMajor, Step / 32, N, SLayout::ColMajor, 32> sb;
-    TASSIGN(a, bank * 32768);
-    TASSIGN(b, bank * 32768);
-    TASSIGN(sa, bank * 1024);
-    TASSIGN(sb, bank * 2048);
+    TASSIGN(a, bank * L0_PITCH);
+    TASSIGN(b, bank * L0_PITCH);
+    TASSIGN(sa, bank * SCALE_PITCH);
+    TASSIGN(sb, bank * SCALE_PITCH);
     auto ev = static_cast<event_t>(bank);
     wait_flag(PIPE_M, PIPE_MTE1, ev);
     TEXTRACT(a, x, 0, k);

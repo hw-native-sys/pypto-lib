@@ -74,6 +74,7 @@ from .quant import (
 )
 from .rmsnorm import golden_rms_norm
 from .rope_tables import precompute_rope_tables
+from .validation import exact_fp8_bytes
 
 # Model dimensions.
 P = TP_SIZE
@@ -845,7 +846,9 @@ def build_attention_specs(args, entry, *, ratio, mode):
             init = partial(_weight, name, shape, dtype, nz, getattr(args, "seed", 71))
         else:
             init = lambda field=name: inputs()[field]
-        specs.append(TensorSpec(name, [P, *physical], dtype, init_value=init, resident="stacked"))
+        # Host orchestration reads both token counts before dispatch.
+        resident = None if name in ("num_tokens", "local_tokens") else "stacked"
+        specs.append(TensorSpec(name, [P, *physical], dtype, init_value=init, resident=resident))
     return specs
 
 
@@ -890,6 +893,8 @@ def run_attention(entry, build, golden, heap, *, mode):
         if not args.compile_only:
             return
     comparisons = {"output": ratio_allclose(atol=1e-2, rtol=1.0 / 128)}
+    if mode == "full":
+        comparisons["index_scales"] = exact_fp8_bytes
     result = run(
         fn=entry,
         specs=specs,
