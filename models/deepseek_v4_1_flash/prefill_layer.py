@@ -107,6 +107,7 @@ def l2_prefill_layer_ffn(
 ):
     attn_output.bind_dynamic(0, LOCAL_T_DYN)
     active = pl.read(num_tokens, [0])
+    pl.system.set_outer_calendar_hash(pl.cast(pl.tensor.dim(attn_output, 0), pl.INT64) * 1315423911 + active)
     completed = prefill_moe(
         attn_output, attn_residual, attn_pre_mix, attn_post_mix, attn_residual_mix,
         hc_ffn_fn, hc_ffn_scale, hc_ffn_base, w_ffn_norm,

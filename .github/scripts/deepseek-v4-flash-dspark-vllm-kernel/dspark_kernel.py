@@ -45,6 +45,7 @@ def dspark_ring_heap(runtime: str) -> int | tuple[int, ...]:
 
 def load_dspark_kernel(
     directory: Path, scratch: Path, phase: str, *, native_w13_sha256: str | None = None,
+    draft_tokens: int = 3,
 ) -> CompiledArtifact:
     """Validate the selected binary-ready artifact before binding the worker."""
     pointer = json.loads((directory / "kernel.json").read_text())
@@ -63,10 +64,12 @@ def load_dspark_kernel(
         # Require a separate pin for the graph that consumes address tables.
         if phase != "decode":
             raise ValueError("Native W13 is available only for A5 decode")
+        if type(draft_tokens) is not int or not 1 <= draft_tokens <= 7:
+            raise ValueError("Expected V4.1 draft_tokens from 1 to 7")
         platform = "a5"
         request = {
             "model": "DeepseekV41ForCausalLM", "ranks": V41NativeW13.RANKS,
-            "cp_size": 1, "lm_head_tp_size": 1, "decode_batch": 16, "draft_tokens": 3,
+            "cp_size": 1, "lm_head_tp_size": 1, "decode_batch": 16, "draft_tokens": draft_tokens,
             "engram_table_rows": [384006168, 384016682], "packed_routed_weights": False,
         }
     if not isinstance(pointer, dict) or pointer.get("request") != request:

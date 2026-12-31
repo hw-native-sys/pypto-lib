@@ -84,5 +84,60 @@ __tf__ __aicore__ inline void decode_nz(
         }
     }
 }
+
+template <bool FP4, int VecKeys = 32>
+__aicore__ inline void gather_rows(__gm__ uint8_t* cache, __gm__ const int32_t* indices, int raw_base) {
+    constexpr int row_bytes = FP4 ? 320 : 544;
+    constexpr uint64_t cache_line_bytes = 64;
+    const uint64_t first_line = reinterpret_cast<uint64_t>(indices) & ~(cache_line_bytes - 1);
+    const uint64_t last_line = reinterpret_cast<uint64_t>(indices + VecKeys - 1) & ~(cache_line_bytes - 1);
+    for (uint64_t line = first_line; line <= last_line; line += cache_line_bytes) {
+        dcci(reinterpret_cast<__gm__ void*>(line), cache_line_t::SINGLE_CACHE_LINE);
+    }
+    dsb(DSB_DDR);
+    const int first_index = indices[0];
+    const int64_t index_step = static_cast<int64_t>(indices[1]) - first_index;
+    bool strided = first_index >= 0 && index_step > 0;
+    for (int row = 2; row < VecKeys && strided; ++row) {
+        strided = indices[row] == (int64_t)first_index + (int64_t)row * index_step;
+    }
+    if (strided) {
+        Tile<TileType::Vec, uint8_t, VecKeys, 544, BLayout::RowMajor, VecKeys, row_bytes> rows;
+        TASSIGN(rows, raw_base);
+        using RowsStride = pto::Stride<1, 1, 1, DYNAMIC, 1>;
+        using RowsShape = Shape<1, 1, 1, VecKeys, row_bytes>;
+        GlobalTensor<uint8_t, RowsShape, RowsStride> input(
+            cache + (int64_t)first_index * row_bytes, RowsShape(),
+            RowsStride(1, 1, 1, (int64_t)index_step * row_bytes, 1));
+        TLOAD(rows, input);
+        return;
+    }
+    for (int row = 0; row < VecKeys; row += 2) {
+        const int a = indices[row];
+        const int b = indices[row + 1];
+        const int first = a < b ? a : b;
+        const int second = a < b ? b : a;
+        if (first >= 0 && second > first) {
+            Tile<TileType::Vec, uint8_t, 2, 544, BLayout::RowMajor, 2, row_bytes> pair;
+            TASSIGN(pair, raw_base + row * 544);
+            using PairStride = pto::Stride<1, 1, 1, DYNAMIC, 1>;
+            using PairShape = Shape<1, 1, 1, 2, row_bytes>;
+            GlobalTensor<uint8_t, PairShape, PairStride> input(
+                cache + (int64_t)first * row_bytes, PairShape(),
+                PairStride(1, 1, 1, (int64_t)(second - first) * row_bytes, 1));
+            TLOAD(pair, input);
+        } else {
+            for (int index = 0; index < 2; ++index) {
+                const int physical = index == 0 ? a : b;
+                if (physical < 0) continue;
+                Tile<TileType::Vec, uint8_t, 1, row_bytes> value;
+                TASSIGN(value, raw_base + (row + index) * 544);
+                GlobalTensor<uint8_t, TileShape2D<uint8_t, 1, row_bytes>, BaseShape2D<uint8_t, 1, row_bytes>> input(
+                    cache + (int64_t)physical * row_bytes);
+                TLOAD(value, input);
+            }
+        }
+    }
+}
 #endif
 } // namespace sparse_dequant

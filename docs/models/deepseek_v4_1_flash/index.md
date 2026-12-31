@@ -164,6 +164,16 @@ without an additional per-request top-k limit. The caller supplies logical
 `slot_ids` and `generations`; the device maintains current sampling positions
 in recurrent state. Markov confidence weights use BF16.
 
+To admit joining requests without draining an asynchronous decode pipeline,
+`l3_decode_fwd_dspark` and `l2_decode_fwd_dspark` also accept per-step slot
+initialization tensors (`init_slot_mask` of shape `[B]` `INT32`,
+`init_state_tokens` of shape `[B, K + 1]` `INT64`, and `init_state_meta` of
+shape `[B, 16]` `INT32`, with a leading `EP_SIZE` dimension on L3). Before the
+drafter reads recurrent state, any slot with `init_slot_mask[slot] != 0` copies
+its staged token row and 9-element metadata header into the resident
+`state_tokens` and `state_meta` buffers; zero entries leave resident state
+untouched.
+
 Set `--decode-batch` to the request capacity **per rank**. Supported
 capacities are 1 through 64, 128 and 256. Each request has space for `K + 1`
 verification rows. In the standalone `decode_fwd_dspark.py` fixture,
@@ -224,7 +234,7 @@ PTOAS and the A5 toolchain. Run each specialization in a fresh process from
 the repository root.
 
 ```bash
-recipe=.github/scripts/deepseek-v4-flash-dspark-vllm-kernel
+recipe=.github/scripts/deepseek-v4-1-flash-dspark-vllm-kernel
 export PYTHONPATH="$PWD/models/deepseek_v4_1_flash:$PWD${PYTHONPATH:+:$PYTHONPATH}"
 python "$recipe/prepare_v41.py" --output build/banked
 python "$recipe/prepare_v41.py" --output build/native --routed-w13-layout native_w13

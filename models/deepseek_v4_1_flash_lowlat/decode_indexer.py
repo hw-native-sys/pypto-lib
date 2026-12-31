@@ -682,6 +682,7 @@ def select_qli(
     num_tokens: pl.Scalar[pl.INT32],
     candidates: pl.constexpr = False,
     sorted_index: pl.constexpr = False,
+    force_select: pl.constexpr = False,
 ):
     tokens = pl.tensor.dim(query, 0)
     active = pl.cast(num_tokens, pl.INT32)
@@ -696,7 +697,7 @@ def select_qli(
             query, query_scale, raw_weights, key, key_scale, table,
             request_ids, lengths, metadata, scores, active, block_scores, True,
         )
-        if not FUSE_QB_TOPK:
+        if force_select or not FUSE_QB_TOPK:
             select_done = deepseek_select_attention(
                 scores, lengths, table, request_ids, output, active, page_rows, sorted_index,
             )
@@ -708,7 +709,7 @@ def select_qli(
             query, query_scale, raw_weights, key, key_scale, table,
             request_ids, lengths, metadata, scores, active, scores, False,
         )
-        if not FUSE_QB_TOPK:
+        if force_select or not FUSE_QB_TOPK:
             deepseek_select_attention(
                 scores, lengths, table, request_ids, output, active, page_rows, sorted_index,
             )
@@ -760,6 +761,6 @@ def decode_c2a_indexer(
         query, query_scale, raw_weights, index_cache, index_cache_scale,
         index_block_table, token_to_req_indices, compressed_lens, metadata,
         topk_indices, compressed_lens, compressed_lens,
-        num_tokens, False, False,
+        num_tokens, False, False, force_select=False,
     )
     return scores, score_done

@@ -28,9 +28,9 @@ import config as C
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-p", "--platform", choices=["a2a3"], default="a2a3")
-    parser.add_argument("-d", "--device", default=",".join(map(str, range(16))))
-    parser.add_argument("--tp", type=int, choices=C.SUPPORTED_TP_SIZES, default=4,
-                        help="tensor-parallel size (DP = EP16 // TP; default 4)")
+    parser.add_argument("-d", "--device", default="0")
+    parser.add_argument("--tp", type=int, choices=C.SUPPORTED_TP_SIZES, default=None,
+                        help="tensor-parallel size (single-device gate: 1, EP16 default: 4)")
     parser.add_argument("--rows", type=int, default=8,
                         help="live token rows per DP group (default 8; e.g. 6/12/24/48 for TP1 DSpark BS16/32/64/128)")
     parser.add_argument("--fused", action=argparse.BooleanOptionalAction, default=True,
@@ -42,20 +42,25 @@ if __name__ == "__main__":
     mode.add_argument("--compile-only", action="store_true", help="generate the graph only")
     mode.add_argument("--prepare", action="store_true", help="also build chip binaries without dispatch")
     args = parser.parse_args()
+    devices = [int(device) for device in args.device.split(",")]
+    build_only = args.compile_only or args.prepare
+    single = len(devices) == 1 and not build_only
+    if min(devices) < 0 or len(devices) != len(set(devices)) or len(devices) not in (1, C.EP_SIZE):
+        parser.error("provide one device or sixteen distinct nonnegative device IDs")
+    if single and (args.wait or args.runtime_dir or args.repeat_experts or not args.fused or args.tp not in (None, 1)):
+        parser.error("distributed validation requires an explicit EP16 device list")
+    args.tp = args.tp or (1 if single else 4)
+    if build_only:
+        if args.wait:
+            parser.error("build-only mode does not reserve devices")
+        print("BUILD ONLY - no numerical validation")
+        devices = list(range(C.EP_SIZE))
     if args.runtime_dir:
         cfg_text = (args.runtime_dir / "next_levels/l2_decode_moe/kernel_config.py").read_text()
         if ("fuseddeepmoe_aic" in cfg_text) != args.fused:
             parser.error("The selected artifact and --fused must match")
         if not args.fused and ("dispatch_pair" in cfg_text) != (args.rows == 2 * args.tp):
             parser.error("The selected artifact row mode and --rows must match")
-    devices = [int(device) for device in args.device.split(",")]
-    if len(devices) == 1 and devices[0] >= 0 and not args.wait and not args.runtime_dir:
-        # CI device runners allocate 1-2 cards; validate lowering and chip binary build on single-device runs.
-        if not args.compile_only:
-            args.prepare = True
-        devices = list(range(C.EP_SIZE))
-    elif len(devices) != 16 or len(set(devices)) != 16 or min(devices) < 0:
-        parser.error("EP16 requires sixteen distinct nonnegative device IDs")
     if args.wait and devices != list(range(C.EP_SIZE)):
         parser.error("--wait requires the full physical device range 0-15")
     dp = C.EP_SIZE // args.tp
@@ -84,6 +89,9 @@ from moe import (
 FDM_CLUSTERS = 24
 FDM_MAX_OWNED = min(64, (DECODE_CAPACITY + TP_SIZE - 1) // TP_SIZE)
 FDM_GATE_CAP = 16 if FDM_MAX_OWNED <= 16 else (32 if FDM_MAX_OWNED <= 32 else 64)
+
+# Gate clears the full padded route panel. The EP kernel consumes only the compact owner prefix.
+FDM_ROUTE_ROWS = FDM_GATE_CAP if TP_SIZE == 2 else FDM_MAX_OWNED
 
 # Reuse recv_meta as the symmetric FusedDeepMoE workspace (32 KiB rows; layout owned by kernels/fuseddeepmoe.cpp).
 _FDM_ROW_KIB = 32
@@ -148,17 +156,19 @@ FDM_SEND_DONE_WORDS = (N_LOCAL_EXPERTS + 1) * N_LOCAL_EXPERTS * 8
 
 @pl.jit.inline(auto_scope=False)
 def _prepare_fdm_gate(
-    source: pl.Tensor, norm_weight: pl.Tensor, x: pl.Tensor, gate_x: pl.Tensor, local_tokens: pl.Scalar[pl.INDEX],
+    source: pl.Tensor, norm_weight: pl.Tensor, x: pl.Tensor, gate_x: pl.Tensor,
+    local_tokens: pl.Scalar[pl.INDEX], tp_rank: pl.Scalar[pl.INT32],
 ):
-    """TP1 owns every row. Feed the same rounded BF16 values to FusedMoE and the FP32 gate."""
+    """Normalize TP1 and TP2 owner rows and share the rounded BF16 input with the FP32 gate."""
     weight = pl.reshape(norm_weight, [1, D])
     workers = pl.min(FDM_GATE_CAP, pl.system.available_aiv_count())
-    with pl.spmd(workers, name_hint="fdm_gate_cast"):
+    with pl.spmd(workers, name_hint="fdm_gate_cast", allow_early_resolve=True):
         worker = pl.tile.get_block_idx()
         for row in pl.range(worker, FDM_GATE_CAP, workers):
             if row < local_tokens:
-                if TP_SIZE == 1:
-                    value = _decode_rms_norm_owner_tile(source, weight, pl.cast(row, pl.INT32))
+                if TP_SIZE <= 2:
+                    owner = pl.cast(row, pl.INT32) * TP_SIZE + tp_rank
+                    value = _decode_rms_norm_owner_tile(source, weight, owner)
                     pl.tile.store(value, [row, 0], x)
                 else:
                     value = pl.tile.load(x, [row, 0], [1, D])
@@ -289,29 +299,35 @@ def _fused_moe_sublayer(
     top_k: pl.constexpr = TOPK,
 ):
     """Fused Decode MoE sublayer with the same interface and mHC side outputs as moe_sublayer."""
-    # 1. Update mHC decode mixes (skip TP1 idle ranks with uninitialized attention_hidden).
+    # 1. Update mHC decode mixes (skip idle ranks whose attention_hidden tail is uninitialized).
     if not hc_precomputed:
         if num_tokens == 1:
             hc_ffn_decode_mixes(
-                x_hc, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix, one_token=True,
+                x_hc, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix,
+                num_tokens, one_token=True,
             )
-        elif not (TP_SIZE == 1 and num_tokens == 0):
+        elif num_tokens > 0:
             hc_ffn_decode_mixes(
-                x_hc, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix, one_token=False,
+                x_hc, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix,
+                num_tokens, one_token=False,
             )
 
     # 2. Normalize owner rows and write compact top-k routes for the fused kernel.
     # Bound local_tokens <= FDM_MAX_OWNED before route packing; fuseddeepmoe traps on out-of-range counts.
     # Idle ranks (local_tokens == 0) still enter fuseddeepmoe so EP parity and barriers stay in lockstep.
     local_tokens = _local_token_count(num_tokens, tp_rank)
-    route_ids = pl.create_tensor([FDM_MAX_OWNED, TOPK], dtype=pl.INT32)
-    route_weights = pl.create_tensor([FDM_MAX_OWNED, TOPK], dtype=pl.FP32)
+    # The standalone validator supplies compact IDs. Forward layers keep private per-layer routes.
+    if indices.shape[1] == TOPK:
+        route_ids = indices
+    else:
+        route_ids = pl.create_tensor([FDM_ROUTE_ROWS, TOPK], dtype=pl.INT32)
+    route_weights = pl.create_tensor([FDM_ROUTE_ROWS, TOPK], dtype=pl.FP32)
     if local_tokens > 0 and local_tokens <= FDM_MAX_OWNED:
-        if TP_SIZE != 1:
+        if TP_SIZE > 2:
             _decode_ffn_owner_norm(ffn_input, ffn_norm_weight, local_ffn_normed, num_tokens, tp_rank, local_tokens)
         gate_x = pl.create_tensor([FDM_GATE_CAP, D], dtype=pl.FP32)
-        _prepare_fdm_gate(ffn_input, ffn_norm_weight, local_ffn_normed, gate_x, local_tokens)
-        if TP_SIZE == 1 and FDM_MAX_OWNED == FDM_GATE_CAP:
+        _prepare_fdm_gate(ffn_input, ffn_norm_weight, local_ffn_normed, gate_x, local_tokens, tp_rank)
+        if TP_SIZE <= 2 and FDM_ROUTE_ROWS == FDM_GATE_CAP:
             gate_from_fp32(gate_x, gate_weight, correction_bias, local_tokens, route_ids, route_weights,
                            FDM_GATE_CAP, decode=True, n_experts=N_EXPERTS, top_k=TOPK)
         else:
@@ -322,6 +338,11 @@ def _fused_moe_sublayer(
                     for k in pl.range(TOPK):
                         pl.write(route_ids, [row, k], pl.read(indices, [row, k]))
                         pl.write(route_weights, [row, k], pl.read(weights, [row, k]))
+    elif TP_SIZE != 1 and num_tokens > 0:
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="fdm_peer_attn_fence"):
+            _attn_done = pl.read(ffn_input, [0, 0])
+            pl.write(ffn_input, [0, 0], _attn_done)
+            pl.write(route_ids, [0, 0], pl.const(0, pl.INT32))
 
     # 3. Concatenate gate/up dequant scales into [gate, up] halves; weights stay in native NZ layout.
     s13 = pl.create_tensor([N_LOCAL_EXPERTS, 2 * MOE_INTER], dtype=pl.FP32)
@@ -370,7 +391,7 @@ def _fused_moe_sublayer(
 
     # 5. Sum routed + shared outputs in FP32 and scatter back to interleaved TP positions.
     scatter_workers = pl.min(FDM_MAX_OWNED, pl.system.available_aiv_count())
-    with pl.spmd(scatter_workers, name_hint="fdm_add_scatter", deps=[released]):
+    with pl.spmd(scatter_workers, name_hint="fdm_add_scatter", deps=[released], allow_early_resolve=True):
         worker = pl.tile.get_block_idx()
         for row in pl.range(worker, FDM_MAX_OWNED, scatter_workers):
             if row < local_tokens:
@@ -395,6 +416,7 @@ decode_moe_sublayer = _fused_moe_sublayer if FUSED_MOE else moe_sublayer
 # Single-layer EP16 Golden validation and benchmark entry
 E, L, K, I = EP_SIZE, N_LOCAL_EXPERTS, TOPK, MOE_INTER
 T = min(64, C.DECODE_CAPACITY)
+ID_WIDTH = TOPK if FUSED_MOE and TP_SIZE <= 2 else ROUTE_WIDTH
 ROWS = args.rows if __name__ == "__main__" else 8
 BATCH = ROWS * C.DP_SIZE
 OWNED = ROWS // TP_SIZE
@@ -436,7 +458,7 @@ def l2_decode_moe(
     rank: pl.Scalar[pl.INT32],
     num_tokens: pl.Scalar[pl.INT32],
     rounds: pl.Scalar[pl.INT32],
-    ids: pl.Out[pl.Tensor[[T, ROUTE_WIDTH], pl.INT32]],
+    ids: pl.Out[pl.Tensor[[T, ID_WIDTH], pl.INT32]],
     output: pl.Out[pl.Tensor[[T, D], pl.BF16]],
 ):
     """Run Decode MoE sublayer for `rounds` consecutive dispatches and clear EP arrival signals."""
@@ -489,7 +511,7 @@ def l3_decode_moe(
     ss1: pl.Array[E, pl.Tensor[[1, I], pl.FP32]],
     ss2: pl.Array[E, pl.Tensor[[1, D], pl.FP32]],
     ss3: pl.Array[E, pl.Tensor[[1, I], pl.FP32]],
-    ids: pl.Out[pl.Tensor[[E, T, ROUTE_WIDTH], pl.INT32]],
+    ids: pl.Out[pl.Tensor[[E, T, ID_WIDTH], pl.INT32]],
     output: pl.Out[pl.Tensor[[E, T, D], pl.BF16]],
     num_tokens: pl.Scalar[pl.INT32],
     rounds: pl.Scalar[pl.INT32],
@@ -709,7 +731,7 @@ def build_specs(data, rounds=2):
         resident("shared13", [E, 1, 2 * I // 32, D // 16, 16, 32], torch.int8),
         resident("shared2", [E, 1, D // 32, I // 16, 16, 32], torch.int8),
         resident("ss1", [E, 1, I]), resident("ss2", [E, 1, D]), resident("ss3", [E, 1, I]),
-        TensorSpec("ids", [E, T, ROUTE_WIDTH], torch.int32),
+        TensorSpec("ids", [E, T, ID_WIDTH], torch.int32),
         TensorSpec("output", [E, T, D], torch.bfloat16),
         ScalarSpec("num_tokens", torch.int32, ROWS, compile_runtime=True),
         ScalarSpec("rounds", torch.int32, rounds, compile_runtime=True),
@@ -727,10 +749,69 @@ def max_rank_samples(bench):
     return bench.per_round("effective")
 
 
+@pl.jit(auto_scope=False)
+def _validate_gate(
+    source: pl.Tensor[[ROWS, D], pl.BF16],
+    norm: pl.Tensor[[D], pl.BF16],
+    gate_w: pl.Tensor[[N_EXPERTS, D], pl.FP32],
+    bias: pl.Tensor[[N_EXPERTS], pl.FP32],
+    gate_x: pl.Out[pl.Tensor[[FDM_GATE_CAP, D], pl.FP32]],
+    ids: pl.Out[pl.Tensor[[FDM_GATE_CAP, TOPK], pl.INT32]],
+    weights: pl.Out[pl.Tensor[[FDM_GATE_CAP, TOPK], pl.FP32]],
+):
+    normalized = pl.create_tensor([ROWS, D], dtype=pl.BF16)
+    _prepare_fdm_gate(source, norm, normalized, gate_x, ROWS, 0)
+    gate_from_fp32(gate_x, gate_w, bias, ROWS, ids, weights, FDM_GATE_CAP,
+                   decode=True, n_experts=N_EXPERTS, top_k=TOPK)
+    return gate_x, ids, weights
+
+
+def validate_local_gate(device):
+    """Check the TP1 fused path up to the EP dispatch boundary."""
+    import torch
+    from gate import golden_gate_reference
+    from golden import TensorSpec, run
+    from rmsnorm import golden_rms_norm_tiled
+
+    # Vary the RMS independently of the one-hot features used for routing.
+    background = (torch.arange(ROWS) % 8 + 3) / 8
+    source = background[:, None].expand(ROWS, D).to(torch.bfloat16).contiguous()
+    source[:, :ROWS] = torch.eye(ROWS)
+    norm = torch.tensor([0.5, 1.5], dtype=torch.bfloat16).repeat(D // 2)
+    gate = torch.zeros(N_EXPERTS, D)
+    for row in range(ROWS):
+        gate[(row * TOPK + torch.arange(TOPK)) % N_EXPERTS, row] = torch.arange(TOPK, 0, -1).float()
+    bias = torch.zeros(N_EXPERTS)
+
+    def reference(tensors):
+        rounded = golden_rms_norm_tiled(source, norm)
+        tensors["gate_x"].zero_()[:ROWS].copy_(rounded)
+        weights, ids = golden_gate_reference(rounded, gate, bias)
+        tensors["ids"].zero_()[:ROWS].copy_(ids)
+        tensors["weights"].zero_()[:ROWS].copy_(weights)
+
+    result = run(fn=_validate_gate, specs=[
+        TensorSpec("source", [ROWS, D], torch.bfloat16, init_value=source),
+        TensorSpec("norm", [D], torch.bfloat16, init_value=norm),
+        TensorSpec("gate_w", [N_EXPERTS, D], torch.float32, init_value=gate),
+        TensorSpec("bias", [N_EXPERTS], torch.float32, init_value=bias),
+        TensorSpec("gate_x", [FDM_GATE_CAP, D], torch.float32),
+        TensorSpec("ids", [FDM_GATE_CAP, TOPK], torch.int32),
+        TensorSpec("weights", [FDM_GATE_CAP, TOPK], torch.float32),
+    ], golden_fn=reference, config=dict(backend_type="a2a3", execution_mode=False, device_id=device),
+        rtol=0.001, atol=0.0001)
+    if not result.passed:
+        raise RuntimeError(result.error or "Decode MoE routing failed")
+
+
 if __name__ == "__main__":
     from pypto.ir import DistributedCompiledProgram, DistributedConfig
     from golden import run, validate_golden
     from golden.runner import _bench_enabled
+
+    if single:
+        validate_local_gate(devices[0])
+        raise SystemExit(0)
 
     if C.FUSED_MOE:
         validate_fused_rows(ROWS, tp=TP_SIZE)

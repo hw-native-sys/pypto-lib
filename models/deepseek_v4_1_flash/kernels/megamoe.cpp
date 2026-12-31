@@ -8,9 +8,13 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
+// AICore's text-only loader rejects allocated .rodata sections; disable
+// device-side assert strings from asc_assert.h when compiling for AICore.
+#if defined(__CCE_AICORE__) && !defined(NDEBUG)
+#define NDEBUG
+#endif
 #define ASCENDC_DUMP 0
 #define ASCENDC_TILING_KEY_VAR_IMPL 0
-#include <utils/debug/asc_printf.h>
 #include <utils/debug/asc_assert.h>
 
 /*
@@ -1096,26 +1100,17 @@ __simt_callee__ __aicore__ constexpr uint32_t get_src_m_stride(uint32_t num_toke
     }
 }
 
-template <typename pred_t, typename print_timeout_t>
-__aicore__ __forceinline__ void wait_until(const pred_t& pred, const print_timeout_t& print_timeout) {
+// Do not call device printf before trap(): persistent .text-only AICore images have
+// no loaded .rodata/.bss, so format strings fail ELF extraction (see pypto-lib#2219).
+template <typename pred_t>
+__aicore__ __forceinline__ void wait_until(const pred_t& pred) {
     constexpr uint64_t kNumTimeoutCycles = 60ull * 1'000'000'000;
     const auto start_cycle = static_cast<uint64_t>(asc_get_system_cycle());
     while (not pred()) {
         if (static_cast<uint64_t>(asc_get_system_cycle()) - start_cycle >= kNumTimeoutCycles) {
-            print_timeout();
             trap();
         }
     }
-}
-
-__aicore__ inline void print_local_timeout(uint32_t rank_idx) {
-    __asc_aicore::printf("MegaMoE local wait timeout: rank=%u core=%u\n", rank_idx, static_cast<uint32_t>(block_idx));
-}
-
-__aicore__ inline void print_peer_timeout(uint32_t rank_idx, uint32_t aiv_idx, uint32_t peer_idx,
-                                          uint64_t prefix, bool wait_done) {
-    __asc_aicore::printf("MegaMoE peer wait timeout: rank=%u aiv=%u peer=%u prefix=0x%llx wait_done=%u\n",
-                         rank_idx, aiv_idx, peer_idx, static_cast<unsigned long long>(prefix), static_cast<uint32_t>(wait_done));
 }
 
 template <uint32_t kNumTopk>
@@ -1140,18 +1135,18 @@ __aicore__ __forceinline__ void backoff(uint64_t cycles = 64u) {
 template <uint32_t kNumTopk>
 __aicore__ __attribute__((always_inline)) inline void wait_for_block(
     const layout::Workspace<kNumTopk>& kWorkspace, __gm__ uint8_t* buffer,
-    uint32_t rank_idx, layout::ProgressStage stage,
+    uint32_t /*rank_idx*/, layout::ProgressStage stage,
     uint32_t progress_slot_idx, uint32_t num_expected_completions) {
     wait_until([&]() __aicore__ {
         if (is_block_ready(kWorkspace, buffer, stage, progress_slot_idx, num_expected_completions))
             return true;
         backoff();
         return false;
-    }, [&]() __aicore__ { print_local_timeout(rank_idx); });
+    });
 }
 
 // Partial-cohort software barrier when fewer than 32 clusters are launched.
-__aicore__ inline void partial_cohort_sync(__gm__ uint32_t* counter_ptr, uint32_t rank_idx,
+__aicore__ inline void partial_cohort_sync(__gm__ uint32_t* counter_ptr, uint32_t /*rank_idx*/,
                                            uint32_t worker_idx, uint32_t num_workers) {
     if (num_workers <= 1)
         return;
@@ -1165,15 +1160,14 @@ __aicore__ inline void partial_cohort_sync(__gm__ uint32_t* counter_ptr, uint32_
             return true;
         backoff();
         return false;
-    }, [&]() __aicore__ { print_local_timeout(rank_idx); });
+    });
     asc_sync_data_barrier(DSB_DDR);
 }
 
-#define DG_SIMT_WAIT_UNTIL(predicate, print_timeout) do { \
+#define DG_SIMT_WAIT_UNTIL(predicate) do { \
     const uint64_t wait_start_cycle = clock64(); \
     while (not (predicate)) { \
         if (static_cast<uint64_t>(clock64()) - wait_start_cycle >= 60ull * 1'650'000'000) { \
-            print_timeout; \
             __trap(); \
         } \
     } \
@@ -1241,11 +1235,7 @@ void build_metadata(__gm__ uint8_t* buffer, __gm__ const RouteId* topk_idx, __gm
                  peer_idx += kNumThreadsPerWarp) {
                 const auto peer_base = layout::SymBuffer<>::map(buffer, peer_idx, ub_offsets);
                 const auto peer_epoch_ptr = reinterpret_cast<__gm__ volatile uint64_t*>(&kWorkspace.retired.get_ptr(peer_base)->epoch);
-                DG_SIMT_WAIT_UNTIL(*peer_epoch_ptr >= prev_epoch,
-                    __asc_simt_vf::printf("MegaMoE prior retirement timeout: rank=%u core=%u peer=%u expected=%llu current=%llu\n",
-                                          rank_idx, core_idx, peer_idx,
-                                          static_cast<unsigned long long>(prev_epoch),
-                                          static_cast<unsigned long long>(*peer_epoch_ptr)));
+                DG_SIMT_WAIT_UNTIL(*peer_epoch_ptr >= prev_epoch);
             }
         } else {
             for (uint32_t token_topk_idx = thread_idx - kNumThreadsPerWarp;
@@ -1302,8 +1292,7 @@ void build_metadata(__gm__ uint8_t* buffer, __gm__ const RouteId* topk_idx, __gm
             asc_threadfence();
         if constexpr (not kLowLatency) {
             if (core_idx != 0 and thread_idx == 0)
-                DG_SIMT_WAIT_UNTIL(*reinterpret_cast<__gm__ volatile uint64_t*>(kWorkspace.dispatch_epoch.get_ptr(buffer)) >= next_epoch,
-                    __asc_simt_vf::printf("MegaMoE local route initialization timeout: rank=%u core=%u\n", rank_idx, core_idx));
+                DG_SIMT_WAIT_UNTIL(*reinterpret_cast<__gm__ volatile uint64_t*>(kWorkspace.dispatch_epoch.get_ptr(buffer)) >= next_epoch);
             asc_threadfence();
             asc_syncthreads();
             send_counts();
@@ -1320,8 +1309,7 @@ void build_metadata(__gm__ uint8_t* buffer, __gm__ const RouteId* topk_idx, __gm
             if (src_rank_idx < kConfig.num_ranks) {
                 const auto recv_count_ptr = reinterpret_cast<__gm__ volatile uint32_t*>(
                     kWorkspace.expert_recv_count.get_ptr(buffer, kConfig.get_expert_recv_idx(src_rank_idx, local_expert_idx)));
-                DG_SIMT_WAIT_UNTIL((prefix = *recv_count_ptr) != 0,
-                    __asc_simt_vf::printf("MegaMoE source count timeout: core=%u expert=%u source=%u\n", core_idx, local_expert_idx, src_rank_idx));
+                DG_SIMT_WAIT_UNTIL((prefix = *recv_count_ptr) != 0);
                 asc_stcg(const_cast<__gm__ uint32_t*>(recv_count_ptr), uint32_t{0});
                 prefix &= layout::kCountValueMask;
             }
@@ -1354,8 +1342,7 @@ void build_metadata(__gm__ uint8_t* buffer, __gm__ const RouteId* topk_idx, __gm
     if (thread_idx == 0) {
         const auto routed_m_block_count_ptr = reinterpret_cast<__gm__ volatile uint32_t*>(kWorkspace.routed_m_block_count.get_ptr(buffer));
         uint32_t packed_count;
-        DG_SIMT_WAIT_UNTIL(((packed_count = *routed_m_block_count_ptr) & ~layout::kCountValueMask) == min(kNumExpertsPerRank, cohort_cores) * layout::kCountArrivalBit,
-            __asc_simt_vf::printf("MegaMoE metadata count timeout: rank=%u core=%u packed_count=0x%x\n", rank_idx, core_idx, packed_count));
+        DG_SIMT_WAIT_UNTIL(((packed_count = *routed_m_block_count_ptr) & ~layout::kCountValueMask) == min(kNumExpertsPerRank, cohort_cores) * layout::kCountArrivalBit);
     }
 
     if constexpr (not kLowLatency) {
@@ -2691,14 +2678,6 @@ __aicore__ __forceinline__ void combine_reduce(const layout::Workspace<kNumTopk>
                 comm::backoff();
         }
         return false;
-    }, [&]() __aicore__ {
-        if (ConfigT::num_shared_experts > 0 and not reduce.shared_output_ready) {
-            comm::print_local_timeout(rank_idx);
-            return;
-        }
-        const uint32_t peer_idx = reduce.blocking_rank_idx;
-        comm::print_peer_timeout(rank_idx, aiv_idx, peer_idx,
-            asc_load_dev(kWorkspace.combine_ready_prefix.get_ptr(buffer, peer_idx)), false);
     });
 
 #if defined(MOE_HC_POST) && defined(__DAV_VEC__)
@@ -2720,8 +2699,6 @@ __aicore__ __forceinline__ void combine_reduce(const layout::Workspace<kNumTopk>
                 return true;
             comm::backoff();
             return false;
-        }, [&]() __aicore__ {
-            comm::print_peer_timeout(rank_idx, aiv_idx, peer_idx, asc_load_dev(ready_prefix_ptr), true);
         });
     }
 }
@@ -3283,7 +3260,7 @@ __aicore__ __attribute__((always_inline)) inline void aiv1_epilogue_comm(
                         return true;
                     comm::backoff();
                     return false;
-                }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+                });
                 asc_store_dev(metadata_ptr, uint64_t{0});
                 token_metadata &= ~uint64_t{layout::kRecordArrivalBit};
             } else {
@@ -3621,7 +3598,7 @@ __aicore__ __attribute__((always_inline)) inline void aiv1_epilogue_comm(
                 comm::backoff();
         }
         return false;
-    }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+    });
 
     if constexpr (split_b) {
         wait<PIPE_V, PIPE_MTE2, aux_raw_stages>(kAuxRawEmpty);
@@ -4246,7 +4223,8 @@ __aicore__ __attribute__((always_inline)) inline void run_variant(
         native_w13 != (dimension(args, kFirstWeightArg + 2, 1) == 1))
         trap();
     if (native_w13) {
-        if (layer > 40 || kNumTopk != 6 || num_ranks != 8 || local_experts != 48 || max_tokens != 64 ||
+        if (layer > 40 || kNumTopk != 6 || num_ranks != 8 || local_experts != 48 ||
+            max_tokens < 32 || max_tokens > 128 || max_tokens % 16 != 0 ||
             dimension(args, kFirstWeightArg + 2, 0) != 48 ||
             dimension(args, kFirstWeightArg, 2) != 128 || dimension(args, kFirstWeightArg + 2, 2) != 128)
             trap();

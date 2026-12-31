@@ -51,6 +51,34 @@ PUBLISH_META_TILE = 8
 
 
 @pl.jit.inline(auto_scope=False)
+def apply_dspark_slot_inits(
+    init_slot_mask: pl.Tensor[[DECODE_BATCH], pl.INT32],
+    init_state_tokens: pl.Tensor[[DECODE_BATCH, STATE_TOKEN_WIDTH], pl.INT64],
+    init_state_meta: pl.Tensor[[DECODE_BATCH, REJECTION_STATE_META_WIDTH], pl.INT32],
+    state_tokens: pl.InOut[pl.Tensor[[DECODE_BATCH, STATE_TOKEN_WIDTH], pl.INT64]],
+    state_meta: pl.InOut[pl.Tensor[[DECODE_BATCH, REJECTION_STATE_META_WIDTH], pl.INT32]],
+):
+    """Apply per-step staged DSpark slot headers into resident decode state."""
+    flat_init_mask = pl.reshape(init_slot_mask, [1, DECODE_BATCH])
+    for _core in pl.spmd(1, name_hint="apply_dspark_slot_inits"):
+        mask_tile = pl.load(flat_init_mask, [0, 0], [1, REQUEST_TILE], [1, DECODE_BATCH])
+        for slot in pl.range(DECODE_BATCH):
+            if pl.tile.read(mask_tile, [0, slot]) != 0:
+                tokens_tile = pl.load(init_state_tokens, [slot, 0], [1, 8], [1, STATE_TOKEN_WIDTH])
+                pl.store(
+                    pl.set_validshape(tokens_tile, 1, STATE_TOKEN_WIDTH),
+                    [slot, 0],
+                    state_tokens,
+                )
+                meta_tile = pl.load(init_state_meta, [slot, 0], [1, 16], [1, STATE_META_WIDTH])
+                pl.store(
+                    pl.set_validshape(meta_tile, 1, STATE_META_WIDTH),
+                    [slot, 0],
+                    state_meta,
+                )
+
+
+@pl.jit.inline(auto_scope=False)
 def decode_prepare(
     slot_ids: pl.Tensor[[DECODE_BATCH], pl.INT32],
     generations: pl.Tensor[[DECODE_BATCH], pl.INT32],

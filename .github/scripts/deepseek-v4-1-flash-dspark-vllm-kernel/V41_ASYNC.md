@@ -4,16 +4,9 @@ Use the same environment, checkpoint, prompts, eight ranks and pinned
 A5 graph as the [synchronous run in #2209](https://github.com/hw-native-sys/pypto-lib/pull/2209). The two optional
 workers reuse its prefill handoff, weights, state and decode code.
 Each mode requires a separate process and the same native reference.
-Start from main with the graph from #2208. Until #2209 lands, use a
-clean integration branch and merge the synchronous recipe before
-the asynchronous extension. Once #2209 lands, fetch only #2210.
-
-```bash
-for pr in 2209 2210; do
-  git fetch https://github.com/hw-native-sys/pypto-lib.git "refs/pull/$pr/head"
-  git merge --no-edit FETCH_HEAD
-done
-```
+This branch includes the synchronous worker and launch scripts from
+#2209. Run the [synchronous setup and reference](V41.md) from this
+checkout before comparing the two optional workers.
 
 | Worker | First recording | Result delivery |
 | --- | --- | --- |

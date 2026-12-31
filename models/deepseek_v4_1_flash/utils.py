@@ -8,13 +8,9 @@
 # -----------------------------------------------------------------------------------------------------------
 """Shared Host utilities, metadata lowering, and validation helpers."""
 
-import errno
-import hashlib
 import os
 from bisect import insort
-from contextlib import suppress
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 import numpy as np
 import pypto.language as pl
@@ -32,41 +28,6 @@ Q_LORA = M.q_lora_rank
 Q_WIDTH = M.num_attention_heads * HEAD_DIM
 O_WIDTH = M.o_groups * M.o_lora_rank
 GIB = 1 << 30
-
-
-def materialize_kernel_source(text: str, *dependencies: Path) -> Path:
-    """Cache an extern entry by its compile-time defines and included kernel sources."""
-    digest = hashlib.sha256(text.encode())
-    for path in dependencies:
-        digest.update(path.name.encode())
-        digest.update(hashlib.sha256(path.read_bytes()).digest())
-    key = digest.hexdigest()
-
-    def publish(directory: Path) -> Path:
-        source = directory / "entry.cpp"
-        if source.is_file():
-            return source
-        directory.mkdir(parents=True, exist_ok=True)
-        temporary_path = None
-        try:
-            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as temporary:
-                temporary_path = Path(temporary.name)
-                temporary.write(text)
-            temporary_path.replace(source)
-        finally:
-            if temporary_path is not None:
-                with suppress(OSError):
-                    temporary_path.unlink(missing_ok=True)
-        return source
-
-    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache").resolve()
-    try:
-        return publish(cache / "pypto-lib" / "native_sources" / key)
-    except OSError as error:
-        if error.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
-            raise
-        build_root = Path(os.environ.get("PYPTO_PROG_BUILD_DIR") or "build_output").resolve()
-        return publish(build_root / "native_sources" / key)
 
 
 def forward_tensor_annotation(annotation):
@@ -122,7 +83,18 @@ def prefill_index_validation_cases(args, ratio, *, reindex=False):
         tied.query_lens = [[1]]
         tied.start_pos = [[8193]]
         tied.tied_scores = True
-        return [args, scored, tied]
+        # The default 1025 rows fit in one launch. Also exercise a second schedule
+        # with a 140-row tail using the joint main and index Q-B projection.
+        tail = copy.copy(args)
+        tail.tokens = 1024 + 140
+        tail.query_lens = [[tail.tokens]]
+        tail.start_pos = [[4 * M.index_topk - tail.tokens]]
+        # Both requests score. The second M144 tile writes the last 136 rows of both projections.
+        two_tile = copy.copy(args)
+        two_tile.tokens = 280
+        two_tile.query_lens = [[140, 140]]
+        two_tile.start_pos = [[2 * M.index_topk - 140] * 2]
+        return [args, scored, tied, tail, two_tile]
     scored.query_lens = [[8]]
     if ratio == 2:
         scored.start_pos = [[ratio * (M.index_topk + 32)]]
@@ -136,8 +108,14 @@ def prefill_index_validation_cases(args, ratio, *, reindex=False):
         mixed.start_pos = [[0]]
         return [args, scored, single, mixed]
     # C1A Full must drop lower-scoring blocks while retaining the newest one.
-    scored.start_pos = [[M.candidate_topk_blocks * M.candidate_block_size + 128]]
-    return [args, scored]
+    pool_tokens = M.candidate_topk_blocks * M.candidate_block_size
+    scored.start_pos = [[pool_tokens + 128]]
+    # The first row of the second count group opens a new block at equal scores.
+    boundary = copy.copy(args)
+    boundary.query_lens = [[65]]
+    boundary.start_pos = [[pool_tokens - 64]]
+    boundary.tied_scores = True
+    return [args, scored, boundary]
 
 
 def prefill_batch_layout(args):
@@ -469,13 +447,16 @@ def prefill_dense_width(keys):
     return heap_align(min(keys, M.max_position_embeddings), 256)
 
 
-def prefill_dense_tile(keys):
-    # dense_prefill_tile caps each chunk's BF16 logits at 512 MiB.
+def prefill_dense_tile(keys, *, max_query_rows=1024, score_budget_mib=512):
+    """Match dense_prefill_tile for BF16 dense score chunks."""
     width = max(256, prefill_dense_width(keys))
-    return 256 * min(4, max(1, (512 * 1024**2 // (256 * 2)) // width))
+    tiles = (score_budget_mib * 1024**2 // (256 * 2)) // width
+    return 256 * min(max_query_rows // 256, max(1, tiles))
 
 
-def prefill_indexed_bytes(active, gather_rows, tile, index_bytes, *, max_row_keys=None, compressor=0):
+def prefill_indexed_bytes(
+    active, gather_rows, tile, index_bytes, *, max_row_keys=None, compressor=0, reusable_depth=0,
+):
     if not active:
         return compressor
     # Index-K is gathered once after publication. C1A Full can still be
@@ -484,16 +465,22 @@ def prefill_indexed_bytes(active, gather_rows, tile, index_bytes, *, max_row_key
     if max_row_keys is None:
         max_row_keys = gather_rows
     pending = 0
-    for start in range(0, active, tile):
+    reusable_slots = [0] * reusable_depth
+    for idx, start in enumerate(range(0, active, tile)):
         chunk = min(tile, active - start)
         rows = _qkv_rows(chunk)
         q = heap_align(rows * Q_WIDTH * 2)
         qb = _mx_bytes(rows, Q_LORA)
-        index, concurrent = index_bytes(chunk, max_row_keys)
+        if reusable_depth:
+            index, concurrent, reusable = index_bytes(chunk, max_row_keys)
+            slot = idx % reusable_depth
+            reusable_slots[slot] = max(reusable_slots[slot], reusable)
+        else:
+            index, concurrent = index_bytes(chunk, max_row_keys)
         payload, scales, scratch, out_scales, out = _mla_buffers(chunk)
         output = payload + scales + max(q + scratch, out_scales + out)
         pending += max(q + qb + index, concurrent + output)
-    return max(compressor, gathered) + pending
+    return max(compressor, gathered) + pending + sum(reusable_slots)
 
 
 def _attention_inputs(specs, args, extra_inputs):
@@ -510,7 +497,7 @@ def _attention_inputs(specs, args, extra_inputs):
     inputs = Path(args.golden_data) / "in"
     counts = torch.load(inputs / "kv_token_count.pt", map_location="cpu", weights_only=True)
     active = counts
-    names = ["history_slots", "q_window_indices"]
+    names = ["history_slots", "q_window_indices", "window_cache"]
     if C.CP_SIZE > 1:
         active = torch.load(inputs / "q_token_count.pt", map_location="cpu", weights_only=True)
         names.append("kv_write_slots")
@@ -543,8 +530,14 @@ class PrefillAttentionInputs:
             self.global_positions = heap_align(self.current * 4)
         self.entry = self.kv + self.merged + self.positions + self.global_positions
 
+        self.writers = self.owners = 0
+        if C.CP_SIZE == 1:
+            pages, rows = self.by_name["window_cache"].shape[-4:-2]
+            self.writers = heap_align(self.current * 4)
+            self.owners = heap_align(pages * rows * 4)
+
     def indexed_heap(self, peak):
-        entry = self.entry + _mx_bytes(_qkv_rows(max(self.local, self.current)), D)
+        entry = self.entry + self.writers + self.owners + _mx_bytes(_qkv_rows(max(self.local, self.current)), D)
         return prefill_ring_heap(max(peak, entry), entry=entry)
 
 
@@ -565,7 +558,12 @@ class PrefillIndexWorkspace:
         if C.CP_SIZE == 1:
             history = self.task()
             self.window = self.task(history, self.qa, self.positions)
-            self.publish = self.task(self.window)
+            clear = self.task()
+            claim = self.task(clear)
+            resolve = self.task(claim)
+            self.publish = self.task(self.window, resolve)
+            self.buffer(inputs.writers, claim, resolve, self.publish)
+            self.buffer(inputs.owners, clear, claim, resolve)
             self.kv_users.update((history, self.window))
         else:
             # CP first writes a local shard. Only the restore task writes the shared KV.

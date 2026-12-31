@@ -26,13 +26,14 @@ from compressor import (
     PREFILL_WIDE_K, PREFILL_WIDE_M, PREFILL_WIDE_N, STATE_WIDTH, c2a_compressor_project, c2a_pool_normalize,
     prefill_c2a_compressor, store_c2a_latent,
 )
-from input_pack import pack_c2a_metadata, prepare_c2a_metadata
+from input_pack import prefill_validation_bucket, pack_c2a_metadata, prepare_c2a_metadata, standalone_window_writers
 from hc import build_stacked_hc_specs, golden_prefill_attention_hc, mega_mhc
 from hc import (
     make_hc_inputs, golden_hc_head_norm, zero_bf16_padding,
 )
 from o_proj import o_proj, retire_prefill_signals
 from prefill_indexer import (
+    allocate_prefill_index_q,
     compare_compressed_topk, compare_prefill_output, dense_prefill_keys, dense_prefill_tile,
     golden_prefill_indexer, load_prefill_kv_native,
     pack_prefill_index_q, project_prefill_index_q, publish_c2a_index_key, score_prefill_dense_native,
@@ -112,6 +113,7 @@ def prefill_c2a_index_chunk(
     chunk_topk_indices: pl.Tensor,
     active: pl.Scalar[pl.INT32],
     positions: pl.Tensor,
+    logits_ready: pl.Scalar[pl.TASK_ID],
 ):
     """Native DeepInfer C2A dense index scoring for one query chunk.
 
@@ -120,6 +122,7 @@ def prefill_c2a_index_chunk(
     """
     # A shape bound avoids a length reduction or a readback on long requests.
     score_ready = pl.system.task_invalid()
+    logits_done = pl.system.task_invalid()
     if max_row_keys <= INDEX_TOPK:
         workers = pl.min(active, pl.system.available_aiv_count())
         # The short path no longer reads Index-K. Keep the cache publication
@@ -134,8 +137,11 @@ def prefill_c2a_index_chunk(
                 pl.store(selected, [row, 0], chunk_topk_indices)
         score_ready = mapped
     else:
-        projected = project_prefill_index_q(qb_payload, qb_scales, w_index_q, w_index_q_scale, active)
+        projected = allocate_prefill_index_q(active)
+        project_prefill_index_q(qb_payload, qb_scales, w_index_q, w_index_q_scale, projected, active)
         score_tile = dense_prefill_tile(max_row_keys, max_query_rows=8192, score_budget_mib=1024)
+        prev_done = pl.system.task_invalid()
+        prev2_done = logits_ready
         for start in pl.range(0, active, score_tile):
             count = pl.min(score_tile, active - start)
             end = start + count
@@ -145,16 +151,19 @@ def prefill_c2a_index_chunk(
                 projected[start:end, :], chunk_hidden[start:end, :], chunk_rope_cos, chunk_rope_sin,
                 w_index_score, scales, count, positions[start:end],
             )
-            scored = score_prefill_dense_native(
+            scored, select_done = score_prefill_dense_native(
                 query, scales, weights, index_kv, index_kv_sf, index_ks[start:end], index_ke[start:end],
-                index_klen[start:end], chunk_topk_indices[start:end, :], count, max_row_keys,
+                index_klen[start:end], chunk_topk_indices[start:end, :], count, max_row_keys, prev2_done,
             )
+            prev2_done = prev_done
+            prev_done = select_done
             # Score chunks can finish out of submission order.
             if start == 0:
                 score_ready = scored
             else:
                 score_ready = pl.system.task_dummy(deps=[score_ready, scored])
-    return score_ready
+        logits_done = prev_done
+    return score_ready, logits_done
 
 
 @pl.jit.inline(auto_scope=False)
@@ -197,7 +206,7 @@ def prefill_c2a_full(
     # Global KV metadata and cache.
     kv_rope_cos: pl.Tensor,
     kv_rope_sin: pl.Tensor,
-    kv_write_slots: pl.Tensor[[T_DYN], pl.INT64],
+    kv_write_slots: pl.Tensor[[T_DYN], pl.INT32],
     kv_token_count: pl.Scalar[pl.INT32],
     window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
     # Compressed cache publication.
@@ -263,11 +272,11 @@ def prefill_c2a_full(
         _latent, qb_payload, qb_scales = prefill_q_norm(
             projected, wq_norm, 0, kv_token_count, write_latent=False,
         )
-        score_ready = prefill_c2a_index_chunk(
+        score_ready, _logits_done = prefill_c2a_index_chunk(
             qb_payload, qb_scales, kv_hidden, kv_rope_cos, kv_rope_sin,
             w_index_q, w_index_q_scale, w_index_score, index_kv, index_kv_sf,
             index_ks, index_ke, index_klen, max_row_keys, published, q_topk_indices, kv_token_count,
-            positions=rope_positions,
+            positions=rope_positions, logits_ready=pl.system.task_invalid(),
         )
         # Both GEMMs need the Cube cores. Run main Q-B alongside vector TopK after scoring.
         q_rows = (kv_token_count + 255) // 256 * 256
@@ -391,6 +400,10 @@ def l2_prefill_c2a_full(
     kv_work = pl.create_tensor([pl.tensor.dim(history_slots, 0) + pl.tensor.dim(kv_hidden, 0) + pl.tensor.dim(main_slots, 0), HEAD_DIM], dtype=pl.BF16)
     merged_work = pl.create_tensor([pl.tensor.dim(q_window_indices, 0), 640], dtype=pl.INT32)
     mhc_rows = pl.tensor.dim(previous, 0)
+    bucket = prefill_validation_bucket(mhc_rows, kv_tokenactive, kv_tokenactive, history_slots, main_slots)
+    bucket = bucket * 1315423911 + pl.cast(pl.tensor.dim(index_block_table, 1), pl.UINT64)
+    bucket = bucket * 1315423911 + pl.cast(pl.tensor.dim(kv_query_start, 0), pl.UINT64)
+    pl.system.set_outer_calendar_hash(bucket)
     mhc_padded = (mhc_rows + PREFILL_QKV_M_TILE - 1) // PREFILL_QKV_M_TILE * PREFILL_QKV_M_TILE
     mhc_payload = pl.create_tensor([mhc_padded, D], dtype=pl.FP8E4M3FN)
     mhc_scales = pl.create_tensor([D // 64, mhc_padded], dtype=pl.INT16)
@@ -406,6 +419,7 @@ def l2_prefill_c2a_full(
         rope_positions, kv_tokenactive, pl.cast(pl.tensor.dim(state_cache, 0), pl.INT32),
         pl.tensor.dim(compressed_cache, 0) * C2A_STORAGE_ROWS,
     )
+    writers = standalone_window_writers(kv_write_slots, kv_tokenactive, window_cache)
     prefill_c2a_full(
         wq_a, wq_a_scale, wq_norm, wq_b, wq_b_scale,
         wkv, wkv_scale, wkv_norm, attn_sink,
@@ -415,7 +429,7 @@ def l2_prefill_c2a_full(
         w_index_q, w_index_q_scale, w_index_score,
         history_slots, main_slots, kv_work, merged_work, q_window_indices,
         index_ks, index_ke, index_klen,
-        kv_rope_cos, kv_rope_sin, kv_write_slots, kv_tokenactive,
+        kv_rope_cos, kv_rope_sin, writers, kv_tokenactive,
         window_cache,
         compressed_rope_cos, compressed_rope_sin, pair_metadata,
         kv_request_ids, kv_position_ids, kv_query_start,
@@ -862,6 +876,8 @@ def prefill_c2a_full_cp(
             index_scales=index_scales,
         )
         query_tile = dense_prefill_tile(max_row_keys, max_query_rows=1024, score_budget_mib=512)
+        prev_done = pl.system.task_invalid()
+        prev2_done = pl.system.task_invalid()
         for start in pl.range(0, q_token_count, query_tile):
             active = pl.min(query_tile, q_token_count - start)
             end = start + active
@@ -883,13 +899,15 @@ def prefill_c2a_full_cp(
             sin = q_rope_sin
             chunk_positions = q_positions[start:start + active]
             topk = q_topk_indices[start:end, :]
-            _score_ready = prefill_c2a_index_chunk(
+            _score_ready, logits_done = prefill_c2a_index_chunk(
                 qb_payload, qb_scales, q_hidden[start:end, :], cos, sin,
                 w_index_q, w_index_q_scale, w_index_score, index_kv, index_kv_sf,
                 index_ks[start:end], index_ke[start:end], index_klen[start:end],
                 max_row_keys, cache_ready[0], topk, active,
-                positions=chunk_positions,
+                positions=chunk_positions, logits_ready=prev2_done,
             )
+            prev2_done = prev_done
+            prev_done = logits_done
             indices = merged_work[start:end, :]
             _merged = merge_prefill_indices(indices, q_window_indices[start:end, :], topk, main_offset, active)
             payload = pl.create_tensor([pl.max(1, active), Q_WIDTH], dtype=pl.FP8E4M3FN)
@@ -1019,6 +1037,10 @@ def l2_prefill_c2a_full_cp(
     kv_work = pl.create_tensor([pl.tensor.dim(history_slots, 0) + pl.tensor.dim(kv_write_slots, 0) + pl.tensor.dim(main_slots, 0), HEAD_DIM], dtype=pl.BF16)
     merged_work = pl.create_tensor([pl.tensor.dim(q_window_indices, 0), 640], dtype=pl.INT32)
     mhc_rows = pl.tensor.dim(previous, 0)
+    bucket = prefill_validation_bucket(mhc_rows, q_tokenactive, kv_tokenactive, history_slots, main_slots)
+    bucket = bucket * 1315423911 + pl.cast(pl.tensor.dim(index_block_table, 1), pl.UINT64)
+    bucket = bucket * 1315423911 + pl.cast(pl.tensor.dim(kv_query_start, 0), pl.UINT64)
+    pl.system.set_outer_calendar_hash(bucket)
     mhc_padded = (mhc_rows + PREFILL_QKV_M_TILE - 1) // PREFILL_QKV_M_TILE * PREFILL_QKV_M_TILE
     mhc_payload = pl.create_tensor([mhc_padded, D], dtype=pl.FP8E4M3FN)
     mhc_scales = pl.create_tensor([D // 64, mhc_padded], dtype=pl.INT16)
@@ -1600,12 +1622,18 @@ def _compressor_bytes(local, current, count):
 
 def _index_bytes(chunk, keys):
     if keys <= INDEX_TOPK:
-        return 0, 0
+        return (0, 0) if CP_SIZE == 1 else (0, 0, 0)
     projected, scales, payload, weights = prefill_index_query_buffers(chunk)
-    # Independent score tiles can coexist. All but the last contain a multiple
-    # of 256 rows, so only the tail requires allocation padding.
-    logits = heap_align(chunk * prefill_dense_width(keys) * 2)
-    return scales + payload + weights + max(projected, logits), 0
+    width = prefill_dense_width(keys)
+    if CP_SIZE == 1:
+        # Double-buffered score tiles reuse BF16 logits after two iterations.
+        score_tile = prefill_dense_tile(keys, max_query_rows=8192, score_budget_mib=1024)
+        first = min(chunk, score_tile)
+        second = min(max(0, chunk - score_tile), score_tile)
+        logits = heap_align(first * width * 2) + (heap_align(second * width * 2) if second else 0)
+        return scales + payload + weights + max(projected, logits), 0
+    logits = heap_align(chunk * width * 2)
+    return scales + payload + weights + projected, 0, logits
 
 
 def c2a_full_workspace(local, current, count, active, keys, max_row_keys, requests):
@@ -1617,6 +1645,7 @@ def c2a_full_workspace(local, current, count, active, keys, max_row_keys, reques
     indexed = prefill_indexed_bytes(
         active, gather_rows, query_tile, _index_bytes,
         max_row_keys=max_row_keys, compressor=compressor,
+        reusable_depth=0 if CP_SIZE == 1 else 2,
     )
     return prefill_attention_peak(local, local, count, indexed=indexed)
 
@@ -1628,7 +1657,7 @@ def prefill_c2a_full_ring_heap(specs, args):
     peak = 0
     for count, active in inputs.workloads:
         work = c2a_full_workspace(inputs.local, inputs.current, count, active, inputs.keys, max_row_keys, requests)
-        peak = max(peak, inputs.entry + work)
+        peak = max(peak, inputs.entry + inputs.writers + inputs.owners + work)
     return inputs.indexed_heap(peak)
 
 
@@ -1640,7 +1669,7 @@ if __name__ == "__main__":
     from quant import packed_cache_compare
     from pypto.ir import DistributedConfig
 
-    from utils import parse_prefill_groups, prefill_index_validation_cases
+    from utils import check_prefill_heaps, parse_prefill_groups, prefill_index_validation_cases
 
     parser = argparse.ArgumentParser(description="DeepSeek V4.1 prefill C2A full")
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a5"], default="a5")
@@ -1741,9 +1770,15 @@ if __name__ == "__main__":
             ),
         }
 
-    for case in prefill_index_validation_cases(args, ratio=2):
+    def launch(case):
         specs = build_c2a_specs(case, entry, mode="full")
-        run_kwargs["config"]["ring_heap"] = prefill_c2a_full_ring_heap(specs, case)
+        return specs, dict(run_kwargs["config"], ring_heap=prefill_c2a_full_ring_heap(specs, case))
+
+    check_prefill_heaps(args, launch, (
+        (8192, [4096, 4096], 38751, (1,) * 4), (8192, [4096, 4096], 38752, (2, 1, 1, 1)),
+    ))
+    for case in prefill_index_validation_cases(args, ratio=2):
+        specs, run_kwargs["config"] = launch(case)
         result = run(
             specs=specs,
             compare_fn=compare_outputs((len(devices), case.tokens)),

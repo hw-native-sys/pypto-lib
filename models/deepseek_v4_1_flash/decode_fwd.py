@@ -117,11 +117,12 @@ PANEL_ROWS = FP4_PANEL_ROWS if PACK_ROUTED_WEIGHTS else 1
 WEIGHT_PANEL_BYTES = PANEL_ROWS * MX_PACKED_LANE_COLS
 NATIVE_W13 = _shape_options.routed_w13_layout == "native_w13"
 if NATIVE_W13 and (
-    (EP_SIZE, C.CP_SIZE, LM_HEAD_TP_SIZE, C.DECODE_BATCH, C.DECODE_SEQ) != (8, 1, 1, 16, 4)
-    or (WEIGHT_BANK_SIZE, N_LOCAL_EXPERTS, TOPK, MOE_TOKENS) != (40, 48, 6, 64)
+    (EP_SIZE, C.CP_SIZE, LM_HEAD_TP_SIZE, C.DECODE_BATCH) != (8, 1, 1, 16)
+    or C.DSPARK_SPEC_TOKENS not in C.DSPARK_SUPPORTED_K
+    or (WEIGHT_BANK_SIZE, N_LOCAL_EXPERTS, TOPK, MOE_TOKENS) != (40, 48, 6, C.DECODE_BATCH * C.DECODE_SEQ)
     or _shape_options.packed_routed_weights or PACK_ROUTED_WEIGHTS or _replay_shapes
 ):
-    raise ValueError("Native W13 requires full EP8/TP1/CP1 decode with 16 x 4 rows and unpanelled W2")
+    raise ValueError("Native W13 requires full EP8/TP1/CP1 decode with 16 requests and K in [1, 7] and unpanelled W2")
 W1_DEVICE_ROWS = 1 if NATIVE_W13 else MX_W1_PACKED_ROWS // PANEL_ROWS
 W2_DEVICE_ROWS = MX_W2_PACKED_ROWS // PANEL_ROWS
 W3_DEVICE_ROWS = 1 if NATIVE_W13 else MX_W3_PACKED_ROWS // PANEL_ROWS
@@ -1552,6 +1553,8 @@ def l2_generation_head(
     rank: pl.Scalar[pl.INT32],
 ) -> None:
     sampling_temperatures.bind_dynamic(0, B_DYN)
+    sample_rows = pl.tensor.dim(sampling_temperatures, 0)
+    pl.system.set_outer_calendar_hash(sample_rows)
     normalized = pl.create_tensor([DECODE_INPUT_MAX_TOKENS, D], dtype=pl.BF16)
     hc_head_norm(x_hc, pre_mix, final_norm_weight, normalized, worker_limit=64)
     lm_head(
@@ -1559,7 +1562,6 @@ def l2_generation_head(
         head_hidden, head_hidden_done, head_logits, head_logits_done, rank, GENERATION_LOGIT_ROWS,
     )
     clear_lm_head_signals(logits, head_hidden_done, head_logits_done)
-    sample_rows = pl.tensor.dim(sampling_temperatures, 0)
     sample(
         logits[:sample_rows, :], sampling_temperatures, sampling_top_ks, sampling_top_ps,
         sampling_seeds, sampling_positions, sampled_ids,

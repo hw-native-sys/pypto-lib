@@ -22,7 +22,7 @@ from config import (
     WINDOW_CACHE_BYTES,
 )
 from quant import MX_GROUP
-from utils import materialize_kernel_source
+from kernel_source import materialize_kernel_source
 
 LOCAL_H, HEAD_DIM = FLASH.num_attention_heads, FLASH.head_dim
 WIDTH = LOCAL_H * HEAD_DIM
@@ -150,6 +150,7 @@ def l2_decode_mla(
     active: pl.Scalar[pl.INT32], start: pl.Scalar[pl.INT32], compressed_keys: pl.Scalar[pl.INT32],
 ):
     # Slice the physical inputs to exercise nonzero offsets and poisoned padding.
+    pl.system.set_outer_calendar_hash(pl.cast(active, pl.INT64) * (INDEX_TOPK + 1) + compressed_keys)
     end = start + pl.max(1, active)
     query = q[start:end, :]
     window_indices = wi[start:end, :]
@@ -180,6 +181,7 @@ def l2_prefill_mla(
     rows = pl.tensor.dim(q, 0)
     cos.bind_dynamic(0, ROPE_ROWS_DYN)
     sin.bind_dynamic(0, ROPE_ROWS_DYN)
+    pl.system.set_outer_calendar_hash(rows)
     return prefill_mla(q, indices, kv, sink, cos, sin, positions, payload, scales, rows)
 
 

@@ -113,7 +113,7 @@ if N_LOCAL_EXPERTS <= 0 or not config.FLASH.num_experts_per_tok <= _test_experts
 
 from config import FLASH as M, DSPARK_NUM_EXPERTS_PER_TOK, EP_SIZE, MOE_TOKENS, MOE_RECV_MAX, T_DYN
 from gate import GATE_NATIVE_DECODE_ROWS, GATE_NATIVE_SUPPORTED, MEGA_GATE_MAX_SPLITS, mega_gate, mega_gate_eplb
-from utils import materialize_kernel_source
+from kernel_source import materialize_kernel_source
 from mega_moe import (
     MEGAMOE_INCLUDES, MEGAMOE_SOURCE,
     FP4_PANEL_ROWS, MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS,

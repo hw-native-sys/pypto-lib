@@ -6,10 +6,25 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+# ci: devices=2
+# ci: no-sim
 """Prefill sequence-parallel gather of contiguous token shards across the attention TP group."""
 
 import pypto.language as pl
 import pypto.language.distributed as pld
+
+if __name__ == "__main__":
+    import argparse
+    import config as C
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-p", "--platform", choices=["a2a3"], default="a2a3")
+    parser.add_argument("-d", "--device", required=True)
+    args = parser.parse_args()
+    devices = [int(value) for value in args.device.split(",")]
+    if len(devices) != 2 or len(set(devices)) != 2 or min(devices) < 0:
+        parser.error("input AllGather requires two distinct nonnegative device IDs")
+    C.configure(tp=2)
 
 from config import PREFILL_MAX_TOKENS, FLASH as M, TP_SIZE
 from config import SP_T_DYN, T_DYN
@@ -118,3 +133,63 @@ def make_prefill_sp_input_allgather(capacity=PREFILL_MAX_TOKENS):
 
 
 prefill_sp_input_allgather = make_prefill_sp_input_allgather()
+
+
+@pl.jit(auto_scope=False)
+def _gather_rank(
+    shard: pl.Tensor[[SP_T_DYN, D], pl.BF16],
+    window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
+    signal: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
+    hidden: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
+    rank: pl.Scalar[pl.INT32],
+    active: pl.Scalar[pl.INT32],
+):
+    shard.bind_dynamic(0, SP_T_DYN)
+    hidden.bind_dynamic(0, T_DYN)
+    return prefill_sp_input_allgather(shard, window, signal, hidden, 0, rank, active, 1)
+
+
+@pl.jit.host
+def _gather_group(
+    shards: pl.Tensor[[TP_SIZE, SP_T_DYN, D], pl.BF16],
+    gathered: pl.Out[pl.Tensor[[TP_SIZE, T_DYN, D], pl.BF16]],
+    active: pl.Scalar[pl.INT32],
+):
+    shards.bind_dynamic(1, SP_T_DYN)
+    gathered.bind_dynamic(1, T_DYN)
+    data = pld.alloc_window_buffer([PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
+    flags = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
+    for rank in pl.range(pld.world_size()):
+        window = pld.window(data, [PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
+        signal = pld.window(flags, [TP_SIZE, 1], dtype=pl.INT32)
+        _gather_rank(shards[rank], window, signal, gathered[rank], rank, active, device=rank)
+
+
+def validate(device_ids):
+    """Use distinct shards and a partial tile in the second shard."""
+    import torch
+    from golden import ScalarSpec, TensorSpec, run
+    from pypto.ir import DistributedConfig
+
+    rows = 2 * SP_ROW_TILE
+    active = TP_SIZE * rows - 3
+    shards = torch.arange(TP_SIZE * rows * D).remainder(251).reshape(TP_SIZE, rows, D).bfloat16()
+
+    def reference(tensors):
+        expected = shards.flatten(0, 1).clone()
+        expected[active:] = 0
+        tensors["gathered"].copy_(expected.expand(TP_SIZE, -1, -1))
+
+    result = run(fn=_gather_group, specs=[
+        TensorSpec("shards", list(shards.shape), torch.bfloat16, init_value=shards),
+        TensorSpec("gathered", [TP_SIZE, TP_SIZE * rows, D], torch.bfloat16),
+        ScalarSpec("active", torch.int32, active),
+    ], golden_fn=reference, rtol=0, atol=0,
+        config=dict(backend_type="a2a3", execution_mode=False,
+                    distributed_config=DistributedConfig(device_ids=device_ids, num_sub_workers=0)))
+    if not result.passed:
+        raise RuntimeError(result.error or "input AllGather failed")
+
+
+if __name__ == "__main__":
+    validate(devices)

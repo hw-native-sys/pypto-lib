@@ -92,9 +92,11 @@ ranks in that round, then take the median across measured rounds. If the
 user requests the mean, average the same per-round maxima. The rank with
 the longest total can change from round to round.
 
-- Record the rank start gate reported by Golden. Compare runs with matching
-  synchronization modes, metrics, warmup and measurement counts. Rebuild
-  baselines that only recorded a single rank's summary.
+- Record the runtime and start behavior. A5 host_build_graph follows the
+  program's dependencies. Other local hardware runtimes can use Golden's
+  HCCL stream barrier. Compare runs with matching start behavior, metrics,
+  warmup and measurement counts. Rebuild baselines that only recorded a
+  single rank's summary.
 - Preserve per-rank samples to diagnose startup jitter, imbalance and waits
   during execution. Do not subtract waits or select a rank for the benchmark.
 - Require complete rank and round data. Flattened samples and individual

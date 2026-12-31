@@ -34,6 +34,7 @@ from .config import (
 from .config import (
     COMPRESSED_CACHE_BYTES,
     DSPARK_INCLUDE_DIR,
+    HAS_OUTER_CALENDAR_HASH,
     DSPARK_SPEC_TOKENS,
     LOCAL_H,
     LOCAL_O_GROUPS,
@@ -85,7 +86,6 @@ MERGE_STRIP_SCALE_BYTES = T_PAD * MERGE_STRIP_SCALE_GROUPS
 
 _MESH_REUSE_SOURCE = Path(__file__).parent / "kernels" / "mega_mesh_reuse_attn_tp8.cpp"
 MESH_REUSE_WORKSPACE_BYTES = 1080832 if DSPARK_SPEC_TOKENS == 5 else 1249792
-GATHER_PASSES = 1 if DSPARK_SPEC_TOKENS == 5 else 2
 
 
 @pl.jit.extern(core_type="mixed", aic_source=_MESH_REUSE_SOURCE, aiv_source=_MESH_REUSE_SOURCE,
@@ -130,6 +130,58 @@ def mega_mesh_reuse_attn_tp8(
     tokens: pl.Scalar[pl.INT32],
 ):
     """Reduce the previous MoE partial and run TP8 reuse attention through O-B."""
+    ...
+
+
+_PAIR_SOURCE = Path(__file__).parent / "kernels" / "mega_reuse_layer_tp8.cpp"
+
+
+@pl.jit.extern(core_type="mixed", aic_source=_PAIR_SOURCE, aiv_source=_PAIR_SOURCE,
+               include_dirs=(pto_isa_include_dir(), DSPARK_INCLUDE_DIR), dual_aiv_dispatch=True)
+def mega_reuse_layer_tp8(
+    attn_norm_weight: pl.Tensor,
+    hc_attn_fn: pl.Tensor,
+    hc_attn_scale: pl.Tensor,
+    hc_attn_base: pl.Tensor,
+    wq_a: pl.Tensor,
+    wq_a_scale: pl.Tensor,
+    q_norm_weight: pl.Tensor,
+    wq_b: pl.Tensor,
+    wq_b_scale: pl.Tensor,
+    wkv: pl.Tensor,
+    wkv_scale: pl.Tensor,
+    kv_norm_weight: pl.Tensor,
+    attn_sink: pl.Tensor,
+    wo_a: pl.Tensor,
+    wo_a_scale: pl.Tensor,
+    wo_b: pl.Tensor,
+    wo_b_scale: pl.Tensor,
+    rope_cs: pl.Tensor,
+    source_mix: pl.Tensor,
+    window_slots: pl.Tensor,
+    window_indices: pl.Tensor,
+    compressed_indices: pl.Tensor,
+    compressed_cache: pl.Tensor,
+    attention_hidden: pl.InOut[pl.Tensor],
+    moe_hc_mix: pl.InOut[pl.Tensor],
+    window_cache: pl.InOut[pl.Tensor],
+    mesh_window: pl.InOut[pl.Tensor],
+    mesh_signal: pl.InOut[pl.Tensor],
+    x_hc: pl.InOut[pl.Tensor],
+    partial_bf16: pl.InOut[pl.Tensor],
+    pre_mix: pl.InOut[pl.Tensor],
+    workspace: pl.InOut[pl.Tensor],
+    win_ctx: pl.Scalar[pl.INT64],
+    sig_ctx: pl.Scalar[pl.INT64],
+    rank: pl.Scalar[pl.INT32],
+    epoch: pl.Scalar[pl.INT32],
+    tokens: pl.Scalar[pl.INT32],
+    attn_epoch: pl.Scalar[pl.INT32],
+    slots: pl.Scalar[pl.INT32],
+    layers: pl.Scalar[pl.INT32],
+    banks: pl.Scalar[pl.INT32],
+):
+    """Run a source tail or reuse attention and the packed TP8 MoE for each layer."""
     ...
 
 
@@ -529,7 +581,7 @@ def mega_sparse_attn_o_proj_hc_post(
     workers = pl.system.available_cluster_count()
     use_mega = pl.cast(0, pl.INT32)
     if compressed_keys == MEGA_ATTN_KEYS:
-        if num_tokens > 0 and num_tokens * 5 <= workers * GATHER_PASSES:
+        if num_tokens > 0 and num_tokens <= 8 and workers == 32:
             use_mega = pl.cast(1, pl.INT32)
         # Keep the inspection buffer live across the runtime branch.
         partials_rows = pl.max(1, num_tokens * 5 * use_mega)
@@ -758,6 +810,8 @@ def projection_rank(
     num_tokens: pl.Scalar[pl.INT32],
     rank: pl.Scalar[pl.INT32],
 ):
+    if HAS_OUTER_CALENDAR_HASH:
+        pl.system.set_outer_calendar_hash(num_tokens)
     attended = pl.create_tensor([T_PAD, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     output, scales, use_split, partials = mega_sparse_attn_o_proj_hc_post(
         query, window_ids, window, compressed_ids, compressed, sink, attended,
