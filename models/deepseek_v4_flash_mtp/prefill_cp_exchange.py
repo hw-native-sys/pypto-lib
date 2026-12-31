@@ -55,15 +55,13 @@ from prefill_indexer_compressor import (
     HEAD_DIM as INNER_HEAD_DIM,
     INNER_STATE_BLOCK_SIZE,
 )
-from prefill_sparse_attn import (
-    HCA_MAX_COMPRESSED_ROWS,
-    PREFILL_SPARSE_PAD,
-)
+from prefill_sparse_attn import PREFILL_SPARSE_PAD
 
 HCA_STATE_BLOCKS_DYN = pl.dynamic("CP_HCA_STATE_BLOCKS_DYN")
 CP_CMP_BLOCK_NUM_DYN = pl.dynamic("CP_CMP_BLOCK_NUM_DYN")
 CP_CMP_ROWS_DYN = pl.dynamic("CP_CMP_ROWS_DYN")
 CP_CMP_STORAGE_BLOCK_SIZE_DYN = pl.dynamic("CP_CMP_STORAGE_BLOCK_SIZE_DYN")
+HCA_ATTN_CMP_ROWS_DYN = pl.dynamic("HCA_ATTN_CMP_ROWS_DYN")
 HCA_RAW_BLOCKS_DYN = pl.dynamic("CP_HCA_HISTORY_RAW_BLOCKS_DYN")
 
 # model config
@@ -447,7 +445,7 @@ def _prefill_cp_hca_history_exchange(
     consumed: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
     history_raw: pl.Out[pl.Tensor[[TAIL_ROWS, HEAD_DIM], pl.BF16]],
     history_state: pl.Out[pl.Tensor[[TAIL_ROWS, COMPRESS_STATE_DIM], pl.FP32]],
-    history_cmp: pl.InOut[pl.Tensor[[HCA_MAX_COMPRESSED_ROWS, HEAD_DIM], pl.BF16]],
+    history_cmp: pl.InOut[pl.Tensor[[HCA_ATTN_CMP_ROWS_DYN, HEAD_DIM], pl.BF16]],
     base: pl.Scalar[pl.INT32],
     history_count: pl.Scalar[pl.INT32],
     cache_owner_rank: pl.Scalar[pl.INT32],
@@ -567,7 +565,7 @@ def _prefill_cp_hca_compact_exchange_commit_wave(
     consumed: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
     cmp_kv: pl.InOut[pl.Tensor[[CP_CMP_ROWS_DYN, HEAD_DIM], pl.BF16]],
     compress_state: pl.InOut[pl.Tensor[[HCA_STATE_BLOCKS_DYN, HCA_STATE_BLOCK_SIZE, COMPRESS_STATE_DIM], pl.FP32]],
-    attn_cmp_kv: pl.InOut[pl.Tensor[[HCA_MAX_COMPRESSED_ROWS, HEAD_DIM], pl.BF16]],
+    attn_cmp_kv: pl.InOut[pl.Tensor[[HCA_ATTN_CMP_ROWS_DYN, HEAD_DIM], pl.BF16]],
     cache_owner_rank: pl.Scalar[pl.INT32],
     my_rank: pl.Scalar[pl.INT32],
     payload_epoch: pl.Scalar[pl.INT32],
@@ -641,7 +639,7 @@ def _prefill_cp_hca_compact_exchange_commit_wave(
                 logical_slot = pl.read(cmp_meta_window, [cmp_source_row, 3])
                 if valid > 0:
                     if meta_segment == segment:
-                        if logical_slot >= 0 and logical_slot < HCA_MAX_COMPRESSED_ROWS:
+                        if logical_slot >= 0 and logical_slot < pl.tensor.dim(attn_cmp_kv, 0):
                             cmp_row_tile = cmp_window[cmp_source_row : cmp_source_row + 1, 0:HEAD_DIM]
                             attn_cmp_kv[logical_slot:logical_slot + 1, :] = cmp_row_tile
                             if my_rank == cache_owner_rank:

@@ -13,6 +13,7 @@ import sys
 
 import pypto.language as pl
 import pypto.language.distributed as pld
+from pypto import passes
 from pypto.ir import DistributedConfig
 
 from config import FLASH as M
@@ -20,6 +21,10 @@ from config import FLASH as M
 # model config
 TAIL_ROWS = 128
 HEAD_DIM = M.head_dim
+
+# Select the fixed-request schedule at the compilation boundary.
+_context = passes.PassContext.current()
+PREFILL_HOST_PLAN = _context is not None and _context.get_runtime() == passes.RuntimeKind.HOST_BUILD_GRAPH
 
 # CP layout
 CP_CHOICES = (1, 2, 4, 8, 16)
@@ -55,9 +60,75 @@ MAX_SEGMENT_TILES = (
     min(4, max(1, -(-_REQUEST_TOKENS // (NUM_SEGMENTS * TAIL_ROWS)))) if _REQUEST_TOKENS > 0 else 4
 )
 CP_PREFILL_CMP_BLOCK_NUM = NUM_SEGMENTS * MAX_SEGMENT_TILES
+# The logical request bound can be smaller than the padded CP storage. Keep
+# both: routing needs the former, while attention addresses the latter.
+REQUEST_TOKEN_CAPACITY = (
+    min(_REQUEST_TOKENS, NUM_SEGMENTS * MAX_SEGMENT_TILES * TAIL_ROWS)
+    if _REQUEST_TOKENS > 0 else NUM_SEGMENTS * MAX_SEGMENT_TILES * TAIL_ROWS
+)
 
 # Rank-major tail-window rows.
 CP_TAIL_WINDOW_ROWS = NUM_SEGMENTS * TAIL_ROWS
+
+
+@pl.jit.inline
+def cp_part_tokens(
+    first_tokens: pl.Scalar[pl.INT32],
+    second_tokens: pl.Scalar[pl.INT32],
+    part: pl.Scalar[pl.INDEX],
+) -> pl.Scalar[pl.INT32]:
+    tokens = first_tokens
+    if part != 0:
+        tokens = second_tokens
+    return tokens
+
+
+@pl.jit.inline
+def cp_tile_tokens(
+    first_tokens: pl.Scalar[pl.INT32],
+    second_tokens: pl.Scalar[pl.INT32],
+    part: pl.Scalar[pl.INDEX],
+    tile: pl.Scalar[pl.INDEX],
+    tile_rows: pl.Scalar[pl.INDEX],
+) -> pl.Scalar[pl.INT32]:
+    tokens = cp_part_tokens(first_tokens, second_tokens, part)
+    return pl.cast(pl.max(0, pl.min(tile_rows, tokens - tile * tile_rows)), pl.INT32)
+
+
+@pl.jit.inline
+def cp_segment_tokens(
+    request_length: pl.Scalar[pl.INT32],
+    segment: pl.Scalar[pl.INDEX],
+    cp_size: pl.Scalar[pl.INDEX],
+    tile_rows: pl.Scalar[pl.INDEX],
+) -> pl.Scalar[pl.INT32]:
+    span = pl.max(tile_rows, (request_length + 2 * cp_size - 1) // (2 * cp_size))
+    return pl.cast(pl.max(0, pl.min(span, request_length - segment * span)), pl.INT32)
+
+
+@pl.jit.inline
+def cp_segment_index(
+    my_rank: pl.Scalar[pl.INT32],
+    part: pl.Scalar[pl.INDEX],
+    cp_size: pl.Scalar[pl.INDEX],
+) -> pl.Scalar[pl.INT32]:
+    segment = my_rank
+    if part != 0:
+        segment = pl.cast(2 * cp_size - 1 - my_rank, pl.INT32)
+    return segment
+
+
+@pl.jit.inline
+def cp_predecessor_tokens(
+    request_length: pl.Scalar[pl.INT32],
+    segment: pl.Scalar[pl.INDEX],
+    cp_size: pl.Scalar[pl.INDEX],
+    tile_rows: pl.Scalar[pl.INDEX],
+) -> pl.Scalar[pl.INT32]:
+    tokens = pl.cast(0, pl.INT32)
+    if segment > 0:
+        tokens = pl.cast(pl.min(tile_rows, cp_segment_tokens(request_length, segment - 1, cp_size, tile_rows)), pl.INT32)
+    return tokens
 
 
 def cp_segment_layout(num_tokens: int, cp_size: int = CP_SIZE, *, prefix: int = 0):

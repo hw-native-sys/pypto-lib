@@ -192,6 +192,26 @@ standalone forms cannot drift. `decode_prepare` lowers the packed input
 IDs and the paged-cache metadata on device; `utils` is its host-side torch
 counterpart used by the test fixtures.
 
+## Fixed-request HBG and KERNEL integration
+
+PROGRAM exposes tensor-only prefill and decode entries. The host reads request
+lengths and positions from CPU input metadata. The fixed prefill schedule
+supports one fresh request (`request_start == 0`) with at most
+`REQUEST_TOKEN_CAPACITY` tokens. Set the runtime pass context before the
+first model import so the JIT definitions capture the intended schedule.
+The compile probe starts a fresh process for each runtime. TMR supports
+device-driven prefill.
+
+KERNEL exposes rank-local prefill (including the LM head) and decode.
+For fixed prefill, all ranks must supply the same request length, start and active
+owner. These scalars must agree with the owner's live token count and positions
+used for scatter and gather. Rank-local decode takes the live count as a scalar.
+Each rank provides zero-initialized communication counters for the first call;
+LM head clears them after each round. The caller owns the communication windows,
+execution stream and ACL Graphs. Keep the input and cache addresses stable and
+update their contents before replay. Eager and capture/replay support both HBG
+and TMR for the eight-rank, single-sequence 128-input/16-output serving workload.
+
 ## How it was optimized
 
 [DeepSeek V4 decode optimization](decode_optimization.md)
