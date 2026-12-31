@@ -94,72 +94,107 @@ __simd_callee__ inline void reorder_blocks(__ubuf__ float *rows, __ubuf__ float 
     }
 }
 
-// Broadcast each K block across eight rows. Accumulate even and
-// odd blocks independently, then reduce eight products per row.
+// Each 8 x 8 state block contributes to one of two ordered FP32 sums.
+// Read Q against the updated state before decaying it for the next K.
+template <int I, bool Emit, bool Predict, int S>
+__simd_callee__ inline void advance_block(__ubuf__ ScanTile<S, 16> *b, int t, vector_f32 &state,
+                                          vector_f32 &delta, vector_f32 &out, vector_f32 &pred) {
+    auto all = pset_b32(PAT_ALL);
+    vector_f32 key, query, decay, next;
+    if constexpr (Emit) {
+        vlds(key, b->qkd + S * DK + t * DK, 8 * I, BLK);
+        vlds(query, b->qkd + t * DK, 8 * I, BLK);
+    }
+    if constexpr (Predict) {
+        int pos = t + (Emit ? 1 : 0);
+        vlds(decay, b->qkd + 2 * S * DK + pos * DK, 8 * I, BLK);
+        vlds(next, b->qkd + S * DK + pos * DK, 8 * I, BLK);
+    }
+    if constexpr (Emit) {
+        vmula(state, key, delta, all);
+        vmula(out, query, state, all);
+    }
+    if constexpr (Predict) {
+        vmul(state, state, decay, all, MODE_ZEROING);
+        vmula(pred, next, state, all);
+    }
+}
+
+template <int Half, int S>
+__simd_callee__ inline void correct_rows(__ubuf__ ScanTile<S, 16> *b, int t, vector_u32 &row,
+                                         vector_f32 (&pred)[4], vector_f32 (&delta)[2]) {
+    auto all = pset_b32(PAT_ALL);
+    vector_f32 beta, value, sum;
+    vlds(beta, b->beta, t, BRC_B32);
+    vlds(value, b->v, t * 16 + 8 * Half, BLK);
+    vadd(sum, pred[2 * Half], pred[2 * Half + 1], all, MODE_ZEROING);
+    vcgadd(sum, sum, all, MODE_ZEROING);
+    vsub(sum, value, sum, all, MODE_ZEROING);
+    vmul(sum, sum, beta, all, MODE_ZEROING);
+    vselr((vector_u32 &)delta[Half], (vector_u32 &)sum, row);
+}
+
+// The two groups of eight value rows have no cross-group dependency.
+// While one group advances, form the other's correction from its K product.
+template <int Half, bool Emit, bool Predict, int S>
+__simd_callee__ inline void scan_half(__ubuf__ ScanTile<S, 16> *b, int t, vector_u32 &row,
+                                      vector_f32 (&z)[16], vector_f32 (&pred)[4], vector_f32 (&delta)[2]) {
+    constexpr int First = 8 * Half;
+    constexpr int Pair = 2 * Half;
+    vector_f32 even, odd;
+    if constexpr (Emit) {
+        vbr(even, 0.f);
+        vbr(odd, 0.f);
+    }
+    if constexpr (Predict) {
+        vbr(pred[Pair], 0.f);
+        vbr(pred[Pair + 1], 0.f);
+    }
+    advance_block<0, Emit, Predict>(b, t, z[First + 0], delta[Half], even, pred[Pair]);
+    advance_block<1, Emit, Predict>(b, t, z[First + 1], delta[Half], odd, pred[Pair + 1]);
+    advance_block<2, Emit, Predict>(b, t, z[First + 2], delta[Half], even, pred[Pair]);
+    advance_block<3, Emit, Predict>(b, t, z[First + 3], delta[Half], odd, pred[Pair + 1]);
+    advance_block<4, Emit, Predict>(b, t, z[First + 4], delta[Half], even, pred[Pair]);
+    // Interleave the other group's reduction and broadcast with
+    // the final three blocks. Keep the column order within each row.
+    if constexpr (Half == 0 && Emit)
+        correct_rows<1>(b, t, row, pred, delta);
+    if constexpr (Half == 1 && Predict)
+        correct_rows<0>(b, t + (Emit ? 1 : 0), row, pred, delta);
+    advance_block<5, Emit, Predict>(b, t, z[First + 5], delta[Half], odd, pred[Pair + 1]);
+    advance_block<6, Emit, Predict>(b, t, z[First + 6], delta[Half], even, pred[Pair]);
+    advance_block<7, Emit, Predict>(b, t, z[First + 7], delta[Half], odd, pred[Pair + 1]);
+    if constexpr (Emit) {
+        auto all = pset_b32(PAT_ALL);
+        auto block = pset_b32(PAT_VL8);
+        vadd(even, even, odd, all, MODE_ZEROING);
+        vcgadd(even, even, all, MODE_ZEROING);
+        vsts(even, b->y, t * 16 + First, NORM_B32, block);
+    }
+}
+
 template <int S>
 __simd_callee__ inline void advance_blocks(__ubuf__ ScanTile<S, 16> *b, __ubuf__ float *state, uint16_t live) {
     auto all = pset_b32(PAT_ALL);
-    auto block = pset_b32(PAT_VL8);
     vector_u32 row;
     vci((vector_s32 &)row, 0, INC_ORDER);
     vshrs(row, row, 3, all, MODE_ZEROING);
-    vector_f32 z[16];
+    vector_f32 z[16], pred[4], delta[2];
 #pragma unroll
     for (uint16_t i = 0; i < 16; ++i)
         vlds(z[i], state, i * 64, NORM);
-    for (uint16_t t = 0; t < live; ++t) {
-        auto q = b->qkd + t * DK;
-        auto k = q + S * DK;
-        auto decay = k + S * DK;
-        vector_f32 dot[4], delta[2], keys[8];
-#pragma unroll
-        for (uint16_t i = 0; i < 4; ++i)
-            vbr(dot[i], 0.f);
-#pragma unroll
-        for (uint16_t i = 0; i < 8; ++i) {
-            vector_f32 d;
-            vlds(keys[i], k, i * 8, BLK);
-            vlds(d, decay, i * 8, BLK);
-#pragma unroll
-            for (uint16_t j = 0; j < 2; ++j) {
-                int r = j * 8 + i;
-                vmul(z[r], z[r], d, all, MODE_ZEROING);
-                vmula(dot[(i % 2) * 2 + j], keys[i], z[r], all);
-            }
-        }
-        vector_f32 beta;
-        vlds(beta, b->beta, t, BRC_B32);
-#pragma unroll
-        for (uint16_t j = 0; j < 2; ++j) {
-            vector_f32 val;
-            vlds(val, b->v, t * 16 + j * 8, BLK);
-            vadd(dot[j], dot[j], dot[j + 2], all, MODE_ZEROING);
-            vcgadd(dot[j], dot[j], all, MODE_ZEROING);
-            vsub(dot[j], val, dot[j], all, MODE_ZEROING);
-            vmul(dot[j], dot[j], beta, all, MODE_ZEROING);
-            vselr((vector_u32 &)delta[j], (vector_u32 &)dot[j], row);
-        }
-#pragma unroll
-        for (uint16_t i = 0; i < 4; ++i)
-            vbr(dot[i], 0.f);
-#pragma unroll
-        for (uint16_t i = 0; i < 8; ++i) {
-            vector_f32 query;
-            vlds(query, q, i * 8, BLK);
-#pragma unroll
-            for (uint16_t j = 0; j < 2; ++j) {
-                int r = j * 8 + i;
-                vmula(z[r], keys[i], delta[j], all);
-                vmula(dot[(i % 2) * 2 + j], query, z[r], all);
-            }
-        }
-#pragma unroll
-        for (uint16_t j = 0; j < 2; ++j) {
-            vadd(dot[j], dot[j], dot[j + 2], all, MODE_ZEROING);
-            vcgadd(dot[j], dot[j], all, MODE_ZEROING);
-            vsts(dot[j], b->y, t * 16 + j * 8, NORM_B32, block);
-        }
+    // Prime both K products and the correction for rows 0..7. In the
+    // loop, rows 0..7 prepare the correction for rows 8..15 at t,
+    // then rows 8..15 prepare the correction for rows 0..7 at t + 1.
+    scan_half<0, false, true>(b, 0, row, z, pred, delta);
+    scan_half<1, false, true>(b, 0, row, z, pred, delta);
+    for (uint16_t t = 0; t + 1 < live; ++t) {
+        scan_half<0, true, true>(b, t, row, z, pred, delta);
+        scan_half<1, true, true>(b, t, row, z, pred, delta);
     }
+    // The last token needs only the output pass, also for a single-token tile.
+    scan_half<0, true, false>(b, live - 1, row, z, pred, delta);
+    scan_half<1, true, false>(b, live - 1, row, z, pred, delta);
 #pragma unroll
     for (uint16_t i = 0; i < 16; ++i)
         vsts(z[i], state, i * 64, NORM_B32, all);
@@ -222,31 +257,54 @@ __simd_callee__ inline void scan_columns(__ubuf__ ScanTile<S, DV> *b, __ubuf__ f
     }
     mem_bar(VST_VLD);
     for (uint16_t col = 0; col < static_cast<uint16_t>(DK); col += 2) {
+        vector_f32 z[4], next_state[4];
+        // Start the two rank-one updates together. Each column holds
+        // two independent vectors of 64 value rows.
 #pragma unroll
         for (uint16_t i = 0; i < 2; ++i) {
-            vector_f32 key, query, weight, upcoming;
-            if constexpr (Emit) {
+            vector_f32 key;
+            if constexpr (Emit)
                 vlds(key, k, col + i, BRC_B32);
-                vlds(query, q, col + i, BRC_B32);
-            }
-            if constexpr (Prepare) {
-                vlds(weight, decay, col + i, BRC_B32);
-                vlds(upcoming, next, col + i, BRC_B32);
-            }
 #pragma unroll
             for (uint16_t j = 0; j < 2; ++j) {
-                int pos = (col + i) * StatePitch + j * 64;
-                vector_f32 z;
-                vlds(z, state, pos, NORM);
-                if constexpr (Emit) {
-                    vmula(z, key, delta[j], all);
-                    vmula(out[2 * i + j], query, z, all);
-                }
-                if constexpr (Prepare) {
-                    vmul(z, z, weight, all, MODE_ZEROING);
-                    vmula(dot[2 * i + j], upcoming, z, all);
-                }
-                vsts(z, state, pos, NORM_B32, all);
+                int r = 2 * i + j;
+                vlds(z[r], state, (col + i) * StatePitch + j * 64, NORM);
+                if constexpr (Emit)
+                    vmula(z[r], key, delta[j], all);
+            }
+        }
+        // Compute the Q product and the next decayed state from
+        // the same updated column.
+#pragma unroll
+        for (uint16_t i = 0; i < 2; ++i) {
+            vector_f32 query, weight;
+            if constexpr (Emit)
+                vlds(query, q, col + i, BRC_B32);
+            if constexpr (Prepare)
+                vlds(weight, decay, col + i, BRC_B32);
+#pragma unroll
+            for (uint16_t j = 0; j < 2; ++j) {
+                int r = 2 * i + j;
+                if constexpr (Prepare)
+                    vmul(next_state[r], z[r], weight, all, MODE_ZEROING);
+                else
+                    next_state[r] = z[r];
+                if constexpr (Emit)
+                    vmula(out[r], query, z[r], all);
+            }
+        }
+        // Only the decayed state is needed by the following K product.
+#pragma unroll
+        for (uint16_t i = 0; i < 2; ++i) {
+            vector_f32 upcoming;
+            if constexpr (Prepare)
+                vlds(upcoming, next, col + i, BRC_B32);
+#pragma unroll
+            for (uint16_t j = 0; j < 2; ++j) {
+                int r = 2 * i + j;
+                if constexpr (Prepare)
+                    vmula(dot[r], upcoming, next_state[r], all);
+                vsts(next_state[r], state, (col + i) * StatePitch + j * 64, NORM_B32, all);
             }
         }
     }
@@ -266,7 +324,8 @@ template <int S>
 __simd_callee__ inline void advance_columns(__ubuf__ ScanTile<S, DV> *b, __ubuf__ float *state, uint16_t live) {
     vector_f32 low, high;
     scan_columns<false, true>(b, state, 0, low, high);
-    for (uint16_t t = 0; t + 1 < live; ++t)
+    // The steady loop covers all live tokens except the last.
+    for (int t = 0; t < live - 1; ++t)
         scan_columns<true, true>(b, state, t, low, high);
     scan_columns<true, false>(b, state, live - 1, low, high);
 }
