@@ -100,6 +100,9 @@ TASK_QUEUE_ENABLE=0 python -m models.Kimi.prefill --device "$TASK_DEVICE" \
 ```
 
 The default case covers two complete chunks and a one-token tail.
+Use `--tokens 385` to check decay writeback when workers process more
+than one chunk. On a 32-worker device, the six heads of the final
+one-token chunk reuse workers that processed a full chunk.
 Use `--tokens 65 --lower-bound -0.1` at generation time to keep a
 measurable contribution from the prefix across the chunk boundary.
 The independent Torch reference uses a triangular solve. Validation

@@ -19,7 +19,7 @@ constexpr int Gram = 0, Result = 32768;
 constexpr int Data = 0, Gate = 16384, Norm = 32768, Log = 65536, Fix = 98304, Rows = 114688;
 constexpr int Packed = 131072, LeftBuf = 147968, RightBuf = 181760, Extra = 198656, Aux = 215552;
 constexpr int Bias = Aux, Rate = Bias + 512, Beta = Rate + 32, Weight = Beta + 128, Factor = Weight + 256;
-constexpr int RowScales = Factor + Dim * sizeof(float);
+constexpr int RowScales = Factor + 2 * Dim * sizeof(float);
 constexpr float Scale = 0.08838834764831845f;
 
 #ifdef __DAV_VEC__
@@ -399,6 +399,10 @@ __aicore__ inline void chunk(__gm__ BF *q, __gm__ BF *k, __gm__ BF *v, __gm__ BF
     int lane = get_subblockid();
     int bank = (index / get_block_num()) & 1;
     auto raw = ub<BF>(bank ? Next : Data);
+    // A short next chunk can finish its prefix while MTE3 still
+    // reads this chunk's decay. The next pipe barrier drains that
+    // store before the same bank is used again.
+    auto factor = ub<float>(Factor) + bank * Dim;
     auto gate = ub<BF>(Gate);
     auto norm = ub<float>(Norm);
     auto log = ub<float>(Log);
@@ -412,7 +416,7 @@ __aicore__ inline void chunk(__gm__ BF *q, __gm__ BF *k, __gm__ BF *v, __gm__ BF
     if (!lane)
         beta_sigmoid(ub<BF>(Beta), ub<float>(Weight), n);
     normalize(raw, norm, n);
-    prefix(gate, ub<float>(Bias), ub<float>(Rate), log, ub<float>(Factor), n, lower);
+    prefix(gate, ub<float>(Bias), ub<float>(Rate), log, factor, n, lower);
     pipe_barrier(PIPE_ALL);
     int next = index + get_block_num();
     if (next / Heads * Chunk < tokens)
@@ -447,7 +451,7 @@ __aicore__ inline void chunk(__gm__ BF *q, __gm__ BF *k, __gm__ BF *v, __gm__ BF
         to_l1(Keys, extra, Dim / 16, Chunk, 1, 0);
         set_intra_block(PIPE_MTE3, 5);
     } else
-        store(decay + part * Dim, ub<float>(Factor), 1, Dim, Dim);
+        store(decay + part * Dim, factor, 1, Dim, Dim);
     wait_intra_block(PIPE_V, 2);
     if (!lane) {
         solve(ub<float>(Fix), ub<float>(Weight), ub<float>(Rows), raw, n);
