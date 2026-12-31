@@ -235,7 +235,6 @@ def _start_report(args):
             or not isinstance(previous.get("results"), list)
         ):
             raise ValueError("Refusing to replace an unrelated output file")
-    _publish(path, {"results": [], "native_match": False if args.reference else None})
 
 
 @contextmanager
@@ -253,12 +252,10 @@ def _finalize(action):
 
 
 def _save_report(report, args):
-    # Keep failed runs for diagnosis without treating them as timing controls.
-    report["native_match"] = False if args.reference else None
-    with _finalize(lambda: _publish(args.output, report)):
-        _check(report["results"], args)
-        if args.reference:
-            report["native_match"] = True
+    # Leave the last valid report untouched if validation or staging fails.
+    _check(report["results"], args)
+    report["native_match"] = True if args.reference else None
+    _publish(args.output, report)
 
 
 def main():

@@ -15,6 +15,10 @@
 vllm_kernel_scripts="$(cd "$1" && pwd)"
 vllm_kernel_lib="$(cd "$vllm_kernel_scripts/../../.." && pwd)"
 vllm_kernel_site="$(python -c 'import sysconfig; p=sysconfig.get_paths(); print(p["platlib"] + ":" + p["purelib"])')"
+# V4.1 shares the rank kernel and weight views with the original V4 adapter.
+if [[ "$vllm_kernel_scripts" == */deepseek-v4-1-flash-dspark-vllm-kernel ]]; then
+    vllm_kernel_scripts+=":$vllm_kernel_lib/.github/scripts/deepseek-v4-flash-dspark-vllm-kernel"
+fi
 export PYTHONPATH="$vllm_kernel_scripts:$vllm_kernel_lib:$vllm_kernel_lib/models/$2:$vllm_kernel_site${PYTHONPATH:+:$PYTHONPATH}${ASCEND_HOME_PATH:+:$ASCEND_HOME_PATH/python/site-packages}"
 export TORCH_DEVICE_BACKEND_AUTOLOAD=0
 unset vllm_kernel_scripts vllm_kernel_lib vllm_kernel_site

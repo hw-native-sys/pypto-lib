@@ -234,7 +234,7 @@ PTOAS and the A5 toolchain. Run each specialization in a fresh process from
 the repository root.
 
 ```bash
-recipe=.github/scripts/deepseek-v4-flash-dspark-vllm-kernel
+recipe=.github/scripts/deepseek-v4-1-flash-dspark-vllm-kernel
 export PYTHONPATH="$PWD/models/deepseek_v4_1_flash:$PWD${PYTHONPATH:+:$PYTHONPATH}"
 python "$recipe/prepare_v41.py" --output build/banked
 python "$recipe/prepare_v41.py" --output build/native --routed-w13-layout native_w13

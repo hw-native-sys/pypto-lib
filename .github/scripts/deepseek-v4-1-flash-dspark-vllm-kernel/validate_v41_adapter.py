@@ -643,12 +643,15 @@ def test_smoke_records_native_match_only_after_validation(tmp_path):
     args.reference.write_text(json.dumps(control))
     _save_report(report, args)
     assert json.loads(args.output.read_text())["native_match"] is True
+    previous = args.output.read_bytes()
     result["token_ids"][0] = 9
     with pytest.raises(ValueError, match="token 0 differs"):
         _save_report(report, args)
-    saved = json.loads(args.output.read_text())
-    assert saved["native_match"] is False
-    assert saved["results"][0]["token_ids"] == [9, 2]
+    assert args.output.read_bytes() == previous
+    args.output.unlink()
+    with pytest.raises(ValueError, match="token 0 differs"):
+        _save_report(report, args)
+    assert not args.output.exists()
 
 
 def test_smoke_rejects_overwriting_the_reference(tmp_path, monkeypatch):
@@ -693,7 +696,7 @@ def test_output_cannot_replace_any_prompt(tmp_path, monkeypatch, alias):
 
 
 @pytest.mark.parametrize("error", ["prompt", "initialization", "generation", "shutdown"])
-def test_failed_rerun_invalidates_success_and_preserves_first_error(tmp_path, monkeypatch, caplog, error):
+def test_failed_rerun_preserves_success_and_first_error(tmp_path, monkeypatch, caplog, error):
     import json
     import sys
 
@@ -701,6 +704,7 @@ def test_failed_rerun_invalidates_success_and_preserves_first_error(tmp_path, mo
 
     output = tmp_path / "mixed.json"
     output.write_text('{"native_match":true, "results":[{}]}')
+    previous = output.read_bytes()
     prompt = tmp_path / "prompt.json"
     prompt.write_text("{}" if error == "prompt" else "[1,2,3]")
     args = SimpleNamespace(
@@ -730,13 +734,13 @@ def test_failed_rerun_invalidates_success_and_preserves_first_error(tmp_path, mo
     else:
         with pytest.raises(RuntimeError, match=error):
             smoke.main()
-    assert json.loads(output.read_text()) == {"results": [], "native_match": False}
+    assert output.read_bytes() == previous
     assert shutdown.call_count == int(error in ("generation", "shutdown"))
     if error == "generation":
         assert "RuntimeError: shutdown" in caplog.text
 
 
-def test_only_leader_publishes_and_failed_write_keeps_marker(tmp_path, monkeypatch):
+def test_only_leader_publishes_and_failed_write_keeps_previous_report(tmp_path, monkeypatch):
     from smoke_v41 import _publish, _start_report
 
     output = tmp_path / "out.json"
@@ -746,7 +750,9 @@ def test_only_leader_publishes_and_failed_write_keeps_marker(tmp_path, monkeypat
     assert not output.exists()
     monkeypatch.setenv("RANK", "0")
     _start_report(args)
-    marker = output.read_bytes()
+    assert not output.exists()
+    _publish(output, {"native_match": True, "results": [{}]})
+    previous = output.read_bytes()
     def interrupt(path, data):
         path.write_bytes(data[:5].encode())
         raise OSError("interrupted")
@@ -755,7 +761,7 @@ def test_only_leader_publishes_and_failed_write_keeps_marker(tmp_path, monkeypat
         context.setattr(type(output), "write_text", interrupt)
         with pytest.raises(OSError, match="interrupted"):
             _publish(output, {"native_match": True})
-    assert output.read_bytes() == marker
+    assert output.read_bytes() == previous
     assert list(tmp_path.iterdir()) == [output]
     output.write_text('{"model_type":"deepseek_v41"}')
     with pytest.raises(ValueError, match="unrelated"):
@@ -763,7 +769,7 @@ def test_only_leader_publishes_and_failed_write_keeps_marker(tmp_path, monkeypat
     assert output.read_text() == '{"model_type":"deepseek_v41"}'
 
 
-def test_missing_decode_directory_invalidates_previous_report(tmp_path, monkeypatch):
+def test_missing_decode_directory_preserves_previous_report(tmp_path, monkeypatch):
     import json
     import sys
 
@@ -771,6 +777,7 @@ def test_missing_decode_directory_invalidates_previous_report(tmp_path, monkeypa
 
     output = tmp_path / "mixed.json"
     output.write_text('{"native_match":true,"results":[{}]}')
+    previous = output.read_bytes()
     monkeypatch.setenv("RANK", "0")
     monkeypatch.setattr(sys, "argv", [
         "smoke_v41.py", "--model", str(tmp_path), "--prompt", str(tmp_path / "prompt.json"),
@@ -779,7 +786,7 @@ def test_missing_decode_directory_invalidates_previous_report(tmp_path, monkeypa
     ])
     with pytest.raises(FileNotFoundError, match="missing"):
         main()
-    assert json.loads(output.read_text()) == {"results": [], "native_match": False}
+    assert output.read_bytes() == previous
 
 
 def test_inexact_compressed_group_requires_opt_in():
