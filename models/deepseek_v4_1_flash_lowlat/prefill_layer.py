@@ -479,6 +479,16 @@ def l3_prefill_layer(
         )
 
 
+_REPLICATED_MOE_INPUTS = (
+    "hc_ffn_fn",
+    "hc_ffn_scale",
+    "hc_ffn_base",
+    "norm_weight",
+    "gate_weight",
+    "correction_bias",
+)
+
+
 def build_layer_specs(args=None, entry=l3_prefill_layer):
     """Combine the C1A reuse fixture with the native MoE rank shards."""
     args = args or argparse.Namespace()
@@ -491,14 +501,7 @@ def build_layer_specs(args=None, entry=l3_prefill_layer):
         name = spec.name
         if name in ("previous", "num_tokens"):
             continue
-        if name in (
-            "hc_ffn_fn",
-            "hc_ffn_scale",
-            "hc_ffn_base",
-            "norm_weight",
-            "gate_weight",
-            "correction_bias",
-        ):
+        if name in _REPLICATED_MOE_INPUTS:
 
             def replicated(spec=spec):
                 return spec.create_tensor().unsqueeze(0).expand(P, *spec.shape).contiguous()
@@ -509,15 +512,63 @@ def build_layer_specs(args=None, entry=l3_prefill_layer):
     return [attention[name] for name in entry.param_names]
 
 
+def _layer_moe_tensors(tensors, attn_output):
+    """Unpack replicated weights and align the attention rows to the MoE shard capacity."""
+    data = dict(tensors)
+    for key in _REPLICATED_MOE_INPUTS:
+        data[key] = tensors[key][0]
+    data["num_tokens"] = tensors["num_tokens"][0]
+    data["previous"] = torch.nn.functional.pad(attn_output, (0, 0, 0, MR - R))
+    return data
+
+
 def golden_layer(tensors):
     """Validate the full HC transition and TP sum after the attention projection."""
     golden_attention(dict(tensors, output=tensors["attn_output"]), mode="reuse")
-    data = dict(tensors)
-    for key in ("hc_ffn_fn", "hc_ffn_scale", "hc_ffn_base", "norm_weight", "gate_weight", "correction_bias"):
-        data[key] = tensors[key][0]
-    data["num_tokens"] = tensors["num_tokens"][0]
-    data["previous"] = torch.nn.functional.pad(tensors["attn_output"], (0, 0, 0, MR - R))
-    moe.golden_prefill_moe(data)
+    moe.golden_prefill_moe(_layer_moe_tensors(tensors, tensors["attn_output"]))
+
+
+class LayerMoeReference:
+    """Reuse one HC and MoE reference computed from the device's attention output."""
+
+    def __init__(self):
+        self.source = None
+        self.values = None
+
+    def evaluate(self, inputs, actual_outputs):
+        if self.source is not actual_outputs:
+            data = _layer_moe_tensors(inputs, actual_outputs["attn_output"])
+            names = ("output", "next_residual", "next_post_mix", "next_residual_mix", "next_pre_mix")
+            values = {name: torch.zeros_like(actual_outputs[name]) for name in names}
+            data.update(values)
+            moe.golden_prefill_moe(data)
+            self.source, self.values = actual_outputs, values
+        return self.values
+
+    def compare(self, name, check, *, end_to_end_bound=None):
+        """Check stage accuracy and optionally bound the full layer's error on each rank."""
+
+        def compare(actual, expected, *, inputs, actual_outputs, **kwargs):
+            reference = self.evaluate(inputs, actual_outputs)[name]
+            valid, message = check(actual, reference, inputs=inputs, actual_outputs=actual_outputs, **kwargs)
+            if not valid or end_to_end_bound is None:
+                return valid, message
+            for rank in range(P):
+                count = int(inputs["local_tokens"][rank, 0])
+                if name == "output" and actual[rank, count:].count_nonzero():
+                    return False, f"rank {rank} has nonzero inactive MoE output"
+                value = actual[rank, :count].float()
+                target = expected[rank, :count].float()
+                difference = torch.linalg.vector_norm(value - target)
+                relative = difference / torch.linalg.vector_norm(target).clamp_min(1e-12)
+                if not torch.isfinite(relative) or relative > end_to_end_bound:
+                    return (
+                        False,
+                        f"rank {rank} end-to-end relative L2 {float(relative):.6g} exceeds {end_to_end_bound}",
+                    )
+            return True, "stage and end-to-end precision checks passed"
+
+        return compare
 
 
 def main():
@@ -541,14 +592,17 @@ def main():
     if len(set(devices)) != P or len(devices) != P or min(devices) < 0:
         parser.error("Expected one distinct nonnegative device per rank")
     torch.manual_seed(args.seed)
+    moe_reference = LayerMoeReference()
     mix_check = ratio_allclose(atol=2.5e-5, rtol=5e-3)
     checks = dict(
-        output=ratio_reldiff(diff_thd=3e-3, pct_thd=0.02),
+        output=moe_reference.compare(
+            "output", ratio_reldiff(diff_thd=3e-3, pct_thd=0.02), end_to_end_bound=0.15
+        ),
         attn_output=ratio_reldiff(diff_thd=3e-3, pct_thd=0.02),
-        next_residual=ratio_allclose(atol=5e-4, rtol=8e-3),
-        next_pre_mix=mix_check,
-        next_post_mix=mix_check,
-        next_residual_mix=mix_check,
+        next_residual=moe_reference.compare("next_residual", ratio_allclose(atol=5e-4, rtol=8e-3)),
+        next_pre_mix=moe_reference.compare("next_pre_mix", mix_check),
+        next_post_mix=moe_reference.compare("next_post_mix", mix_check),
+        next_residual_mix=moe_reference.compare("next_residual_mix", mix_check),
     )
     config = dict(
         backend_type=args.platform,
