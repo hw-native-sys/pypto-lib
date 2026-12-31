@@ -18,8 +18,9 @@ this kernel.
 Let `R` be requests per rank before gathering and `B = 16 * R` be
 requests presented to one MegaKDA call. The default K3.1 32-device deployment
 with two attention DP groups uses `R = 1`. The other cases measure the
-operator with larger gathered batches. A single binary handles integer
-`R` from 1 through 32.
+operator with larger gathered batches. One compiled graph accepts integer
+`R` from 1 through 32. It sizes the scratch ring from the batch
+dimension at run time, with space for at most 128 gathered requests.
 
 | Requests per rank | Gathered requests | Rows per projection |
 | --- | --- | --- |
@@ -33,19 +34,31 @@ operator with larger gathered batches. A single binary handles integer
 ## Kernel schedule
 
 A single mixed kernel selects the tile height at run time. It uses
-two 256-row tiles per wave on 32 Cube workers when `R` is at least
-eight and divisible by four, or when `R` exceeds 16. A complete wave
-covers 64 gathered requests. Other shapes and smaller grids use
-128-row tiles. The two scratch regions alternate between producers
+two 256-row tiles per wave on 32 Cube workers when `R` exceeds 16.
+For 8 to 16 requests per rank it pairs 128-row waves when their count,
+`ceil(R / 2)`, is even. A complete tall wave covers 64 gathered requests.
+Other shapes and smaller grids use 128-row tiles. The L1 prefetch
+from the second tall wave requires a complete third wave.
+The two scratch regions alternate between producers
 and consumers, with at most 1024 rows in total.
 
 A partial wave on the 256-row grid has 128, 256 or 384 rows. Its last
 128-row tile, if present, keeps the 1024-row scratch pitch. The input
 workers carry L1 panels only between complete waves. Vector prefetch
-and state addressing use the exact request count. A single input tile
-can run alongside two earlier output tiles. Six free Cube workers
-then retain gated activations across contiguous strips of the 56 output
-panels, three workers per row tile.
+and state addressing use the exact request count.
+
+When one input tile overlaps two earlier Wo tiles on a full grid,
+the ratio of row counts determines the column partition. With
+equal height, each 768-column projection uses three strips of 160
+columns and two of 144. Five workers handle each Wo tile, with
+at most twelve output strips each. A half-height input uses four
+192-column strips per projection. Each earlier Wo tile then has
+seven workers and each worker handles eight output strips.
+Each of the final two input workers shares the same X rows
+between the decay and beta projections and computes half of the
+live rows. Both workers round the bottleneck once to BF16.
+The Wo workers retain their activation rows in L1 while
+projecting contiguous strips of 128 columns.
 
 Cube prepares the input for one wave while it projects the gated
 output from two waves earlier. Vector consumes the intervening wave.

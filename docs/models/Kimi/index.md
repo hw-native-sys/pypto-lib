@@ -36,7 +36,9 @@ on the host and requests one A5 for dispatch.
 Generate the PyPTO program on the host with
 `python -m models.Kimi.decode --compile-only`. Inside a device
 allocation, run `python -m models.Kimi.decode -p a5 -d "$TASK_DEVICE"`.
-Use `--runtime-dir` to reuse the generated program for the same shape.
+Use `--runtime-dir` to reuse one generated program across the supported
+batch range. The batch and convolution pool lengths are dynamic.
+The caller still supplies one extra block in the convolution pool.
 Use `--golden-data` to replay a saved CPU fixture.
 
 The [standalone entry](decode.md#precision-check) takes `--library`.

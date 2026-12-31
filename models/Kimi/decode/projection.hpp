@@ -170,14 +170,13 @@ __aicore__ inline void project_input(__gm__ BF *x, __gm__ BF *w, __gm__ T *out, 
     // leave enough space for the subsequent expansion on tall tiles.
     static_assert(Depth == Hidden || (Depth == Hidden / 2 && !Local && Height == M && sizeof(T) == 4));
     constexpr bool Partial = Depth != Hidden;
-    constexpr bool End = N == D + 32;
-    constexpr bool Narrow = N == D + 16 || End;
-    static_assert(!Narrow || Local);
+    constexpr bool End = Local && N == D + 32;
+    constexpr bool Narrow = Local && (N == D + 16 || End);
     constexpr int Step = 128;
-    constexpr int Banks = (Narrow && Height == 256) ? 3 : 4;
+    constexpr int Banks = (Local && Height == 256) ? 3 : 4;
     // A short tile uses one weight transfer per two K iterations.
     // Keep the 128-wide activation reads and MMAD order unchanged.
-    constexpr bool Short = Height == M / 2 || (Height == M && (N == 112 || N == 96));
+    constexpr bool Short = (Height == M / 2 && K == Step) || (Height == M && (N == 112 || N == 96));
     constexpr int WeightStep = Short ? 2 * Step : Step;
     constexpr int XSlots = Short ? 5 : Banks, WSlots = Short ? 3 : Banks;
     constexpr int Events = XSlots + WSlots;

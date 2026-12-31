@@ -38,6 +38,10 @@ STEPS = 1 + 7  # Current token and DSpark's next_n=7 proposals.
 NORM_EPS = 1e-6  # Default in the main model configuration.
 BF = torch.bfloat16
 
+_BATCH = pl.dynamic("KDA_BATCH")
+_CONV_BLOCKS = pl.dynamic("KDA_CONV_BLOCKS")
+_RING_BATCH = 8 * TP
+_SCRATCH_WIDTH = 9 * P + 16
 _EXTERN = Path(__file__).resolve().parent / "decode" / "extern.cpp"
 
 
@@ -75,7 +79,7 @@ def _verify_task(
 
 @pl.jit
 def verify_program(
-    x: pl.Tensor,
+    x: pl.Tensor[[_BATCH, STEPS, WIDTH], pl.BF16],
     wqkv: pl.Tensor,
     wa: pl.Tensor,
     wb: pl.Tensor,
@@ -84,8 +88,8 @@ def verify_program(
     norm: pl.Tensor,
     wo: pl.Tensor,
     filter: pl.Tensor,
-    ids: pl.Tensor,
-    counts: pl.Tensor,
+    ids: pl.Tensor[[_BATCH], pl.INT32],
+    counts: pl.Tensor[[_BATCH], pl.INT32],
     a_log: pl.Tensor,
     bias: pl.Tensor,
     pool: pl.InOut[pl.Tensor],
@@ -93,13 +97,22 @@ def verify_program(
     u: pl.Out[pl.Tensor],
     k: pl.Out[pl.Tensor],
     decay: pl.Out[pl.Tensor],
-    out: pl.Out[pl.Tensor],
+    out: pl.Out[pl.Tensor[[_BATCH, STEPS, WIDTH], pl.BF16]],
     eps: pl.Scalar[pl.FP32],
-    scratch_size: pl.constexpr,
 ):
-    # Every specialization has one fixed task. Its barriers need all workers together.
+    x.bind_dynamic(0, _BATCH)
+    ids.bind_dynamic(0, _BATCH)
+    counts.bind_dynamic(0, _BATCH)
+    pool.bind_dynamic(0, _CONV_BLOCKS)
+    state.bind_dynamic(0, _BATCH)
+    u.bind_dynamic(0, _BATCH)
+    k.bind_dynamic(0, _BATCH)
+    decay.bind_dynamic(0, _BATCH)
+    out.bind_dynamic(0, _BATCH)
+    # The single task needs all workers to reach the same barriers.
     pl.system.set_outer_calendar_hash(0)
-    scratch = pl.create_tensor([scratch_size], dtype=pl.BF16)
+    rows = pl.min(pl.tensor.dim(x, 0), _RING_BATCH) * STEPS
+    scratch = pl.create_tensor([rows * _SCRATCH_WIDTH], dtype=pl.BF16)
     workers = pl.system.available_cluster_count()
     with pl.spmd(workers, sync_start=True, name_hint="mega_kda_verify"):
         _verify_task(
@@ -139,7 +152,7 @@ def scratch_shape(batch):
     partials and the narrow projections fit in the output buffer until
     Vector completes its deterministic sum and consumes them.
     """
-    return min(batch, 8 * TP) * STEPS, 9 * P + 16
+    return min(batch, _RING_BATCH) * STEPS, _SCRATCH_WIDTH
 
 
 class Replay(NamedTuple):
@@ -343,7 +356,7 @@ def validate(kernels, case):
 def run_golden(case, options):
     """Submit one mixed task through the repository's prepare/dispatch boundary."""
     weights = Weights(*case["weights"])
-    batch, eps = check_inputs(
+    _, eps = check_inputs(
         torch.device("cpu"),
         case["x"],
         weights,
@@ -385,7 +398,6 @@ def run_golden(case, options):
         for name, value in expected_outputs(case).items():
             tensors[name].copy_(value)
 
-    rows, width = scratch_shape(batch)
     result = run(
         fn=verify_program,
         specs=specs,
@@ -393,7 +405,6 @@ def run_golden(case, options):
         compare_fn=tolerances(),
         atol=0.005,
         rtol=0.005,
-        constexpr={"scratch_size": rows * width},
         config=dict(backend_type="a5", execution_mode=False, device_id=options.device or 0),
         a5_default_runtime="host_build_graph",
         return_tensors=True,

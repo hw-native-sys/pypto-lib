@@ -389,6 +389,62 @@ __aicore__ inline void input_tile(__gm__ BF *x, __gm__ BF *wqkv, __gm__ BF *wa, 
         decay_b<Height>(g + local * P);
     }
 }
+
+// One new input overlaps two earlier Wo panels. They always have
+// full height, even when the remaining input has only half as many rows.
+template <int Rows, int Height>
+__aicore__ inline void mixed_projection(__gm__ BF *x, __gm__ BF *wqkv, __gm__ BF *wa, __gm__ BF *wb,
+                                        __gm__ BF *wbeta, __gm__ BF *wg, __gm__ float *raw, __gm__ BF *g,
+                                        __gm__ BF *beta, __gm__ BF *gate, __gm__ BF *gated, __gm__ BF *wo,
+                                        __gm__ BF *out, int input, int output, int id) {
+    constexpr int Window = 2 * Wave * Height;
+    // A half-height input can cover more columns per worker. Give
+    // the two earlier Wo tiles the remaining workers in equal shares.
+    constexpr int Jobs = Rows == Height ? 5 : 4;
+    constexpr int QKV = 3 * Jobs, Side = Jobs, Inputs = QKV + Side + 2;
+    constexpr int Strips = (FullGrid - Inputs) / Wave;
+    constexpr int Thin = P / (16 * Jobs) * 16;
+    constexpr int Extra = P / 16 % Jobs;
+    constexpr int Broad = Thin + (Extra ? 16 : 0);
+    static_assert(Extra * Broad + (Jobs - Extra) * Thin == P && Inputs + Strips * Wave == FullGrid);
+    if (id < Inputs) {
+        auto in = x + input * Height * Hidden;
+        int local = input * Height % Window;
+        if (id < QKV + Side) {
+            int slab = id % Jobs;
+            int col = slab * Thin + (slab < Extra ? slab : Extra) * 16;
+            if (id < QKV) {
+                col += id / Jobs * P;
+                auto dest = raw + local * 3 * P + col;
+                if (slab < Extra)
+                    project_input<Broad, Rows>(in, wqkv + col * 16, dest, 3 * P, 0);
+                else
+                    project_input<Thin, Rows>(in, wqkv + col * 16, dest, 3 * P, 0);
+            } else {
+                auto dest = gate + local * P + col;
+                if (slab < Extra)
+                    project_input<Broad, Rows>(in, wg + col * 16, dest, P, 0);
+                else
+                    project_input<Thin, Rows>(in, wg + col * 16, dest, P, 0);
+            }
+        } else {
+            // Share X between decay and beta. Each of the two
+            // remaining input workers projects half the live rows.
+            constexpr int Part = Rows / 2;
+            int offset = (id - QKV - Side) * Part;
+            project_input<D + 16, Part, true, BF>(in + offset * Hidden, wa, nullptr, D + 16, 0, 0, wb, wbeta,
+                                                    beta + (local + offset) * 16);
+            decay_b<Part>(g + (local + offset) * P);
+        }
+    } else {
+        // Keep a single gated tile in L1 for each contiguous strip.
+        int rank = id - Inputs;
+        int row = (output + rank % Wave) * Height;
+        int first = rank / Wave * OutputTiles / Strips;
+        int end = (rank / Wave + 1) * OutputTiles / Strips;
+        output_strip<Height>(gated + (row % Window) * P, wo, out + row * Hidden, first, end - first);
+    }
+}
 #endif
 
 // Arrive from both Vector subblocks, synchronize all Cube workers and
@@ -417,7 +473,11 @@ __aicore__ inline void compute_verify(Grid grid,
     // Only the final tile may have 128 rows on a 256-row grid.
     const int requests = groups * TP;
     const bool full_waves = groups >= 8 && groups % (2 * Wave) == 0;
-    const bool tall = grid.workers == FullGrid && (full_waves || groups > 16);
+    // An even number of 128-row waves packs into half as many 256-row
+    // waves, including a single 128-row panel at the end.
+    const int narrow_waves = (groups + Wave - 1) / Wave;
+    const bool paired = groups >= 4 * Wave && narrow_waves % 2 == 0;
+    const bool tall = grid.workers == FullGrid && (paired || groups > 16);
     const int factor = tall ? 2 : 1;
     const int height = M * factor, ring_rows = 2 * Wave * height;
     const int short_tail = groups % factor;
@@ -462,11 +522,23 @@ __aicore__ inline void compute_verify(Grid grid,
         int rank_id = tall && output >= 0 && active == Wave && id < tasks ? (id % 2) * InputTiles + id / 2 : id;
         int job = rank_id;
         // Use the extra Cube workers only when they have no simultaneous output.
-        if (two_parts && wave == 0) {
+        bool mixed = workers == FullGrid && active == 1 && output >= 0;
+        if (mixed) {
+            if (!tall)
+                mixed_projection<M, M>(x, wqkv, wa, wb, wbeta, wg, raw, g, beta, gate, gated, wo, out,
+                                       input, output, id);
+            else if (short_tail)
+                mixed_projection<M, 2 * M>(x, wqkv, wa, wb, wbeta, wg, raw, g, beta, gate, gated, wo, out,
+                                           input, output, id);
+            else
+                mixed_projection<2 * M, 2 * M>(x, wqkv, wa, wb, wbeta, wg, raw, g, beta, gate, gated, wo, out,
+                                               input, output, id);
+        } else if (two_parts && wave == 0) {
             for (int slot = id; slot < InputWorkers; slot += workers)
                 split_input(x, wqkv, wa, wb, wbeta, wg, raw, g, beta, gate, out, slot);
         } else if (output < 0 && workers == FullGrid && active == 2 && tall) {
-            expanded_input<2 * M>(x, wqkv, wa, wb, wbeta, wg, raw, g, beta, gate, input, id, rounds > 2);
+            // The next L1 prefetch needs two complete 256-row panels.
+            expanded_input<2 * M>(x, wqkv, wa, wb, wbeta, wg, raw, g, beta, gate, input, id, complete >= 3 * Wave);
         } else if (!tall && output < 0 && workers == InputWorkers && active > 0) {
             if (active == 1)
                 full_input<M>(x, wqkv, wa, wb, wbeta, wg, raw, g, beta, gate, input, id);
@@ -496,30 +568,14 @@ __aicore__ inline void compute_verify(Grid grid,
                     input_tile<2 * D>(x, wqkv, wa, wb, wbeta, wg, raw, g, beta, gate, input, job);
             }
         }
-        if (output >= 0) {
+        if (output >= 0 && !mixed) {
             int count = groups - output < Wave ? groups - output : Wave;
             int total = count * OutputTiles;
 
             // With enough spare workers, stream groups of adjacent output
             // columns. Share the activation read for decay and beta.
             int extra = workers - tasks;
-            if (workers == FullGrid && active == 1 && count == Wave) {
-                // Six spare workers hold a gated panel in L1 across
-                // adjacent output columns, three workers per row tile.
-                constexpr int Strips = (FullGrid - SplitTiles) / Wave;
-                static_assert(SplitTiles + Strips * Wave == FullGrid);
-                if (id >= SplitTiles) {
-                    int rank = id - SplitTiles;
-                    int row = (output + rank % Wave) * height;
-                    int strip = rank / Wave;
-                    int start = strip * OutputTiles / Strips;
-                    int end = (strip + 1) * OutputTiles / Strips;
-                    if (tall)
-                        output_strip<2 * M>(gated + (row % ring_rows) * P, wo, out + row * Hidden, start, end - start);
-                    else
-                        output_strip<M>(gated + (row % ring_rows) * P, wo, out + row * Hidden, start, end - start);
-                }
-            } else if (active > 0 && active == count && !split && extra >= active * 2) {
+            if (active > 0 && active == count && !split && extra >= active * 2) {
                 // Split the previous output between the narrow projection
                 // worker, the reserved job and the spare Cube workers.
                 constexpr int ForDecay = 2, ForOutput = 18;
