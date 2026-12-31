@@ -29,6 +29,7 @@ allocation, run one of the following commands with the same `pin`.
 
 ```bash
 mixed=("${args[@]}" --decode "$out/kernel/decode" --sha256 "$pin" --reference "$out/native.json")
+recipe=.github/scripts/deepseek-v4-1-flash-dspark-vllm-kernel
 bash "$recipe/run_v41_smoke.sh" "${mixed[@]}" \
   --worker-class v41_async_worker.PreRecordedWorker --output "$out/pre.json"
 bash "$recipe/run_v41_smoke.sh" "${mixed[@]}" \
@@ -44,6 +45,9 @@ source .github/scripts/vllm_kernel_env.sh "$recipe" deepseek_v4_1_flash
 python "$recipe/compare_v41.py" "$out/sync.json" "$out/pre.json" "$out/async.json"
 GLOO_SOCKET_IFNAME=lo python -m pytest -q "$recipe/validate_v41_pipeline.py"
 ```
+
+Use a fresh output path for each run and compare only successful commands.
+Failed runs preserve the last validated file at that path.
 
 Each mixed report must have `native_match` set to true. Regenerate
 older reports with `--reference` using the current synchronous recipe.
