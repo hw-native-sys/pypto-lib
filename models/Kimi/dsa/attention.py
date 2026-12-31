@@ -16,7 +16,7 @@ from typing import NamedTuple
 import torch
 import torch.nn.functional as F
 
-from models.Kimi.dsa.cache import INDEX_BATCH, Cache, Step, gather_pages, zigzag
+from models.Kimi.dsa.cache import INDEX_BATCH, SPLIT_PAGES, SPLIT_REQUESTS, Cache, Step, gather_pages, zigzag
 from models.Kimi.dsa.config import (
     AUX, CACHE_BYTES, DIM, HEADS, INDEX, KV_RANK, LOCAL, MAX_PROMPT, MAX_REQUESTS, PAGE, Q_RANK, STEPS, TOP_K, TP, WIDTH,
 )
@@ -27,6 +27,9 @@ FP8 = torch.float8_e4m3fn
 # Decode rows per rank and output columns in the first TP16 reduction.
 SPLIT_ROWS = 12 * STEPS
 SPLIT_COLUMNS = 3072
+
+# The two-stage CCE Indexer assigns two Cubes per request at this batch size.
+PAIRED_REQUESTS = 16
 
 
 class Weights(NamedTuple):
@@ -201,6 +204,7 @@ class DSA:
         self.lib.run_gate.restype = None
         self.lib.run_pack_rms.restype = None
         self.lib.run_sfa.restype = None
+        self.lib.run_decode_index.restype = None
         self.lib.run_decode_sfa.restype = None
         self.lib.run_front.restype = None
         if any(torch_npu.get_npu_format(t) != 29 for t in (self.qa, self.kva)):
@@ -253,6 +257,25 @@ class DSA:
         scale = ct.c_float((DIM + AUX) ** -0.5)
         self.lib.run_sfa(ct.c_void_p(stream.npu_stream), *pointers, step.tokens, scale, grid)
         return out
+
+    def _decode_index(self, q, qs, scores, cache, step):
+        requests, width = step.table.shape
+        paired = requests == PAIRED_REQUESTS
+        cubes = 2 * requests if paired else requests
+        enough_cores = cubes <= min(self.pair.cubes, self.pair.vectors // 2)
+        if width < SPLIT_PAGES or not enough_cores or (not paired and requests < SPLIT_REQUESTS):
+            return select(q, qs, scores, cache, step, scaled=True)
+        _validate(q, (step.tokens, INDEX, DIM), torch.uint8)
+        _validate(qs, (step.tokens, INDEX, DIM // 64, 2), torch.uint8)
+        _validate(scores, (step.tokens, INDEX), torch.float32)
+        # Each Cube reserves eight rows of 16-bit scores and two SDK (score, index) buffers.
+        scratch = q.new_empty((cubes * STEPS, width * PAGE * 2 + TOP_K * 12))
+        ids = q.new_empty((step.tokens, 1, TOP_K), dtype=torch.int32)
+        tensors = (q, cache.keys, scores, qs, cache.scales, step.lengths, step.table, ids, scratch)
+        pointers = (ct.c_void_p(t.data_ptr()) for t in tensors)
+        stream = torch.npu.current_stream(self.pair.device)
+        self.lib.run_decode_index(ct.c_void_p(stream.npu_stream), *pointers, requests, width)
+        return ids
 
     def _decode_sfa(self, query, cache, indices, step):
         _validate(query, (step.tokens, HEADS, KV_RANK + AUX), BF)
@@ -386,7 +409,7 @@ class DSA:
         for tensor in (combined, q, qs, keys, scales):
             tensor.record_stream(self.pair.stream)
         self._write_decode(cache, step.slots, kva, keys, scales)
-        indices = select(q, qs, scores, cache, step, scaled=True)
+        indices = self._decode_index(q, qs, scores, cache, step)
         latent = self._decode_sfa(combined, cache, indices, step)
         packed = torch_npu.npu_transpose_batchmatmul(
             latent, self.v, bias=None, scale=None, perm_x1=(1, 0, 2), perm_x2=(0, 1, 2),

@@ -18,5 +18,6 @@ highlevel="$ASCEND_HOME_PATH/$(uname -m)-linux/ascendc/include/highlevel_api"
 bisheng -O3 -std=c++17 -xcce --npu-arch=dav-3510 -fPIC -shared \
     -I"$ASCEND_HOME_PATH/asc" -I"$inc" -I"$inc/basic_api" -I"$inc/interface" -I"$highlevel" \
     -I"$ops/common" -I"$ops/common/op_kernel" -I"$ops/kv_quant_sparse_flash_attention/op_kernel/arch35" \
-    "$here/qa.cpp" "$here/gate.cpp" "$here/pack.cpp" "$here/sfa.cpp" \
+    -I"$ops/quant_lightning_indexer_v2/op_kernel/arch35" \
+    "$here/index.cpp" "$here/qa.cpp" "$here/gate.cpp" "$here/pack.cpp" "$here/sfa.cpp" \
     -L"$ASCEND_HOME_PATH/lib64" -lprofapi -lruntime -o "$out/dsa.so"

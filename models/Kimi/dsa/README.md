@@ -35,14 +35,19 @@ The indexer maintains separate key and scale pages.
   writes directly into the leading rows of a BF16 buffer. The
   normalized keys fill the remaining rows before joint rotation
   and MX quantization.
-  The Indexer uses eight queries per request in BSND layout with
-  per-request KV lengths and a paged key cache. For 28 or more
-  requests with at least 512 columns in the page table, Decode
-  selects the first 16 requests and the remainder separately.
-  Each call sees the complete visible history for its requests.
-  Concatenation restores request order without merging TopK lists.
+  The Indexer uses BSND queries, per-request KV lengths and paged keys.
+  With at least 512 page-table columns, the CCE path uses one Cube
+  per request for 28 to 32 requests. It scores all eight queries
+  together. At 16 requests, two Cubes split each request's key pages
+  into disjoint ranges. They write into the same eight score rows.
+  A second launch on the same stream reads each complete row for TopK.
+  Both paths apply ReLU before weighting, keep causal prefixes in
+  logical page order and return ordered Top-2048 IDs.
+  Other batches, narrower tables and devices with too few available
+  cores use the CANN operator. For 28 or more requests with at least
+  512 columns, that fallback selects 16 requests and then the rest.
   Prefill keeps TND.
-  A second CCE kernel normalizes the latent KV in FP32 and quantizes
+  A CCE kernel normalizes the latent KV in FP32 and quantizes
   each group of 128 channels directly to E4M3. The descale is
   the larger of the absolute maximum and 1e-4, divided by 448. It stores
   the four FP32 descales, the untouched BF16 auxiliary channels and
@@ -111,10 +116,11 @@ Regenerate Decode reference outputs when switching implementations.
 
 Rebuild `dsa.so` with the same environment as the Kimi TP entry.
 Both CCE attention kernels specialize the KV read stage in the CANN
-9.3 arch35 QSFA template. They require the operator headers under
+9.3 arch35 QSFA template. The Decode Indexer also specializes the
+arch35 quant_lightning_indexer_v2 template. Both templates use headers under
 `$ASCEND_HOME_PATH/opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc`.
 The tested version is weekly-20261223.01. Rebuild `dsa.so` and validate
-after changing the SDK because the template is internal to CANN.
+after changing the SDK because these templates are internal to CANN.
 Make the CANN Python package `cann_ops_transformer` available for the quantized
 Lightning Indexer and its metadata operator. Use torch_npu with the
 950 KV quantized sparse attention and transpose batch matmul operators.
@@ -149,6 +155,9 @@ with 2048 positive-scoring positions at different offsets.
 At the request and table-width thresholds, graph replay compares
 ordered IDs against a single Indexer call. It covers tied keys,
 unequal lengths, changed page mappings and a partial request group.
+With 16 and 32 requests and 801 columns, it checks the CANN reference
+after changing two live lengths to 8 and 2049. A final replay shortens
+every request to one page, leaving the second Cube in each pair idle.
 Decode projections and Q-A normalization are compared with Torch
 at 8, 136 and 256 tokens.
 Two 32-request cases exercise reversed physical pages, zero groups,
