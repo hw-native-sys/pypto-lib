@@ -17,6 +17,7 @@ import pypto.language.distributed as pld
 import torch
 
 from config import (
+    CP_SIGNAL_STRIDE,
     CACHE_ROWS_DYN, HIST_DYN, MAIN_DYN, INDEX_CACHE_GROUP,
     FLASH as M, RANKS_DYN, LOCAL_T_DYN, T_DYN, ORI_BLOCKS_DYN, B_DYN, TABLE_DYN, INDEX_BLOCKS_DYN,
     STATE_BLOCKS_DYN, STATE_CAPACITY, Q_START_DYN, CP_SIZE, PREFILL_ATTN_RANKS, PREFILL_MAX_TOKENS,
@@ -38,7 +39,9 @@ from prefill_indexer import (
     golden_prefill_indexer, load_prefill_kv_native,
     publish_c2a_index_key, publish_dense_index_q, score_prefill_dense_native,
 )
-from prefill_cp_allgather import prefill_cp_gather_rows, prefill_cp_input_allgather
+from prefill_cp_allgather import (
+    CP_STATE_ROWS, CP_STATE_WIDTH, prefill_cp_gather_rows, prefill_cp_gather_small, prefill_cp_release_rows,
+)
 from qkv_proj_rope import (
     NATIVE_CORES,
     qa_kv_proj, prefill_q_norm, qb_proj,
@@ -581,6 +584,7 @@ def _prefill_c2a_compressor_cp(
     cache: pl.Tensor,
     restore: pl.Tensor[[T_DYN], pl.INT32],
     window: pld.DistributedTensor,
+    state_window: pld.DistributedTensor,
     arrived: pld.DistributedTensor,
     base: pl.Scalar[pl.INT32],
     rank: pl.Scalar[pl.INT32],
@@ -623,8 +627,8 @@ def _prefill_c2a_compressor_cp(
             else:
                 local_tails[slot:slot + 1, :] = pl.full([1, 4 * HEAD_DIM], dtype=pl.BF16, value=0.0)
     tail_storage = pl.create_tensor([CP_SIZE * 2 * STATE_CAPACITY, 4 * HEAD_DIM], dtype=pl.BF16)
-    tails, tails_ready = prefill_cp_gather_rows(
-        local_tails, window, arrived, tail_storage,
+    tails, tails_ready = prefill_cp_gather_small(
+        local_tails, state_window, arrived, tail_storage,
         base, rank, CP_SIZE * 2 * STATE_CAPACITY, tail_epoch, CP_SIZE, 4 * HEAD_DIM,
     )
     local = pl.create_tensor([2 * half, HEAD_DIM], dtype=pl.BF16)
@@ -673,11 +677,10 @@ def _prefill_c2a_compressor_cp(
                         ps = pl.load(sr, [source, HEAD_DIM], [1, HEAD_DIM], target_memory=pl.Mem.Vec)
                     result, _rotated = c2a_pool_normalize(ck, cs, pl.reshape(pk, [HEAD_DIM]), pl.reshape(ps, [HEAD_DIM]), weight)
             pl.store(pl.reshape(result, [1, HEAD_DIM]), [pair, 0], local)
-    group_storage = pl.create_tensor([CP_SIZE * 2 * half, HEAD_DIM], dtype=pl.BF16)
-    full, gathered = prefill_cp_gather_rows(
-        local, window, arrived, group_storage,
-        base, rank, CP_SIZE * 2 * half, pooled_epoch, CP_SIZE, HEAD_DIM,
+    gathered = prefill_cp_gather_rows(
+        local, window, arrived, base, rank, count, pooled_epoch, CP_SIZE, pooled=True, mte=False,
     )
+    pair_pitch = (width + 1) // 2
     latent = pl.create_tensor([global_capacity, HEAD_DIM], dtype=pl.BF16)
     flat = pl.reshape(cache, [pl.tensor.dim(cache, 0) * C2A_STORAGE_ROWS, COMPRESSED_CACHE_BYTES])
     with pl.spmd(workers, name_hint="c2a_cp_publish_pairs", deps=[gathered]) as published:
@@ -689,9 +692,8 @@ def _prefill_c2a_compressor_cp(
                 position = pl.cast(pl.read(positions, [row]), pl.INDEX)
                 if position >= 0 and position % 2 == 1:
                     segment = row // width
-                    owner = pl.min(segment, 2 * CP_SIZE - 1 - segment)
-                    index = (owner * 2 + segment // CP_SIZE) * half + (row % width) // 2
-                    value = pl.reshape(pl.load(full, [index, 0], [1, HEAD_DIM], target_memory=pl.Mem.Vec), [HEAD_DIM])
+                    index = segment * pair_pitch + (row % width) // 2
+                    value = pl.reshape(pl.load(window, [index, 0], [1, HEAD_DIM], target_memory=pl.Mem.Vec), [HEAD_DIM])
                     target = pl.read(slots, [row])
                     if target >= 0:
                         for future in pl.range(row + 2, count, 2):
@@ -705,6 +707,7 @@ def _prefill_c2a_compressor_cp(
                     pl.store(pl.reshape(value, [1, HEAD_DIM]), [row, 0], latent)
             else:
                 pl.store(pl.reshape(value, [1, HEAD_DIM]), [row, 0], latent)
+    latent, consumed = prefill_cp_release_rows(latent, arrived, base, rank, pooled_epoch, published, CP_SIZE)
     tail_rows = pl.min(count, STATE_CAPACITY)
     tail_workers = pl.max(1, pl.min(tail_rows, pl.system.available_aiv_count()))
     with pl.spmd(tail_workers, name_hint="c2a_cp_commit_tail", deps=[pooled, published]) as committed:
@@ -717,7 +720,7 @@ def _prefill_c2a_compressor_cp(
                 source = _c2a_tail_row(row, width, count)
                 words = pl.load(tails, [source, 0], [1, 4 * HEAD_DIM])
                 pl.store(pl.reinterpret_view(words, pl.FP32), [block * STATE_CAPACITY + position % STATE_CAPACITY, 0], sr)
-    complete = pl.system.task_dummy(deps=[committed, published])
+    complete = pl.system.task_dummy(deps=[committed, consumed])
     return latent, complete
 
 
@@ -784,7 +787,8 @@ def prefill_c2a_full_cp(
     index_block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
     # CP communication and row restoration.
     cp_hidden_window: pld.DistributedTensor,
-    cp_hidden_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
+    cp_state_window: pld.DistributedTensor,
+    cp_hidden_arrived: pld.DistributedTensor[[CP_SIZE, CP_SIGNAL_STRIDE], pl.INT32],
     kv_restore_indices: pl.Tensor[[T_DYN], pl.INT32],
     cp_group_base: pl.Scalar[pl.INT32],
     cp_rank: pl.Scalar[pl.INT32],
@@ -815,7 +819,7 @@ def prefill_c2a_full_cp(
         latent, compressed = _prefill_c2a_compressor_cp(
             q_hidden, w_compressor_kv, w_compressor_gate, w_compressor_norm, kv_position_ids, state_block_table,
             state_cache, compressed_write_slots, compressed_rope_cos, compressed_rope_sin, compressed_cache,
-            kv_restore_indices, cp_hidden_window, cp_hidden_arrived, cp_group_base, cp_rank,
+            kv_restore_indices, cp_hidden_window, cp_state_window, cp_hidden_arrived, cp_group_base, cp_rank,
             attention_epoch, attention_epoch + 1, q_token_count, kv_token_count,
             rope_positions=compressed_positions,
         )
@@ -828,11 +832,10 @@ def prefill_c2a_full_cp(
         cache_ready[0] = index_ready
     elif kv_token_count > 0:
         # The small compressor path uses a full request in one rank's row order.
-        kv_capacity = pl.tensor.dim(kv_write_slots, 0)
-        global_hidden = pl.create_tensor([kv_capacity, D], dtype=pl.BF16)
-        restored, _full_ready = prefill_cp_input_allgather(
-            q_hidden, cp_hidden_window, cp_hidden_arrived, kv_restore_indices, global_hidden,
-            cp_group_base, cp_rank, attention_epoch, CP_SIZE, D,
+        global_hidden = pl.create_tensor([CP_SIZE, D], dtype=pl.BF16)
+        restored, _full_ready = prefill_cp_gather_small(
+            q_hidden, cp_state_window, cp_hidden_arrived, global_hidden,
+            cp_group_base, cp_rank, kv_token_count, attention_epoch, CP_SIZE, D,
         )
         window_epoch = pl.cast(attention_epoch + 1, pl.INT32)
         # Fewer than CP_SIZE tokens remain. One aligned tile covers all possible carry-in pairs.
@@ -861,8 +864,8 @@ def prefill_c2a_full_cp(
     gathered = prefill_cp_window_kv(
         projected, q_token_count, capacity, wkv_norm, q_rope_cos, q_rope_sin,
         kv_write_slots, kv_token_count, history_slots, window_cache, kv_work,
-        cp_hidden_window, cp_hidden_arrived, kv_restore_indices, cp_group_base, cp_rank, window_epoch,
-        rope_positions=q_positions,
+        cp_hidden_window, cp_hidden_window, cp_hidden_arrived, cp_group_base, cp_rank, window_epoch,
+        rope_positions=q_positions, replay=False,
     )
     window_ready[0] = gathered
 
@@ -997,8 +1000,9 @@ def l2_prefill_c2a_full_cp(
     state_block_table: pl.Tensor[[B_DYN, 1], pl.INT32],
     index_block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
     # CP communication and row restoration.
-    cp_hidden_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
-    cp_hidden_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
+    cp_hidden_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, HEAD_DIM], pl.BF16],
+    cp_state_window: pld.DistributedTensor[[CP_STATE_ROWS, CP_STATE_WIDTH], pl.BF16],
+    cp_hidden_arrived: pld.DistributedTensor[[CP_SIZE, CP_SIGNAL_STRIDE], pl.INT32],
     kv_restore_indices: pl.Tensor[[T_DYN], pl.INT32],
     global_rank: pl.Scalar[pl.INT32],
     attention_epoch: pl.Scalar[pl.INT32],
@@ -1061,7 +1065,7 @@ def l2_prefill_c2a_full_cp(
         compressed_rope_cos, compressed_rope_sin, compressed_write_slots,
         kv_request_ids, kv_position_ids, kv_query_start, state_block_table, state_cache,
         compressed_cache, index_cache, index_block_table,
-        cp_hidden_window, cp_hidden_arrived, kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
+        cp_hidden_window, cp_state_window, cp_hidden_arrived, kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
         output, q_topk_indices,
         mhc_payload=mhc_payload, mhc_scales=mhc_scales,
         index_scales=index_cache_scale,
@@ -1151,11 +1155,13 @@ def l3_prefill_c2a_full_cp(
     next_pre_mix: pl.Out[pl.Array[PREFILL_ATTN_RANKS, pl.Tensor[[LOCAL_T_DYN, HC_MULT, 1], pl.FP32]]],
     q_topk_indices: pl.Out[pl.Array[PREFILL_ATTN_RANKS, pl.Tensor[[LOCAL_T_DYN, INDEX_TOPK], pl.INT32]]],
 ):
-    cp_hidden_buffer = pld.alloc_window_buffer([PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
-    cp_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, 1], dtype=pl.INT32)
+    cp_hidden_buffer = pld.alloc_window_buffer([PREFILL_MAX_TOKENS, HEAD_DIM], dtype=pl.BF16)
+    cp_state_buffer = pld.alloc_window_buffer([CP_STATE_ROWS, CP_STATE_WIDTH], dtype=pl.BF16)
+    cp_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, CP_SIGNAL_STRIDE], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
-        cp_hidden_window = pld.window(cp_hidden_buffer, [PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
-        cp_hidden_arrived = pld.window(cp_arrived_buffer, [CP_SIZE, 1], dtype=pl.INT32)
+        cp_hidden_window = pld.window(cp_hidden_buffer, [PREFILL_MAX_TOKENS, HEAD_DIM], dtype=pl.BF16)
+        cp_state_window = pld.window(cp_state_buffer, [CP_STATE_ROWS, CP_STATE_WIDTH], dtype=pl.BF16)
+        cp_hidden_arrived = pld.window(cp_arrived_buffer, [CP_SIZE, CP_SIGNAL_STRIDE], dtype=pl.INT32)
         rank_wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN] = wq_a_scale[rank]
         rank_wq_b_scale: pl.Tensor[[Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wq_b_scale[rank]
         rank_wkv_scale: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wkv_scale[rank]
@@ -1182,7 +1188,7 @@ def l3_prefill_c2a_full_cp(
             kv_request_ids[rank], kv_position_ids[rank], kv_query_start[rank],
             state_block_table[rank],
             index_block_table[rank],
-            cp_hidden_window, cp_hidden_arrived, kv_restore_indices[rank], rank, attention_epoch,
+            cp_hidden_window, cp_state_window, cp_hidden_arrived, kv_restore_indices[rank], rank, attention_epoch,
             window_cache[rank],
             state_cache[rank],
             compressed_cache[rank],
@@ -1607,14 +1613,13 @@ def _compressor_bytes(local, current, count):
     latent = heap_align(current * HEAD_DIM * 2)
     keys = heap_align(current * INDEX_DIM * 2)
     if CP_SIZE == 1 or count < CP_SIZE:
-        # Small CP groups restore the full hidden input before projecting values and gates.
-        gather = 0
-        if CP_SIZE > 1:
-            gather = heap_align(local * CP_SIZE * D * 2) + heap_align(current * D * 2)
-        return gather + 2 * heap_align(current * HEAD_DIM * 4) + latent + keys
+        # The small CP path projects at most one input per rank.
+        rows = current if CP_SIZE == 1 else CP_SIZE
+        gather = 0 if CP_SIZE == 1 else heap_align(rows * D * 2)
+        return gather + 2 * heap_align(rows * HEAD_DIM * 4) + latent + keys
     # cp_compress_c2 projects locally and exchanges two pooled half-chunks plus state tails.
     half = (current + 4 * CP_SIZE - 1) // (4 * CP_SIZE)
-    pooled = heap_align(2 * half * HEAD_DIM * 2) + heap_align(CP_SIZE * 2 * half * HEAD_DIM * 2)
+    pooled = heap_align(2 * half * HEAD_DIM * 2)
     tails = (1 + CP_SIZE) * heap_align(2 * STATE_CAPACITY * 4 * HEAD_DIM * 2)
     return 2 * heap_align(local * HEAD_DIM * 4) + tails + pooled + latent + keys
 

@@ -398,7 +398,7 @@ def prefill_attention_peak(local, projected_rows, live_rows, *, full_rows=0, ind
     # Delayed cache publication retains a separate KV source.
     window = heap_align(max(1, live_rows) * HEAD_DIM * 2)
     if C.CP_SIZE > 1:
-        window += heap_align(local * HEAD_DIM * 2) + heap_align(local * C.CP_SIZE * HEAD_DIM * 2)
+        window += heap_align(local * HEAD_DIM * 2)
     # Indexed attention needs the projection again for later chunks. SWA and Reuse read it once.
     full = _query_bytes(full_rows, projected, window, heap_align(padded * D)) if full_rows else 0
     return max(packed + mhc, packed + projected, window + projected + indexed, full)
@@ -566,7 +566,7 @@ class PrefillIndexWorkspace:
             self.buffer(inputs.owners, clear, claim, resolve)
             self.kv_users.update((history, self.window))
         else:
-            # CP first writes a local shard. Only the restore task writes the shared KV.
+            # CP writes a local shard before consuming the shared KV window.
             self.window = self.task(self.qa, self.positions)
         self.merged_users = self.buffer(inputs.merged)
         self.padded = _qkv_rows(inputs.local)

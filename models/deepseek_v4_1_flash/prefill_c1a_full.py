@@ -17,6 +17,7 @@ import pypto.language.distributed as pld
 import torch
 
 from config import (
+    CP_SIGNAL_STRIDE,
     CACHE_ROWS_DYN, HIST_DYN, MAIN_DYN, INDEX_CACHE_GROUP,
     FLASH as M, RANKS_DYN, LOCAL_T_DYN, T_DYN, ORI_BLOCKS_DYN, B_DYN, TABLE_DYN, INDEX_BLOCKS_DYN,
     CP_SIZE, PREFILL_ATTN_RANKS, PREFILL_MAX_TOKENS,
@@ -31,7 +32,7 @@ from hc import (
 )
 from lightning_indexer import index_projection
 from o_proj import o_proj, retire_prefill_signals
-from prefill_cp_allgather import prefill_cp_input_allgather
+from prefill_cp_allgather import REPLAY_MTE_ROWS, prefill_cp_gather_rows, prefill_cp_release_rows
 from prefill_indexer import (
     compare_compressed_topk, compare_prefill_output, dense_prefill_keys, dense_prefill_tile,
     golden_prefill_indexer, gather_prefill_kv, publish_c1a_index_key, publish_dense_index_q,
@@ -146,11 +147,14 @@ def prefill_publish_decoder(
         m_tile=PREFILL_WIDE_M, n_tile=PREFILL_WIDE_N, k_tile=PREFILL_WIDE_K,
         m_group=1, weight_cache=pl.CachePolicy.DEFAULT,
     )
-    return publish_decoder_projection(
-        compressed_projection, w_compressor_norm, w_index_k, w_index_norm, compressed_rope_cos, compressed_rope_sin,
-        compressed_write_slots, compressed_cache, index_cache, num_tokens, tokens,
-        index_scales=index_scales,
-        positions=positions,
+    latent, _stored = publish_decoder_projection(
+        compressed_projection, w_compressor_norm, compressed_rope_cos, compressed_rope_sin,
+        compressed_write_slots, compressed_cache, num_tokens, tokens, positions, pl.system.task_invalid(),
+    )
+    return publish_c1a_index_key(
+        latent, w_index_k, w_index_norm, compressed_rope_cos, compressed_rope_sin,
+        compressed_write_slots, index_cache, num_tokens, tokens,
+        index_scales=index_scales, positions=positions,
     )
 
 
@@ -186,44 +190,43 @@ def prefill_publish_decoder_cp(
         m_group=1, weight_cache=pl.CachePolicy.DEFAULT,
     )
     global_rows = pl.tensor.dim(kv_restore_indices, 0)
-    global_projection = pl.create_tensor([global_rows, HEAD_DIM], dtype=pl.BF16)
-    restored, _gathered = prefill_cp_input_allgather(
-        local, cp_hidden_window, cp_hidden_arrived, kv_restore_indices, global_projection,
-        cp_group_base, cp_rank, attention_epoch, CP_SIZE, HEAD_DIM,
+    gathered = prefill_cp_gather_rows(
+        local, cp_hidden_window, cp_hidden_arrived, cp_group_base, cp_rank, num_tokens, attention_epoch,
+        CP_SIZE, pooled=False, mte=False,
     )
-    index_ready = publish_decoder_projection(
-        restored, w_compressor_norm, w_index_k, w_index_norm,
-        compressed_rope_cos, compressed_rope_sin, compressed_write_slots,
-        compressed_cache, index_cache, num_tokens, global_rows,
-        index_scales=index_scales,
-        positions=positions,
+    latent, stored = publish_decoder_projection(
+        cp_hidden_window, w_compressor_norm, compressed_rope_cos, compressed_rope_sin,
+        compressed_write_slots, compressed_cache, num_tokens, global_rows, positions, gathered,
+    )
+    latent, _released = prefill_cp_release_rows(
+        latent, cp_hidden_arrived, cp_group_base, cp_rank, attention_epoch, stored, CP_SIZE,
+    )
+    index_ready = publish_c1a_index_key(
+        latent, w_index_k, w_index_norm, compressed_rope_cos, compressed_rope_sin,
+        compressed_write_slots, index_cache, num_tokens, global_rows,
+        index_scales=index_scales, positions=positions,
     )
     return index_ready, encoder_read
 
 
 @pl.jit.inline(auto_scope=False)
 def publish_decoder_projection(
-    compressed_projection: pl.Tensor, w_compressor_norm: pl.Tensor, w_index_k: pl.Tensor, w_index_norm: pl.Tensor,
+    compressed_projection: pl.Tensor, w_compressor_norm: pl.Tensor,
     compressed_rope_cos: pl.Tensor, compressed_rope_sin: pl.Tensor, compressed_write_slots: pl.Tensor,
-    compressed_cache: pl.Tensor, index_cache: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
-    tokens: pl.Scalar[pl.INDEX], index_scales: pl.Tensor, positions: pl.Tensor,
+    compressed_cache: pl.Tensor, num_tokens: pl.Scalar[pl.INT32], tokens: pl.Scalar[pl.INDEX],
+    positions: pl.Tensor, ready: pl.Scalar[pl.TASK_ID],
 ):
     compressed_latent = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
     cache_rows = pl.tensor.dim(compressed_cache, 0) * pl.tensor.dim(compressed_cache, 1)
     flat = pl.reshape(compressed_cache, [cache_rows, COMPRESSED_CACHE_BYTES])
     batches = (num_tokens + PREFILL_STORE_BATCH - 1) // PREFILL_STORE_BATCH
     workers = pl.max(1, pl.min(pl.system.available_aiv_count(), batches))
-    with pl.spmd(workers, name_hint="c1a_norm_rope_store"):
+    with pl.spmd(workers, name_hint="c1a_norm_rope_store", deps=[ready]) as stored:
         _cache, _latent = _prefill_store(
             compressed_projection, w_compressor_norm, num_tokens, compressed_write_slots,
             compressed_rope_cos, compressed_rope_sin, positions, flat, compressed_latent, True,
         )
-    return publish_c1a_index_key(
-        compressed_latent, w_index_k, w_index_norm, compressed_rope_cos, compressed_rope_sin,
-        compressed_write_slots, index_cache, num_tokens, tokens,
-        index_scales=index_scales,
-        positions=positions,
-    )
+    return compressed_latent, stored
 
 
 @pl.jit.inline(auto_scope=False)
@@ -668,7 +671,8 @@ def prefill_c1a_full_cp(
     index_kv_sf: pl.Tensor,
     # CP communication and row restoration.
     cp_hidden_window: pld.DistributedTensor,
-    cp_hidden_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
+    cp_short_window: pld.DistributedTensor[[REPLAY_MTE_ROWS, HEAD_DIM], pl.BF16],
+    cp_hidden_arrived: pld.DistributedTensor[[CP_SIZE, CP_SIGNAL_STRIDE], pl.INT32],
     kv_restore_indices: pl.Tensor[[T_DYN], pl.INT32],
     cp_group_base: pl.Scalar[pl.INT32],
     cp_rank: pl.Scalar[pl.INT32],
@@ -716,8 +720,8 @@ def prefill_c1a_full_cp(
     gathered = prefill_cp_window_kv(
         projected, q_token_count, q_capacity, wkv_norm, q_rope_cos, q_rope_sin,
         kv_write_slots, kv_token_count, history_slots, window_cache, kv_work,
-        cp_hidden_window, cp_hidden_arrived, kv_restore_indices, cp_group_base, cp_rank, window_epoch,
-        rope_positions=q_positions,
+        cp_hidden_window, cp_short_window, cp_hidden_arrived, cp_group_base, cp_rank, window_epoch,
+        rope_positions=q_positions, replay=True,
     )
     window_ready[0] = gathered
     if not publish_compressed:
@@ -848,8 +852,9 @@ def l2_prefill_c1a_full_cp(
     compressed_write_slots: pl.Tensor[[T_DYN], pl.INT32],
     index_block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
     # CP communication and row restoration.
-    cp_hidden_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
-    cp_hidden_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
+    cp_hidden_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, HEAD_DIM], pl.BF16],
+    cp_short_window: pld.DistributedTensor[[REPLAY_MTE_ROWS, HEAD_DIM], pl.BF16],
+    cp_hidden_arrived: pld.DistributedTensor[[CP_SIZE, CP_SIGNAL_STRIDE], pl.INT32],
     kv_restore_indices: pl.Tensor[[T_DYN], pl.INT32],
     global_rank: pl.Scalar[pl.INT32],
     attention_epoch: pl.Scalar[pl.INT32],
@@ -913,7 +918,7 @@ def l2_prefill_c1a_full_cp(
         kv_rope_cos, kv_rope_sin, kv_write_slots, kv_tokenactive, window_cache,
         compressed_rope_cos, compressed_rope_sin, compressed_write_slots,
         compressed_cache, index_cache, index_block_table, index_kv, index_kv_sf,
-        cp_hidden_window, cp_hidden_arrived, kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
+        cp_hidden_window, cp_short_window, cp_hidden_arrived, kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
         output, q_topk_indices, q_pool_block_ids,
         publish_compressed=True,
         mhc_payload=mhc_payload, mhc_scales=mhc_scales,
@@ -1000,11 +1005,13 @@ def l3_prefill_c1a_full_cp(
     q_topk_indices: pl.Out[pl.Array[PREFILL_ATTN_RANKS, pl.Tensor[[LOCAL_T_DYN, INDEX_TOPK], pl.INT32]]],
     q_pool_block_ids: pl.Out[pl.Array[PREFILL_ATTN_RANKS, pl.Tensor[[LOCAL_T_DYN, POOL_TILE], pl.INT32]]],
 ):
-    cp_hidden_buffer = pld.alloc_window_buffer([PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
-    cp_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, 1], dtype=pl.INT32)
+    cp_short_buffer = pld.alloc_window_buffer([REPLAY_MTE_ROWS, HEAD_DIM], dtype=pl.BF16)
+    cp_hidden_buffer = pld.alloc_window_buffer([PREFILL_MAX_TOKENS, HEAD_DIM], dtype=pl.BF16)
+    cp_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, CP_SIGNAL_STRIDE], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
-        cp_hidden_window = pld.window(cp_hidden_buffer, [PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
-        cp_hidden_arrived = pld.window(cp_arrived_buffer, [CP_SIZE, 1], dtype=pl.INT32)
+        cp_short_window = pld.window(cp_short_buffer, [REPLAY_MTE_ROWS, HEAD_DIM], dtype=pl.BF16)
+        cp_hidden_window = pld.window(cp_hidden_buffer, [PREFILL_MAX_TOKENS, HEAD_DIM], dtype=pl.BF16)
+        cp_hidden_arrived = pld.window(cp_arrived_buffer, [CP_SIZE, CP_SIGNAL_STRIDE], dtype=pl.INT32)
         rank_wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN] = wq_a_scale[rank]
         rank_wq_b_scale: pl.Tensor[[Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wq_b_scale[rank]
         rank_wkv_scale: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN] = wkv_scale[rank]
@@ -1028,7 +1035,7 @@ def l3_prefill_c1a_full_cp(
             kv_rope_cos[rank], kv_rope_sin[rank], kv_write_slots[rank], kv_token_count[rank],
             compressed_rope_cos[rank], compressed_rope_sin[rank], compressed_write_slots[rank],
             index_block_table[rank],
-            cp_hidden_window, cp_hidden_arrived, kv_restore_indices[rank], rank, attention_epoch,
+            cp_hidden_window, cp_short_window, cp_hidden_arrived, kv_restore_indices[rank], rank, attention_epoch,
             window_cache[rank],
             compressed_cache[rank],
             index_cache[rank], index_cache_scale[rank],
@@ -1486,9 +1493,7 @@ def c1a_full_workspace(local, current, count, active, keys, max_row_keys, *, pub
     compressor = 0
     if count or publish_bytes:
         latent = heap_align(current * HEAD_DIM * 2)
-        projection = latent
-        if CP_SIZE > 1:
-            projection += heap_align(local * HEAD_DIM * 2) + heap_align(local * CP_SIZE * HEAD_DIM * 2)
+        projection = latent if CP_SIZE == 1 else heap_align(local * HEAD_DIM * 2)
         compressor = publish_bytes + latent + max(projection, heap_align(current * INDEX_DIM * 2))
     indexed = prefill_indexed_bytes(
         active, keys, prefill_dense_tile(max_row_keys), _dense_index_bytes,
@@ -1505,32 +1510,26 @@ def _full_span(inputs, count, active, max_row_keys):
         # Compressor and window KV share the CP receive window in consecutive epochs.
         shard = inputs.local * HEAD_DIM * 2
         send = plan.task(compress)
-        gather = plan.task(send)
-        source = plan.task(gather)
         plan.buffer(shard, compress, send)
-        plan.buffer(shard * CP_SIZE, gather, source)
-        send_kv = plan.task(gather, plan.window)
-        gather_kv = plan.task(send_kv)
-        restore = plan.task(gather_kv)
-        history = plan.task(restore)
-        plan.kv_users.update((restore, history))
-        plan.buffer(shard, plan.window, send_kv)
-        plan.buffer(shard * CP_SIZE, gather_kv, restore)
-        plan.buffer(count * HEAD_DIM * 2, restore, plan.task(history))
         positions = plan.task()
         position_users = plan.buffer(inputs.global_positions, positions)
+        latent = plan.task(send, positions)
+        send_kv = plan.task(latent, plan.window)
+        consume = plan.task(send_kv)
+        history = plan.task(consume)
+        plan.kv_users.update((consume, history))
+        plan.buffer(shard, plan.window, send_kv)
+        plan.buffer(max(1, count) * HEAD_DIM * 2, consume, plan.task(history))
     else:
-        source = compress
         history = plan.window
         plan.buffer(active * HEAD_DIM * 2, plan.window, plan.publish)
-        positions = plan.positions
         position_users = plan.position_users
-    latent = plan.task(source, positions)
+        latent = plan.task(compress, plan.positions)
+        plan.buffer(inputs.current * HEAD_DIM * 2, compress, latent)
     project_key = plan.task(latent)
     publish_key = plan.task(project_key)
     position_users.update((latent, publish_key))
     plan.kv_users.add(plan.task(latent, history))
-    plan.buffer(inputs.current * HEAD_DIM * 2, source, latent)
     plan.buffer(inputs.current * HEAD_DIM * 2, latent, project_key)
     plan.buffer(inputs.current * INDEX_DIM * 2, project_key, publish_key)
     plan.gather_keys(inputs.keys, publish_key)

@@ -1437,7 +1437,7 @@ def prefill_c2a_compressor(
     cos: pl.Tensor, sin: pl.Tensor, cache: pl.Tensor, count: pl.Scalar[pl.INT32],
 ):
     """Pool completed pairs and keep the normalized pre-RoPE rows compact for the indexer."""
-    capacity = pl.tensor.dim(positions, 0)
+    capacity = pl.tensor.dim(hidden, 0)
     # Bound each request's extra carry-in row without a device-to-host count transfer.
     requests = pl.cast(pl.tensor.dim(state_table, 0), pl.INT32)
     pair_count = pl.min(count, pl.cast((count + requests) // 2, pl.INT32))
