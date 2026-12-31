@@ -10,24 +10,27 @@
 # ci: no-sim
 """Compact active experts and evaluate intermediate-sharded MXFP4 routed and MXFP8 shared projections."""
 
+from pathlib import Path
+
 if __name__ == "__main__" and not __package__:
     import sys
-    from pathlib import Path
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     __package__ = "models.deepseek_v4_1_flash_lowlat"
-
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 import torch
 import torch.nn.functional as F
+from pypto.runtime import pto_isa_include_dir
 
 from .comm_mesh import (
-    MESH_SIGNAL_ROWS, MESH_WINDOW_ROWS, all_reduce_mesh_hc_post_collapse, clear_mesh_signals, mesh_local_buffers,
+    MESH_DIRECT, MESH_SIGNAL_ROWS, MESH_WINDOW_ROWS,
+    all_reduce_mesh_hc_post_collapse, clear_mesh_signals, mesh_local_buffers,
 )
 from .config import (
     D,
+    DSPARK_INCLUDE_DIR,
     FLASH,
     HAS_OUTER_CALENDAR_HASH,
     MOE_INTER_LOCAL,
@@ -66,6 +69,7 @@ from .quant import (
     unpack_fp8_nz,
     unpack_mx_b_scale,
     unpack_routed_nz,
+    unpack_target_scales,
 )
 
 from models.deepseek_v4_1_flash_lowlat.routed_expert import mega_mesh_moe_tp8, mega_moe, mega_moe_nz
@@ -78,7 +82,53 @@ OUT_TILE = ROUTED_W2_N_TILE
 MIX_HC = FLASH.mix_hc
 CASE_EXPERTS = 8
 TOPK = FLASH.num_experts_per_tok
-MESH_MOE_WORKSPACE_BYTES = 737280 if T == 6 else 780288
+MESH_MOE_WORKSPACE_BYTES = 737280
+# Reuse workspace, LUT, RankSchedule, 40 leaf packets and alignment slack.
+TARGET_WORKSPACE_BYTES = 1256448 + 1536 + 48 * 32 * 32 + 40 * 640 + 512
+
+
+_MESH_MOE_SOURCE = Path(__file__).parent / "kernels" / "mega_mesh_moe_tp8.cpp"
+
+
+@pl.jit.extern(core_type="mixed", aic_source=_MESH_MOE_SOURCE, aiv_source=_MESH_MOE_SOURCE,
+               include_dirs=(pto_isa_include_dir(), DSPARK_INCLUDE_DIR), dual_aiv_dispatch=True)
+def mega_mesh_moe_bound_tp8(
+    x_hc_in: pl.Tensor,
+    attn_pre_mix: pl.Tensor,
+    attn_post_mix: pl.Tensor,
+    attn_residual_mix: pl.Tensor,
+    norm: pl.Tensor,
+    function: pl.Tensor,
+    hc_scale: pl.Tensor,
+    hc_base: pl.Tensor,
+    gate_w: pl.Tensor,
+    bias: pl.Tensor,
+    w13: pl.Tensor,
+    s13: pl.Tensor,
+    w2: pl.Tensor,
+    s2: pl.Tensor,
+    shared_w1: pl.Tensor,
+    shared_s1: pl.Tensor,
+    shared_w2: pl.Tensor,
+    shared_s2: pl.Tensor,
+    shared_w3: pl.Tensor,
+    shared_s3: pl.Tensor,
+    mesh_window: pl.InOut[pl.Tensor],
+    mesh_signal: pl.InOut[pl.Tensor],
+    attention_hidden: pl.InOut[pl.Tensor],
+    partial_bf16: pl.InOut[pl.Tensor],
+    workspace: pl.InOut[pl.Tensor],
+    next_mix: pl.Out[pl.Tensor],
+    moe_hc_mix: pl.Out[pl.Tensor],
+    win_ctx: pl.Scalar[pl.INT64],
+    sig_ctx: pl.Scalar[pl.INT64],
+    rank: pl.Scalar[pl.INT32],
+    epoch: pl.Scalar[pl.INT32],
+    tokens: pl.Scalar[pl.INT32],
+    slots: pl.Scalar[pl.INT32],
+):
+    """Consume the bound MoE tables and write the HC and native FP4 MoE results."""
+    ...
 
 
 @pl.jit.inline(auto_scope=False)
@@ -159,6 +209,7 @@ def moe_tp(
     experts: pl.constexpr, topk: pl.constexpr, rows: pl.constexpr, slots: pl.constexpr,
     collapsed: pl.Tensor, sq_partials: pl.Tensor, next_collapsed: pl.Tensor, next_sq: pl.Tensor,
     emit_collapse: pl.Scalar[pl.BOOL], active_only: pl.constexpr,
+    pair_workspace: pl.Tensor,
     fuse_attn_mesh: pl.constexpr = False,
     x_hc_in: pl.Tensor = None,
     attn_partial: pl.Tensor = None,
@@ -171,20 +222,31 @@ def moe_tp(
     if fuse_attn_mesh:
         partial_bf16 = attn_partial
         if not projected:
-            workspace = pl.create_tensor([MESH_MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
             win_ctx = pld.get_comm_ctx(mesh_window)
             sig_ctx = pld.get_comm_ctx(mesh_signal)
             local_window, local_signal = mesh_local_buffers(mesh_window, mesh_signal)
             attn_epoch = pl.cast(epoch - 1, pl.INT32)
-            with pl.spmd(32, name_hint="mega_mesh_moe_tp8", sync_start=True, allow_early_resolve=True):
-                mega_mesh_moe_tp8(
-                    x_hc_in, pre_mix, attn_post_mix, attn_residual_mix,
-                    norm, function, scale, base, gate_w, bias,
-                    w13, s13, w2, s2, shared_w1, shared_s1, shared_w2, shared_s2, shared_w3, shared_s3,
-                    local_window, local_signal, residual, partial_bf16,
-                    next_mix, moe_hc_mix, workspace,
-                    win_ctx, sig_ctx, rank, attn_epoch, tokens, slots,
-                )
+            if MESH_DIRECT:
+                with pl.spmd(32, name_hint="mega_mesh_moe_tp8", sync_start=True, allow_early_resolve=True):
+                    mega_mesh_moe_bound_tp8(
+                        x_hc_in, pre_mix, attn_post_mix, attn_residual_mix,
+                        norm, function, scale, base, gate_w, bias,
+                        w13, s13, w2, s2, shared_w1, shared_s1, shared_w2, shared_s2, shared_w3, shared_s3,
+                        local_window, local_signal, residual, partial_bf16,
+                        pair_workspace, next_mix, moe_hc_mix,
+                        win_ctx, sig_ctx, rank, attn_epoch, tokens, slots,
+                    )
+            else:
+                workspace = pl.create_tensor([MESH_MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
+                with pl.spmd(32, name_hint="mega_mesh_moe_tp8", sync_start=True, allow_early_resolve=True):
+                    mega_mesh_moe_tp8(
+                        x_hc_in, pre_mix, attn_post_mix, attn_residual_mix,
+                        norm, function, scale, base, gate_w, bias,
+                        w13, s13, w2, s2, shared_w1, shared_s1, shared_w2, shared_s2, shared_w3, shared_s3,
+                        local_window, local_signal, residual, partial_bf16,
+                        next_mix, moe_hc_mix, workspace,
+                        win_ctx, sig_ctx, rank, attn_epoch, tokens, slots,
+                    )
         post = moe_hc_mix[T_PAD : 2 * T_PAD, :]
         comb = pl.reshape(moe_hc_mix[2 * T_PAD : 6 * T_PAD, :], [T_PAD, HC_MULT, HC_MULT])
     else:
@@ -260,7 +322,10 @@ def _shared_weights(shared):
 def _routed_weights(routed, expert):
     w13, s13, w2, s2 = (bank[expert] for bank in routed)
     if ROUTED_NZ:
-        w13, w2 = unpack_routed_nz(w13, w2)
+        target = MESH_DIRECT and routed[0].shape[0] == 384
+        if target:
+            s13, s2 = unpack_target_scales(w13, w2)
+        w13, w2 = unpack_routed_nz(w13, w2, target=target)
     gate, up = unpack_fp4_w13_lanes(w13)
     k, n = gate.shape
     sg, su = split_w13(unpack_mx_b_scale(s13.reshape(k // MX_GROUP, 2 * n)))
@@ -328,13 +393,15 @@ def moe_rank(
         pl.system.set_outer_calendar_hash(0)
     collapsed = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
     squares = pl.create_tensor([T_PAD, D // HC_COL_TILE, HC_PARTIAL_STRIDE], dtype=pl.FP32)
+    # The JIT needs tensor metadata even when the unfused path skips the target workspace.
+    pair_workspace = pl.create_tensor([1], dtype=pl.UINT8)
     output, ids, coeff, count, shared_scales, routed_scales, _ = moe_tp(
         residual, mix, function, scale, base, norm, gate_w, bias, w13, s13, w2, s2,
         shared_w1, shared_s1, shared_w2, shared_s2, shared_w3, shared_s3, next_mix, output,
         mesh_window, mesh_signal, rank, 1, T, CASE_EXPERTS, TOPK, T, TARGET_ROUTE_SLOTS,
         collapsed, squares, collapsed, squares, True, active_only=False, fuse_attn_mesh=False,
         x_hc_in=residual, attn_partial=collapsed, attn_post_mix=mix, attn_residual_mix=squares,
-        moe_hc_mix=mix, skip_moe_mesh=False, projected=False,
+        moe_hc_mix=mix, skip_moe_mesh=False, projected=False, pair_workspace=pair_workspace,
     )
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="inspect_expert_routes"):
         route_ids[:, :] = ids[:, :]
@@ -353,7 +420,7 @@ def moe_rank(
         mesh_window, mesh_signal, rank, 2, 1, CASE_EXPERTS, TOPK, 1, TARGET_ROUTE_SLOTS,
         collapsed, squares, decode_collapsed, decode_sq, True, active_only=True, fuse_attn_mesh=False,
         x_hc_in=residual, attn_partial=collapsed, attn_post_mix=mix, attn_residual_mix=squares,
-        moe_hc_mix=mix, skip_moe_mesh=False, projected=False,
+        moe_hc_mix=mix, skip_moe_mesh=False, projected=False, pair_workspace=pair_workspace,
     )
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="inspect_decode_collapse"):
         next_collapsed[:, :] = decode_collapsed[0:1, :]
@@ -507,14 +574,12 @@ def build_tensor_specs():
         s2 = F.pad(s2, (0, 0, 0, pad // MX_GROUP), value=127)
         w3, s3 = gate_up()
         w13 = pack_fp4_w13_lanes(w1, w3)
+        s13 = pack_mx_b_scale_banks(interleave_w13(s1, s3)).view(torch.float8_e8m0fnu)
+        s2 = pack_mx_b_scale_banks(s2).view(torch.float8_e8m0fnu)
         if ROUTED_NZ:
-            w13, w2 = pack_routed_nz(w13, w2)
-        return {
-            "w13": w13,
-            "s13": pack_mx_b_scale_banks(interleave_w13(s1, s3)).view(torch.float8_e8m0fnu),
-            "w2": w2,
-            "s2": pack_mx_b_scale_banks(s2).view(torch.float8_e8m0fnu),
-        }
+            w13, w2 = pack_routed_nz(w13, w2, target=MESH_DIRECT and CASE_EXPERTS == 384,
+                                     w13_scale=s13, w2_scale=s2)
+        return {"w13": w13, "s13": s13, "w2": w2, "s2": s2}
 
     for name in ("w13", "s13", "w2", "s2"):
         initial[name] = lambda name=name: routed_banks()[name]

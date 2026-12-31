@@ -18,6 +18,7 @@
 #include "mega_tp8_args.hpp"
 #undef MEGA_SYNC_ONLY
 #include "tensor.h"
+#include "draft/context_layout.hpp"
 #include "intrinsic.h"
 #include "mega_reuse_qkv_vf.hpp"
 
@@ -44,7 +45,7 @@ enum CtxField {
 constexpr int CTX_WS_BYTES = aligned(KV_PROJ_ALL + DRAFT_LAYERS * T_PAD * HEAD_DIM * 2) + 512;
 static_assert(MAIN_SCALES == 245760 && PROJ_BF16 == 253440);
 static_assert(KV_PAYLOAD == 417280 && KV_SCALES == 499200 && KV_PROJ_ALL == 501760);
-static_assert(CTX_WS_BYTES == 551424);
+static_assert(CTX_WS_BYTES == 551424 && KV_PROJ_ALL == draft_group::ContextProjection);
 
 using Args = __gm__ int64_t*;
 using BF = bfloat16_t;
@@ -55,6 +56,12 @@ template <class T, int R, int C, int Pitch = C>
 using ND = GlobalTensor<T, Shape<1, 1, 1, R, C>, pto::Stride<R * Pitch, R * Pitch, R * Pitch, Pitch, 1>>;
 
 #if defined(__DAV_CUBE__)
+#ifdef LM_HEAD_TARGET_TAP
+enum CubeArg {
+    C_MAIN_W = TAP_WEIGHT, C_MAIN_SW = TAP_SCALE, C_WKV = CONTEXT_WEIGHT, C_SWKV = CONTEXT_SCALE,
+    C_WS = CONTEXT_WS
+};
+#else
 enum CubeArg {
     // In (0..6) -> InOut (7) -> Scalar (8..10)
     C_MAIN_W = 0,
@@ -67,6 +74,7 @@ enum CubeArg {
     C_MODE = 10
 };
 static_assert(C_MAIN_W == 0 && C_WS == 7 && C_BANK_SIZE == 9 && C_MODE == 10);
+#endif
 
 template <class T>
 __aicore__ inline __gm__ T* c_data(Args args, CubeArg arg) {
@@ -90,16 +98,18 @@ template <int K, int N>
 using ScaleB = Tile<TileType::Mat, E8, K / 32, N, BLayout::ColMajor, K / 32, N, SLayout::ColMajor, 32>;
 template <int N> using Acc = Tile<TileType::Acc, float, T_PAD, N, BLayout::ColMajor, T_PAD, N, SLayout::RowMajor, 1024>;
 
-// Mode 0: 32 Cubes x N=160, 4-slot K=512 ring over K=15360 (30 steps, inner K=128 double-buffered L0A/L0B).
+// The standalone projection covers 32 x 160 columns. With the target head
+// each rank instead owns twenty N32 panels of the same replicated matrix.
+template <int NT = 160>
 __aicore__ __attribute__((noinline)) void run_main_proj(Args args, int worker) {
-    constexpr int NT = 160;
+    static_assert(NT == 32 || NT == 160);
     constexpr int KT = 512;
     constexpr int INNER_K = 128;
     constexpr int K_STEPS = MAIN_IN / KT; // 30
     constexpr int RING_SLOTS = 4;
     constexpr int SA_L1_BASE = 0;                                // 7,680 B
     constexpr int SB_L1_BASE = 8192;                             // 76,800 B
-    constexpr int RING_BASE = 86016;                             // 512-B aligned
+    constexpr int RING_BASE = NT == 32 ? 24 * 1024 : 86016;
     constexpr int A_SLOT_BYTES = T_PAD * KT;                     // 8,192 B
     constexpr int W_SLOT_BYTES = KT * NT;                        // 81,920 B
     constexpr int SLOT_BYTES = A_SLOT_BYTES + W_SLOT_BYTES;      // 90,112 B
@@ -107,7 +117,7 @@ __aicore__ __attribute__((noinline)) void run_main_proj(Args args, int worker) {
     constexpr int B_L0_BYTES = INNER_K * NT;                     // 20,480 B
     static_assert(SA_L1_BASE + T_PAD * (MAIN_IN / 32) <= SB_L1_BASE);
     static_assert(SB_L1_BASE + (MAIN_IN / 32) * NT <= RING_BASE);
-    static_assert(RING_BASE + RING_SLOTS * SLOT_BYTES <= 512 * 1024);
+    static_assert(RING_BASE + RING_SLOTS * SLOT_BYTES <= (NT == 32 ? 160 : 512) * 1024);
     static_assert(2 * A_L0_BYTES <= 65536 && 2 * B_L0_BYTES <= 65536);
     static_assert(2 * (A_L0_BYTES / 16) <= 4096 && 2 * (B_L0_BYTES / 16) <= 4096);
 
@@ -124,26 +134,34 @@ __aicore__ __attribute__((noinline)) void run_main_proj(Args args, int worker) {
     TASSIGN(sb_l1, SB_L1_BASE);
     Scale<T_PAD, MAIN_IN / 32, Layout::MX_A_ZZ> sa_src(sa_gm);
     Scale<MAIN_IN / 32, NT, Layout::MX_B_NN> sb_src(sw_gm + static_cast<int64_t>(col) * (MAIN_IN / 32));
-    TLOAD(sa_l1, sa_src);
     TLOAD<pto::TLoadL2Hint::NotAllocKeep>(sb_l1, sb_src);
-    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
-
-    auto issue_slot = [&](int step, int slot) __aicore__ {
+    auto load_weight = [&](int step, int slot) __aicore__ {
         const int base = RING_BASE + slot * SLOT_BYTES;
         const int k0 = step * KT;
-        Mat<T_PAD, KT> a_tile;
         Mat<KT, NT> w_tile;
-        TASSIGN(a_tile, base);
         TASSIGN(w_tile, base + A_SLOT_BYTES);
-        ND<F8, T_PAD, KT, MAIN_IN> a_src(a_gm + k0);
         using NZ = GlobalTensor<F8, Shape<1, NT / 32, KT / 16, 16, 32>,
                                 pto::Stride<MAIN_IN * D, MAIN_IN * 32, 512, 32, 1>, Layout::NZ>;
         NZ w_src(w_gm + static_cast<int64_t>(col) * MAIN_IN + static_cast<int64_t>(k0) * 32);
-        TLOAD(a_tile, a_src);
         TLOAD<pto::TLoadL2Hint::NotAllocKeep>(w_tile, w_src);
+    };
+    auto issue_slot = [&](int step, int slot) __aicore__ {
+        Mat<T_PAD, KT> a_tile;
+        TASSIGN(a_tile, RING_BASE + slot * SLOT_BYTES);
+        ND<F8, T_PAD, KT, MAIN_IN> a_src(a_gm + step * KT);
+        TLOAD(a_tile, a_src);
+        if (NT != 32 || step >= RING_SLOTS) load_weight(step, slot);
         set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(slot));
     };
-
+#ifdef LM_HEAD_TARGET_TAP
+    // The first four Tap panels and all five vocabulary slots coexist.
+    // Only the scale and payload of X depend on the vector quantizers.
+    static_assert(NT == 32 && RING_BASE + RING_SLOTS * SLOT_BYTES <= head_projection::XBytes);
+    for (int s = 0; s < RING_SLOTS; ++s) load_weight(s, s);
+    wait_intra_block(PIPE_MTE2, tap_schedule::InputReady);
+#endif
+    TLOAD(sa_l1, sa_src);
+    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
     for (int s = 0; s < RING_SLOTS; ++s)
         issue_slot(s, s);
     wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
@@ -253,11 +271,7 @@ __aicore__ __attribute__((noinline)) void run_kv_proj_3layers(Args args, int wor
             reinterpret_cast<__cbuf__ uint16_t*>(SA_BASE),
             reinterpret_cast<__gm__ uint16_t*>(c_ws<E8>(args, KV_SCALES)), D / 32, pairs, T_PAD, 512);
     };
-    if constexpr (!Grouped)
-        load_input();
     TLOAD<pto::TLoadL2Hint::NotAllocKeep>(sw, gsw);
-    if constexpr (!Grouped)
-        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
 
     auto issue_w = [&](int step, int slot) __aicore__ {
         Mat<KT, NT> w_tile;
@@ -271,13 +285,15 @@ __aicore__ __attribute__((noinline)) void run_kv_proj_3layers(Args args, int wor
 
     for (int s = 0; s < RING_SLOTS; ++s)
         issue_w(s, s);
-    if constexpr (Grouped) {
-        // The four weight slots and their scales are independent of the
-        // preceding projection. Only X and SX require the normalization grant.
-        mega_sync::aic_wait<4, PIPE_MTE2>();
-        load_input();
-        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
-    }
+    // The projection weights can enter the retired LM banks before
+    // the all-gather and RMS release the two context operands.
+#ifdef LM_HEAD_TARGET_TAP
+    wait_intra_block(PIPE_MTE2, tap_schedule::ContextReady);
+#else
+    if constexpr (Grouped) mega_sync::aic_wait<4, PIPE_MTE2>();
+#endif
+    load_input();
+    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
     wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
 
     Acc<NT> acc;
@@ -332,6 +348,9 @@ __aicore__ __attribute__((noinline)) void run_kv_proj_3layers(Args args, int wor
 }
 
 #elif defined(__DAV_VEC__)
+#ifdef LM_HEAD_TARGET_TAP
+enum VecArg { V_TARGET_HIDDEN = TAPS, V_WS = CONTEXT_WS };
+#else
 enum VecArg {
     // In (0..5) -> InOut (6..7) -> Scalar (8..10)
     V_TARGET_HIDDEN,
@@ -347,6 +366,7 @@ enum VecArg {
     V_MODE
 };
 static_assert(V_TARGET_HIDDEN == 0 && V_WIN_CACHE == 6 && V_WS == 7 && V_TOKENS == 8 && V_MODE == 10);
+#endif
 
 template <class T>
 __aicore__ inline __gm__ T* v_data(Args args, int arg) {
@@ -421,8 +441,53 @@ __aicore__ inline void quantize_strip_128(__gm__ BF* src_gm, __gm__ int8_t* dst_
     mega_sync::drain_mte3<EVENT_ID7>();
 }
 
+// Build all six radix-8 planes once for the three grouped layers.
+// The sparse timing fixture does not upload the routed weight tensors.
+// Signed radix-8 digits in units of 1/512. Both E4M3FN NaNs map to zero.
+// Preserve the checkpoint table's signed zeros and tie choices.
+__aicore__ inline uint64_t digits(unsigned raw) {
+    const unsigned mag = raw & 127;
+    if (mag == 127) return 0;
+    const int exp = mag >> 3;
+    int units = exp ? (8 + (mag & 7)) << (exp - 1) : mag;
+    uint64_t codes = 0;
+    for (int c = 0; c < 6; ++c) {
+        int d = c == 5 ? units : ((units + 3) & 7) - 3;
+        if (d == 4 && (c == 4 ? units == 44 : units > 32)) d = -4;
+        if (c == 4 && (units == 40 || units == 56)) d = 8;
+        units = (units - d) >> 3;
+        const int abs_d = d < 0 ? -d : d;
+        const int code = abs_d <= 4 ? abs_d : (abs_d == 6 ? 5 : 6);
+        codes |= uint64_t(code | ((d < 0) ^ (raw >= 128) ? 8 : 0)) << (8 * c);
+    }
+    return codes;
+}
+
+__aicore__ inline void prepare_digit_table(Args args, int lane) {
+    auto* ws = reinterpret_cast<__gm__ Tensor*>(args[V_WS]);
+    if (lane >= 32 || ws->shapes[0] < draft_group::DigitTable + draft_group::DigitBytes + 511) return;
+    auto* table = reinterpret_cast<__gm__ uint64_t*>(v_ws<uint8_t>(args, MAIN_PAYLOAD) + draft_group::DigitTable);
+    // Transpose eight six-byte digit sets into one word per LUT plane.
+    uint64_t bits[6];
+#pragma unroll
+    for (int c = 0; c < 6; ++c) bits[c] = 0;
+#pragma clang loop unroll(disable)
+    for (int i = 0; i < 8; ++i) {
+        auto codes = digits(lane * 8 + i);
+#pragma unroll
+        for (int c = 0; c < 6; ++c)
+            bits[c] |= ((codes >> (8 * c)) & 255) << (8 * i);
+    }
+#pragma unroll
+    for (int c = 0; c < 6; ++c) st_dev(bits[c], table + c * 32 + lane, 0);
+    dsb(DSB_DDR);
+}
+
 // Mode 0: 40 AIVs x 384 cols = 15360 cols (leaves 24 AIVs free for accept_state/accept_rows).
 __aicore__ inline void run_dspark_quant(Args args, int v, int active) {
+#ifndef LM_HEAD_TARGET_TAP
+    prepare_digit_table(args, v);
+#endif
     auto src = v_data<BF>(args, V_TARGET_HIDDEN);
     auto dst_x = v_ws<int8_t>(args, MAIN_PAYLOAD);
     auto dst_sx = v_ws<uint8_t>(args, MAIN_SCALES);
@@ -431,7 +496,8 @@ __aicore__ inline void run_dspark_quant(Args args, int v, int active) {
 }
 
 // Mode 1 (norm_arg=1) / Mode 2 grouped (norm_arg=4): 8 AIVs (1 per token row).
-__aicore__ inline void run_ctx_rms_norm(Args args, int v, int active, int norm_arg) {
+__aicore__ inline void run_ctx_rms_norm(Args args, int v, int active, int norm_arg,
+                                              __gm__ BF* gathered = nullptr) {
     Vec<BF, 1, D> raw, gamma, normalized;
     Vec<float, 1, D> src_f32, squares;
     Vec<float, 1, 1024> leading, trailing;
@@ -461,7 +527,8 @@ __aicore__ inline void run_ctx_rms_norm(Args args, int v, int active, int norm_a
     TASSIGN(normalized, NORM_BASE);
     for (int row = v; row < T_PAD; row += 8) {
         if (row < active) {
-            load_vec<BF, 1, D>(raw, RAW_BASE, v_ws<BF>(args, PROJ_BF16) + row * D);
+            auto* source = gathered ? gathered : v_ws<BF>(args, PROJ_BF16);
+            load_vec<BF, 1, D>(raw, RAW_BASE, source + row * D);
             loaded();
             TCVT(src_f32, raw, RoundMode::CAST_NONE);
             TMUL(squares, src_f32, src_f32);
@@ -481,6 +548,7 @@ __aicore__ inline void run_ctx_rms_norm(Args args, int v, int active, int norm_a
 }
 
 // Mode 3: 24 AIVs (3 layers x 8 rows) fuse all 3 layers' window_publish in parallel.
+#ifndef LM_HEAD_TARGET_TAP
 __aicore__ inline void run_ctx_window_publish(Args args, int v, int active, int bank_size) {
     const int layer = v / 8;
     const int lane_row = v % 8;
@@ -493,6 +561,10 @@ __aicore__ inline void run_ctx_window_publish(Args args, int v, int active, int 
     auto cache_layer = v_data<uint8_t>(args, V_WIN_CACHE) + layer * v_stride0(args, V_WIN_CACHE);
 
     dsb(DSB_DDR);
+    // Context workspace is consumed by MTE2 TLOAD after the cross-core handoff.
+    // Only the scalar slot descriptors need explicit cache-line invalidation.
+    dcci(slots_ptr, cache_line_t::SINGLE_CACHE_LINE);
+    dcci(slots_ptr + 8, cache_line_t::SINGLE_CACHE_LINE);
     int64_t slots[T_PAD];
     for (int r = 0; r < active; ++r)
         slots[r] = ld_dev(slots_ptr + r, 0);
@@ -529,8 +601,10 @@ __aicore__ inline void run_ctx_window_publish(Args args, int v, int active, int 
     }
 }
 #endif
+#endif
 } // namespace
 
+#ifndef LM_HEAD_TARGET_TAP
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     set_atomic_none();
     const int worker = get_block_idx(args);
@@ -602,3 +676,4 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     set_ctrl(saved);
 #endif
 }
+#endif

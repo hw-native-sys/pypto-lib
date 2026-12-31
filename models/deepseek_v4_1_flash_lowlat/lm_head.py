@@ -37,6 +37,7 @@ from .markov import MARKOV_RANK, _markov_scores
 from .vocab_argmax import WINNER_WORDS, exchange_winners, fold_winner_records, vocab_panel_winner
 
 VOCAB = FLASH.vocab_size
+EOS_TOKEN_ID = FLASH.eos_token_id
 MEGA_LM_HEAD_TP8 = TP_SIZE == 8 and T_PAD == 16 and D == 5120 and VOCAB_PER_TP == 16160
 VOCAB_TILE = 160
 # A 16-row BF16 publish tile occupies 101 KiB and covers 1/5 of a TP8 shard.
@@ -57,6 +58,7 @@ ARGMAX_PANEL = (VOCAB_PER_TP + ARGMAX_SHARDS * 64 - 1) // (ARGMAX_SHARDS * 64) *
 
 _LM_HEAD_KERNELS_DIR = Path(__file__).resolve().parent / "kernels"
 _LM_HEAD_SOURCE = _LM_HEAD_KERNELS_DIR / "mega_lm_head_project_tp8.cpp"
+_LM_MARKOV_FUSED_SOURCE = _LM_HEAD_KERNELS_DIR / "mega_lm_markov_fused_tp8.cpp"
 LM_HEAD_WORKSPACE_BYTES = 360448
 
 
@@ -67,12 +69,123 @@ def _lm_local_buffer(buf: pl.Tensor):
 
 @pl.jit.extern(
     core_type="mixed",
+    aic_source=_LM_MARKOV_FUSED_SOURCE,
+    aiv_source=_LM_MARKOV_FUSED_SOURCE,
+    include_dirs=(pto_isa_include_dir(), _LM_HEAD_KERNELS_DIR, DSPARK_INCLUDE_DIR),
+    dual_aiv_dispatch=True,
+)
+def _mega_lm_markov_fused_tp8(
+    draft_x_hc: pl.Tensor,
+    draft_pre_mix: pl.Tensor,
+    final_norm_weight: pl.Tensor,
+    lm_head_weight: pl.Tensor,
+    anchor_ids: pl.Tensor,
+    markov_w1: pl.Tensor,
+    markov_w2: pl.Tensor,
+    confidence_weight: pl.Tensor,
+    temperatures: pl.Tensor,
+    top_ks: pl.Tensor,
+    top_ps: pl.Tensor,
+    slot_ids: pl.Tensor,
+    generations: pl.Tensor,
+    mesh_residual: pl.Tensor,
+    mesh_partial: pl.Tensor,
+    mesh_hc_mix: pl.Tensor,
+    head_hidden: pl.InOut[pl.Tensor],
+    markov_logits_window: pl.InOut[pl.Tensor],
+    markov_logits_done: pl.InOut[pl.Tensor],
+    state_tokens: pl.InOut[pl.Tensor],
+    state_meta: pl.InOut[pl.Tensor],
+    mesh_signal: pl.InOut[pl.Tensor],
+    engram_signal: pl.InOut[pl.Tensor],
+    target_signal: pl.InOut[pl.Tensor],
+    mesh_window: pl.InOut[pl.Tensor],
+    workspace: pl.Out[pl.Tensor],
+    base_shard: pl.Out[pl.Tensor],
+    draft_ids: pl.Out[pl.Tensor],
+    confidences: pl.Out[pl.Tensor],
+    committed: pl.Out[pl.Tensor],
+    handled: pl.Out[pl.Tensor],
+    rank: pl.Scalar[pl.INT32],
+    mesh_win_ctx: pl.Scalar[pl.INT64],
+    mesh_sig_ctx: pl.Scalar[pl.INT64],
+    markov_win_ctx: pl.Scalar[pl.INT64],
+    markov_sig_ctx: pl.Scalar[pl.INT64],
+    direct_final: pl.Scalar[pl.INT32],
+):
+    """Run Draft LM Head mode 4 followed by greedy K=7 Markov proposals."""
+    ...
+
+
+_TAP_SOURCE = _LM_HEAD_KERNELS_DIR / "mega_lm_head_target_tap_tp8.cpp"
+
+
+@pl.jit.extern(
+    core_type="mixed",
+    aic_source=_TAP_SOURCE,
+    aiv_source=_TAP_SOURCE,
+    include_dirs=(pto_isa_include_dir(), _LM_HEAD_KERNELS_DIR, DSPARK_INCLUDE_DIR),
+    dual_aiv_dispatch=True,
+)
+def _mega_lm_head_project_tp8(
+    weight: pl.Tensor, norm: pl.Tensor, widths: pl.Tensor, slots: pl.Tensor, generations: pl.Tensor,
+    residual: pl.Tensor, partial: pl.Tensor, hc_mix: pl.Tensor,
+    taps: pl.Tensor, main_w: pl.Tensor, main_s: pl.Tensor, main_norm: pl.Tensor, wkv: pl.Tensor, skv: pl.Tensor,
+    embedding: pl.Tensor, mesh_window: pl.InOut[pl.Tensor], mesh_signal: pl.InOut[pl.Tensor],
+    tokens: pl.InOut[pl.Tensor], meta: pl.InOut[pl.Tensor], x_hc: pl.InOut[pl.Tensor],
+    winners: pl.InOut[pl.Tensor], logits: pl.InOut[pl.Tensor], signal: pl.InOut[pl.Tensor],
+    decisions: pl.Out[pl.Tensor], workspace: pl.Out[pl.Tensor], context: pl.Out[pl.Tensor],
+    accepted_ids: pl.Out[pl.Tensor], accepted_counts: pl.Out[pl.Tensor], sampled: pl.Out[pl.Tensor],
+    last: pl.Out[pl.Tensor], anchors: pl.Out[pl.Tensor], positions: pl.Out[pl.Tensor],
+    win_ctx: pl.Scalar[pl.INT64], logits_ctx: pl.Scalar[pl.INT64], sig_ctx: pl.Scalar[pl.INT64],
+    mesh_win_ctx: pl.Scalar[pl.INT64], mesh_sig_ctx: pl.Scalar[pl.INT64],
+    rank: pl.Scalar[pl.INT32], replay_drafts: pl.Scalar[pl.INT32], banks: pl.Scalar[pl.INT32],
+    table_pages: pl.Scalar[pl.INT32], eos_token_id: pl.Scalar[pl.INT32],
+):
+    """Project the target, gather tapped rows, prepare context KV and commit accepted tokens."""
+    ...
+
+
+@pl.jit.inline(auto_scope=False)
+def lm_head_target_tap_tp8(
+    weight: pl.Tensor, norm: pl.Tensor, widths: pl.Tensor, slots: pl.Tensor, generations: pl.Tensor,
+    residual: pl.Tensor, partial: pl.Tensor, hc_mix: pl.Tensor,
+    mesh_window: pld.DistributedTensor, mesh_signal: pld.DistributedTensor,
+    taps: pl.Tensor, main_w: pl.Tensor, main_s: pl.Tensor, main_norm: pl.Tensor, wkv: pl.Tensor, skv: pl.Tensor,
+    tokens: pl.Tensor, meta: pl.Tensor, x_hc: pl.Tensor, winners: pld.DistributedTensor,
+    logits: pld.DistributedTensor, signal: pld.DistributedTensor,
+    decisions: pl.Tensor, context: pl.Tensor, accepted_ids: pl.Tensor, accepted_counts: pl.Tensor,
+    sampled: pl.Tensor, last: pl.Tensor, anchors: pl.Tensor, positions: pl.Tensor,
+    embedding: pl.Tensor, table_pages: pl.Scalar[pl.INT32], rank: pl.Scalar[pl.INT32], replay_drafts: pl.Scalar[pl.INT32], banks: pl.Scalar[pl.INT32],
+):
+    """Use ten short vocabulary owners for one TP8 slice of the replicated context projection."""
+    workspace = pl.create_tensor([LM_HEAD_WORKSPACE_BYTES], dtype=pl.UINT8)
+    win, sig = mesh_local_buffers(winners, signal)
+    log = _lm_local_buffer(logits)
+    mw, ms = mesh_local_buffers(mesh_window, mesh_signal)
+    wc = pld.get_comm_ctx(winners)
+    lc = pld.get_comm_ctx(logits)
+    sc = pld.get_comm_ctx(signal)
+    mwc = pld.get_comm_ctx(mesh_window)
+    msc = pld.get_comm_ctx(mesh_signal)
+    with pl.spmd(32, name_hint="target_with_tap", sync_start=True, allow_early_resolve=True) as done:
+        _mega_lm_head_project_tp8(
+            weight, norm, widths, slots, generations, residual, partial, hc_mix,
+            taps, main_w, main_s, main_norm, wkv, skv, embedding, mw, ms, tokens, meta, x_hc, win, log, sig,
+            decisions, workspace, context, accepted_ids, accepted_counts, sampled, last, anchors, positions,
+            wc, lc, sc, mwc, msc, rank, replay_drafts, banks, table_pages, pl.cast(EOS_TOKEN_ID, pl.INT32),
+        )
+    return done
+
+
+@pl.jit.extern(
+    core_type="mixed",
     aic_source=_LM_HEAD_SOURCE,
     aiv_source=_LM_HEAD_SOURCE,
     include_dirs=(pto_isa_include_dir(), _LM_HEAD_KERNELS_DIR, DSPARK_INCLUDE_DIR),
     dual_aiv_dispatch=True,
 )
-def _mega_lm_head_project_tp8(
+def _mega_lm_head_project_basic_tp8(
     selected: pl.Tensor,
     weight: pl.Tensor,
     pre_mix: pl.Tensor,
@@ -179,7 +292,7 @@ def lm_head_project_direct(
         zero64 = pl.cast(0, pl.INT64)
         zero32 = pl.cast(0, pl.INT32)
         with pl.spmd(project_workers, name_hint="lm_head_project", allow_early_resolve=True) as proj_done:
-            _mega_lm_head_project_tp8(
+            _mega_lm_head_project_basic_tp8(
                 selected, weight,
                 dummy_f32, dummy_bf,
                 dummy_i32, dummy_i32, dummy_i32, dummy_i32, dummy_i32,
@@ -222,7 +335,7 @@ def _launch_lm_head_tp8(
         mw_ctx = pld.get_comm_ctx(mesh_window)
         ms_ctx = pld.get_comm_ctx(mesh_signal)
         with pl.spmd(32, name_hint=name_hint, sync_start=True, allow_early_resolve=True) as done:
-            _mega_lm_head_project_tp8(
+            _mega_lm_head_project_basic_tp8(
                 selected, weight, pre_mix, norm_weight,
                 active_widths, slot_ids, generations, state_tokens, state_meta,
                 mesh_residual, mesh_partial, mesh_hc_mix, mw_buf, ms_buf,
@@ -236,7 +349,7 @@ def _launch_lm_head_tp8(
         d_i32 = pl.create_tensor([1], dtype=pl.INT32)
         z64 = pl.cast(0, pl.INT64)
         with pl.spmd(32, name_hint=name_hint, sync_start=True, allow_early_resolve=True) as done:
-            _mega_lm_head_project_tp8(
+            _mega_lm_head_project_basic_tp8(
                 selected, weight, pre_mix, norm_weight,
                 active_widths, slot_ids, generations, state_tokens, state_meta,
                 d_f32, d_bf, d_f32, d_bf, d_i32,
@@ -314,6 +427,67 @@ def lm_head_draft_fused_tp8(
             mesh_residual, mesh_partial, mesh_hc_mix, mesh_window, mesh_signal, mesh_epoch,
         )
     return shard, done
+
+
+@pl.jit.inline(auto_scope=False)
+def lm_head_markov_fused_tp8(
+    x_hc: pl.Tensor,
+    pre_mix: pl.Tensor,
+    norm_weight: pl.Tensor,
+    weight: pl.Tensor[[D, VOCAB_PER_TP], pl.BF16, pl.NZ],
+    anchor_ids: pl.Tensor,
+    markov_w1: pl.Tensor,
+    markov_w2: pl.Tensor,
+    confidence_weight: pl.Tensor,
+    temperatures: pl.Tensor,
+    top_ks: pl.Tensor,
+    top_ps: pl.Tensor,
+    slot_ids: pl.Tensor,
+    generations: pl.Tensor,
+    mesh_residual: pl.Tensor,
+    mesh_partial: pl.Tensor,
+    mesh_hc_mix: pl.Tensor,
+    head_hidden: pl.Tensor,
+    markov_logits_window: pld.DistributedTensor,
+    markov_logits_done: pld.DistributedTensor,
+    state_tokens: pl.Tensor,
+    state_meta: pl.Tensor,
+    mesh_signal: pld.DistributedTensor,
+    engram_signal: pld.DistributedTensor,
+    target_signal: pld.DistributedTensor,
+    mesh_window: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INT32],
+    draft_ids_out: pl.Tensor,
+    confidences_out: pl.Tensor,
+    committed_out: pl.Tensor,
+    direct_final: pl.constexpr = 0,
+):
+    """Fuse Draft LM Head mode 4 with greedy Markov publication."""
+    mesh_window_buf, mesh_signal_buf = mesh_local_buffers(mesh_window, mesh_signal)
+    markov_window_buf, markov_done_buf = mesh_local_buffers(markov_logits_window, markov_logits_done)
+    engram_signal_buf = _lm_local_buffer(engram_signal)
+    target_signal_buf = _lm_local_buffer(target_signal)
+    markov_window_ctx = pld.get_comm_ctx(markov_logits_window)
+    markov_done_ctx = pld.get_comm_ctx(markov_logits_done)
+    mesh_window_ctx = pld.get_comm_ctx(mesh_window)
+    mesh_signal_ctx = pld.get_comm_ctx(mesh_signal)
+    base_shard = pl.create_tensor([T_PAD, VOCAB_PER_TP], dtype=pl.BF16)
+    workspace = pl.create_tensor([LM_HEAD_WORKSPACE_BYTES], dtype=pl.UINT8)
+    draft_ids = draft_ids_out
+    confidences = confidences_out
+    committed = committed_out
+    handled = pl.create_tensor([8], dtype=pl.INT32)
+    with pl.spmd(32, name_hint="mega_lm_markov_fused_tp8", sync_start=True, allow_early_resolve=True):
+        _mega_lm_markov_fused_tp8(
+            x_hc, pre_mix, norm_weight, weight, anchor_ids,
+            markov_w1, markov_w2, confidence_weight, temperatures, top_ks, top_ps,
+            slot_ids, generations, mesh_residual, mesh_partial, mesh_hc_mix, head_hidden,
+            markov_window_buf, markov_done_buf, state_tokens, state_meta,
+            mesh_signal_buf, engram_signal_buf, target_signal_buf, mesh_window_buf,
+            workspace, base_shard, draft_ids, confidences, committed, handled,
+            rank, mesh_window_ctx, mesh_signal_ctx, markov_window_ctx, markov_done_ctx, pl.cast(direct_final, pl.INT32),
+        )
+    return base_shard, draft_ids, confidences, committed
 
 
 @pl.jit.inline

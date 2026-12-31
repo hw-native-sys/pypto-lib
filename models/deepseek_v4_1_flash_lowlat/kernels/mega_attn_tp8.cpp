@@ -25,16 +25,16 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     }
 #if defined(__DAV_CUBE__)
     if (dspark::WIDTH == 7 && tokens == 8)
-        attn_v2::standalone_cube<true>(args, worker, PARTS, PARTIAL, data<BF>(args, PARTIAL), 8);
+        split_attention::standalone_cube<true>(args, worker, PARTS, PARTIAL, data<BF>(args, PARTIAL), 8);
     else
-        attn_v2::standalone_cube<false>(args, worker, PARTS, PARTIAL, data<BF>(args, PARTIAL), tokens);
+        split_attention::standalone_cube<false>(args, worker, PARTS, PARTIAL, data<BF>(args, PARTIAL), tokens);
 #elif defined(__DAV_VEC__)
     set_mask_norm();
     set_vector_mask(-1, -1);
     if (dspark::WIDTH == 7 && tokens == 8)
-        attn_v2::standalone_vector<true>(args, worker, PARTS, PARTIAL, COMPRESSED, COMPRESSED_INDICES, 8);
+        split_attention::standalone_vector<true>(args, worker, PARTS, PARTIAL, COMPRESSED, COMPRESSED_INDICES, 8);
     else
-        attn_v2::standalone_vector<false>(args, worker, PARTS, PARTIAL, COMPRESSED, COMPRESSED_INDICES, tokens);
+        split_attention::standalone_vector<false>(args, worker, PARTS, PARTIAL, COMPRESSED, COMPRESSED_INDICES, tokens);
 #endif
     pipe_barrier(PIPE_ALL);
 }
