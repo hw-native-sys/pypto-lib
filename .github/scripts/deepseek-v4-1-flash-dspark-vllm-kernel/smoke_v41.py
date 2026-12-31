@@ -20,6 +20,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
+import torch
 import torch.distributed as dist
 from v41_state import RANKS, ROWS, check_request
 
@@ -84,6 +85,34 @@ def _model(args):
     )
 
 
+def _poll(engine, group, step_error):
+    """Combine the previous step status and the local work bit in one DP vote."""
+    from dspark_kernel import rank_local_stage
+
+    local = False
+    error = step_error
+    if error is None:
+        try:
+            # has_unfinished_requests() already reduces across DP. Read only
+            # the local count so every rank votes once, even after an error.
+            local = engine.get_num_unfinished_requests() > 0
+        except Exception as exc:
+            error = exc
+    # MAX prioritizes a failed step over a failed poll, then work over idle.
+    status = 3 if step_error is not None else 2 if error is not None else int(local)
+    vote = torch.tensor([status], dtype=torch.int32, device="cpu")
+    dist.all_reduce(vote, op=dist.ReduceOp.MAX, group=group)
+    decision = vote.item()
+    if decision >= 2:
+        phase = "step" if decision == 3 else "poll"
+        with rank_local_stage(group, f"{phase} V4.1 engine"):
+            if status == decision:
+                raise error
+    if decision == 1 and not local:
+        engine.should_execute_dummy_batch = True
+    return decision == 1
+
+
 def _drive(engine, owner, prompt, params, request_id, group):
     """Timestamp cumulative IDs once, where the offline engine exposes them."""
     from dspark_kernel import rank_local_stage
@@ -92,12 +121,20 @@ def _drive(engine, owner, prompt, params, request_id, group):
     reason = error = None
     started = perf_counter()
     with rank_local_stage(group, "submit V4.1 request"):
+        if not engine.external_launcher_dp or engine.dp_group is not group:
+            raise RuntimeError("Expected the external launcher's DP CPU group")
         if owner:
             engine.add_request(request_id, {"prompt_token_ids": prompt}, params)
-    while engine.has_unfinished_requests():
-        outputs = engine.step()
-        elapsed = perf_counter() - started
-        # Drain the same DP steps on every rank, without a barrier per token.
+    step_error = None
+    while _poll(engine, group, step_error):
+        try:
+            outputs = engine.step()
+            elapsed = perf_counter() - started
+        except Exception as exc:
+            # Every rank votes before the next step, including the final poll.
+            step_error = exc
+            continue
+        # Output validation can wait until all scheduled steps are drained.
         if error is not None:
             continue
         try:
