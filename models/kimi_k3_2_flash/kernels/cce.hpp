@@ -38,6 +38,17 @@ template <class T> __aicore__ inline void store(__gm__ T *dst, __ubuf__ T *src, 
 
 constexpr int Hidden = 4352, Latent = 960, DK = 64, DV = 128;
 
+template <int S> __aicore__ inline bool live_request(int slot, int blocks, int count) {
+    return slot > 0 && slot < blocks && count >= 0 && count <= S;
+}
+
+namespace prompt {
+// The last 34 KiB of application UB holds one transposed TP1 head
+// or up to eight TP8 slices. Other Prefill stages stay below it.
+constexpr int StatePitch = DV + 8;
+constexpr int StateBase = 248 * 1024 - StatePitch * DK * sizeof(float);
+} // namespace prompt
+
 // A Vector subblock consumes 64 rows of a TP8 head or 128 of a TP1
 // head. The TP8 value plane fits above the smaller Q/K and gate tile.
 template <int Heads> struct HeadInput {
@@ -66,8 +77,22 @@ struct OutputTail {
     static constexpr int Stride = HeadInput<8>::Rows;
     static constexpr int Chunk = Stride / 2;
     static constexpr int Tile = Chunk * Strips;
-    static constexpr int Signal = 6;
+    // Each TP1 lane owns a full head. Release 80 contiguous rows
+    // and overlap their projection with the remaining 48 rows.
+    static constexpr int Tp1Chunk = HeadInput<64>::Rows * 5 / 8;
+    static constexpr int Signal = 6, Release = 7;
 };
+
+#ifdef __DAV_CUBE__
+// Wait for the MX payloads and scales of all heads. Vector workers
+// can keep processing the suffix while Cube projects these rows.
+__aicore__ inline void wait_for_output_rows() {
+    wait_intra_block(PIPE_S, OutputTail::Signal);
+    wait_intra_block(PIPE_S, OutputTail::Signal + 16);
+    ffts_cross_core_sync(PIPE_FIX, (1u << 8) | 1u);
+    wait_flag_dev(PIPE_S, 1);
+}
+#endif
 
 // The two Vector subblocks release their head input and finish writing
 // the previous output. On a full grid the next head can go directly to

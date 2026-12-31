@@ -55,6 +55,15 @@ the following numerical choices for the intermediate computations.
    ±448. The validation defaults are scale 0.125, lower bound −5 and
    RMSNorm epsilon 1e-5.
 
+### Verify data flow
+
+Cube sends Q, K and the gate directly to its two Vector workers.
+TP8 also sends V through this path. TP1 stages V in the workspace.
+Each worker reads only the live request's state. Workers write the
+MXFP8 values and scales for the local output projection together.
+When a complete prefix is ready across all heads, Cube can start
+that projection while Vector finishes the remaining requests.
+
 ## Calling Verify
 
 Build with CANN 9.3 and a compiler supporting dav-3510. Run from the
@@ -142,9 +151,11 @@ the checkpoint unchanged and produces the records for Commit.
 ### Prefill schedule
 
 The kernel overlaps input projections, the preceding window's scan
-and an earlier window's output projection. Long prompts start with a
-half window to bring the scan forward. Only the last input panel
-may need padding. The recurrence advances once per live token.
+and an earlier window's output projection. The scan carries its FP32
+state in UB when the same Vector worker owns it across windows.
+Long prompts start with a half window to bring the scan forward.
+Any padding on the last input panel is private to the kernel.
+The recurrence advances once per live token.
 
 TP8 uses windows of up to 1,024 tokens. Each Vector worker holds
 16 value rows as 8 × 8 FP32 blocks. The output gate reads the

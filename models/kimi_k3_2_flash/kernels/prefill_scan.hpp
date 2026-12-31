@@ -14,32 +14,41 @@ namespace prompt {
 template <int S> struct GateTile {
     BF gate[S * DV];
     uint8_t payload[S * DV];
-    uint16_t codes[S * 16 + 128];
+    uint16_t codes[S * 16];
+    float factors[64];
 };
 
 template <int S>
 __aicore__ inline void activate(__ubuf__ float *values, __ubuf__ GateTile<S> *b, __ubuf__ float *w,
                                 int live, float eps) {
-    if (live < S) {
+    // The final Wo tile reads up to a 16-row boundary. Zero its
+    // inactive MX lanes without normalizing or encoding padded rows.
+    int height = (live + 15) / 16 * 16;
+    if (live < height) {
         __VEC_SCOPE__ {
-            vector_f32 zero;
-            vbr(zero, 0.f);
-            for (uint16_t i = live * DV / 64; i < static_cast<uint16_t>(S * DV / 64); ++i)
-                vsts(zero, values, i * 64, NORM_B32, pset_b32(PAT_ALL));
+            vector_u8 zero;
+            vbr(zero, uint8_t(0));
+            auto data = pset_b8(PAT_VL128);
+            auto scale = pset_b8(PAT_VL4);
+            for (uint16_t i = live; i < static_cast<uint16_t>(height); ++i) {
+                vsts(zero, b->payload, i * DV, NORM_B8, data);
+                vsts(zero, (__ubuf__ uint8_t *)b->codes, i * 32, NORM_B8, scale);
+            }
         }
     }
     __VEC_SCOPE__ {
         mem_bar(VST_VLD);
-        gate_output<S>(values, b->gate, w, b->payload, b->codes, eps);
+        gate_output<S, true>(values, b->gate, w, b->payload, b->codes, eps, live, b->factors);
     }
 }
 
 template <int Heads, int S>
 __aicore__ inline void store_mx(__gm__ uint8_t *y, __gm__ uint8_t *ys, __ubuf__ GateTile<S> *b,
-                                int row, int h) {
+                                int row, int h, int live) {
     constexpr int P = Heads * DV;
-    store(y + row * P + h * DV, b->payload, S, DV, P);
-    copy_ubuf_to_gm_align_v2(ys + row * (P / 32) + h * 4, (__ubuf__ uint8_t *)b->codes, 0, S, 4, 0,
+    int height = (live + 15) / 16 * 16;
+    store(y + row * P + h * DV, b->payload, height, DV, P);
+    copy_ubuf_to_gm_align_v2(ys + row * (P / 32) + h * 4, (__ubuf__ uint8_t *)b->codes, 0, height, 4, 0,
                              P / 32, 32);
 }
 
@@ -51,6 +60,13 @@ template <int S, int Rows> struct ScanTile {
     std::conditional_t<Rows == DV, BF, float> v[S * Rows];
     float y[S * Rows];
 };
+
+// A TP8 register widens four tokens at a time. Keep the last such group
+// whole. TP1 consumes one token at a time.
+template <int Heads>
+__aicore__ inline int scan_span(int live) {
+    return Heads == 8 ? (live + 3) / 4 * 4 : live;
+}
 
 // TP8 assigns 16 value rows to each Vector worker. Arrange the
 // 16 x 64 state in 8 x 8 blocks so each register holds one block.
@@ -152,7 +168,6 @@ __simd_callee__ inline void advance_blocks(__ubuf__ ScanTile<S, 16> *b, __ubuf__
 // A TP1 worker owns a complete head. Keep its state transposed for
 // the entire window so each vector holds 64 independent value rows.
 // Offset successive key columns by one extra 32-byte block in UB.
-constexpr int StatePitch = DV + 8;
 template <bool Restore>
 __simd_callee__ inline void transpose_state(__ubuf__ float *rows, __ubuf__ float *columns) {
     auto all = pset_b32(PAT_ALL);
@@ -256,93 +271,121 @@ __simd_callee__ inline void advance_columns(__ubuf__ ScanTile<S, DV> *b, __ubuf_
     scan_columns<true, false>(b, state, live - 1, low, high);
 }
 
+// During the first Q/K projection, Vector has no preceding scan.
+// Use this interval to import state into the slots retained across
+// windows. On smaller grids a worker may need more slots than fit.
+template <int Heads>
+__aicore__ inline bool resident_state(Grid grid) {
+    static_assert(Heads == 8 || Heads == 64);
+    constexpr int Slots = Heads == 64 ? 1 : StatePitch / (DV / 8);
+    return grid.workers * 2 * Slots >= 64;
+}
+
+template <int Heads>
+__aicore__ inline void import_state(Grid grid, __gm__ float *initial) {
+    if (!resident_state<Heads>(grid))
+        return;
+    constexpr int Rows = DV * Heads / 64;
+    static_assert(Rows * DK * sizeof(float) <= StateBase);
+    auto state = ub<float>(0);
+    int stride = grid.workers * 2;
+    int slot = 0;
+    for (int task = grid.id * 2 + grid.lane; task < 64; task += stride, ++slot) {
+        auto local = ub<float>(StateBase) + slot * Rows * DK;
+        if (slot)
+            sync<PIPE_V, PIPE_MTE2>();
+        load(state, initial + task * Rows * DK, 1, Rows * DK, Rows * DK);
+        sync<PIPE_MTE2, PIPE_V>();
+        __VEC_SCOPE__ {
+            if constexpr (Heads == 64)
+                transpose_state<false>(state, local);
+            else
+                reorder_blocks<false>(state, local);
+        }
+    }
+}
+
 template <int Heads, int S>
 __aicore__ inline void recurrent(Grid grid, __gm__ float *qkd, __gm__ BF *v, __gm__ float *beta,
                                  __gm__ float *initial, __gm__ float *final, __gm__ float *attention, int m,
-                                 int tokens, __gm__ BF *logits, __gm__ float *norm, __gm__ uint8_t *y,
-                                 __gm__ uint8_t *ys, float eps) {
-    constexpr int P = DV * Heads;
+                                 int tokens, bool last) {
+    static_assert(Heads == 8);
     constexpr int Parts = 64 / Heads, Rows = DV / Parts;
     using Tile = ScanTile<S, Rows>;
-    constexpr int Bank = sizeof(Tile) + (Rows == DV ? sizeof(GateTile<S>) : 0);
-    constexpr int StateRows = Rows + (Rows == DV ? StatePitch : Rows);
-    static_assert(Bank % 32 == 0 && 2 * Bank + (StateRows * DK + DV) * sizeof(float) <= 248 * 1024);
+    constexpr int Bank = sizeof(Tile);
+    static_assert(Bank % 32 == 0 && 2 * Bank + Rows * DK * sizeof(float) <= StateBase);
     auto state = ub<float>(2 * Bank);
-    auto w = state + StateRows * DK;
-    if constexpr (Rows == DV)
-        load(w, norm, 1, DV, DV);
-    for (int task = grid.id * 2 + grid.lane; task < Heads * Parts; task += grid.workers * 2) {
+    // The assignment is invariant across windows. Keep one slot per
+    // owned task if all fit. Smaller grids can spill between windows.
+    int stride = grid.workers * 2;
+    bool keep = resident_state<Heads>(grid);
+    bool commit = last || !keep;
+    int slot = 0;
+    for (int task = grid.id * 2 + grid.lane; task < Heads * Parts; task += stride, ++slot) {
+        auto local = ub<float>(StateBase) + (keep ? slot * Rows * DK : 0);
         int h = task / Parts, col = task % Parts * Rows;
         int offset = (h * DV + col) * DK;
-        load(state, initial + offset, 1, Rows * DK, Rows * DK);
+        if (!keep)
+            load(state, initial + offset, 1, Rows * DK, Rows * DK);
         for (int row = 0; row < tokens; row += S) {
             int bank = (row / S) % 2;
             auto b = ub<Tile>(bank * Bank);
-            auto gate = ub<GateTile<S>>(bank * Bank + sizeof(Tile));
             auto ev = static_cast<event_t>(bank);
             if (row >= 2 * S)
                 wait_flag(PIPE_MTE3, PIPE_MTE2, ev);
             int start = h * m + row;
             int live = tokens - row < S ? tokens - row : S;
-            load(b->qkd, qkd + start * 3 * DK, 1, S * 3 * DK, S * 3 * DK);
-            if constexpr (Rows == DV) {
-                load(b->v, v + start * DV + col, S, Rows, DV);
-                load(gate->gate, logits + row * P + h * DV, S, DV, P);
+            int span = scan_span<Heads>(live);
+            // Full Q, K and decay planes form a single burst. Only the
+            // final partial slice needs three transfers at the tile pitch.
+            auto in = qkd + start * 3 * DK;
+            if (span == S) {
+                load(b->qkd, in, 1, 3 * S * DK, 3 * S * DK);
             } else {
-                load((__ubuf__ BF *)b->y, v + start * DV + col, S, Rows, DV);
+                constexpr int PitchBytes = S * DK * sizeof(float);
+                copy_gm_to_ubuf_align_v2((__ubuf__ uint8_t *)b->qkd, (__gm__ uint8_t *)in, 0, 3,
+                                         span * DK * sizeof(float), 0, 0, false, 0, PitchBytes, PitchBytes);
             }
+            load((__ubuf__ BF *)b->y, v + start * DV + col, span, Rows, DV);
             load(b->beta, beta + start, 1, S, S);
             set_flag(PIPE_MTE2, PIPE_V, ev);
             wait_flag(PIPE_MTE2, PIPE_V, ev);
-            auto local = state + Rows * DK;
-            if (row == 0) {
+            if (!keep && row == 0) {
                 __VEC_SCOPE__ {
-                    if constexpr (Rows == DV)
-                        transpose_state<false>(state, local);
-                    else
-                        reorder_blocks<false>(state, local);
+                    reorder_blocks<false>(state, local);
                 }
             }
             __VEC_SCOPE__ {
-                if constexpr (Rows == DV) {
-                    advance_columns<S>(b, local, live);
-                } else {
-                    // TP8 stages BF16 in the unused output buffer.
-                    // Widen once per tile before the block broadcasts.
-                    auto all = pset_b32(PAT_ALL);
-                    for (uint16_t i = 0; i < static_cast<uint16_t>(S * Rows / 64); ++i) {
-                        vector_f32 value;
-                        vector_bf16 low;
-                        vlds(low, (__ubuf__ BF *)b->y, i * 64, UNPK_B16);
-                        vcvt(value, low, all, PART_EVEN);
-                        vsts(value, b->v, i * 64, NORM_B32, all);
-                    }
-                    mem_bar(VST_VLD);
-                    advance_blocks<S>(b, local, live);
+                // TP8 stages BF16 in the unused output buffer.
+                // Widen once per tile before the block broadcasts.
+                auto all = pset_b32(PAT_ALL);
+                for (uint16_t i = 0; i < static_cast<uint16_t>(span * Rows / 64); ++i) {
+                    vector_f32 value;
+                    vector_bf16 low;
+                    vlds(low, (__ubuf__ BF *)b->y, i * 64, UNPK_B16);
+                    vcvt(value, low, all, PART_EVEN);
+                    vsts(value, b->v, i * 64, NORM_B32, all);
                 }
+                mem_bar(VST_VLD);
+                advance_blocks<S>(b, local, live);
             }
-            if (row + S >= tokens) {
+            if (commit && row + S >= tokens) {
                 __VEC_SCOPE__ {
                     mem_bar(VST_VLD);
-                    if constexpr (Rows == DV)
-                        transpose_state<true>(state, local);
-                    else
-                        reorder_blocks<true>(state, local);
+                    reorder_blocks<true>(state, local);
                 }
             }
-            if constexpr (Rows == DV)
-                activate(b->y, gate, w, live, eps);
             set_flag(PIPE_V, PIPE_MTE3, ev);
             wait_flag(PIPE_V, PIPE_MTE3, ev);
-            if constexpr (Rows == DV)
-                store_mx<Heads>(y, ys, gate, row, h);
-            else
-                store(attention + start * DV + col, b->y, live, Rows, DV);
+            store(attention + start * DV + col, b->y, live, Rows, DV);
             if (row + 2 * S < tokens)
                 set_flag(PIPE_MTE3, PIPE_MTE2, ev);
         }
-        store(final + offset, state, 1, Rows * DK, Rows * DK);
-        pipe_barrier(PIPE_ALL);
+        if (commit)
+            store(final + offset, state, 1, Rows * DK, Rows * DK);
+        // The caller drains the final task at its stage boundary.
+        if (task + stride < Heads * Parts)
+            pipe_barrier(PIPE_ALL);
     }
 }
 } // namespace prompt

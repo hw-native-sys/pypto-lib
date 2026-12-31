@@ -12,7 +12,8 @@
 // The last tap uses the unrounded projection. Earlier taps and the next
 // convolution window consume the BF16 history.
 template <int S, int Width>
-__simd_callee__ inline void mix(__ubuf__ float *x, __ubuf__ BF *hist, __ubuf__ float *filter, __ubuf__ BF *out) {
+__simd_callee__ inline void mix(__ubuf__ float *x, __ubuf__ BF *hist, __ubuf__ float *filter, __ubuf__ BF *out,
+                                  uint16_t rows = S) {
     auto all = pset_b32(PAT_ALL);
     vector_f32 one;
     vbr(one, 1.f);
@@ -29,7 +30,7 @@ __simd_callee__ inline void mix(__ubuf__ float *x, __ubuf__ BF *hist, __ubuf__ f
 #pragma unroll
         for (uint16_t i = 0; i < 4; ++i)
             vlds(w[i], filter, i * Width + j * 64, NORM);
-        for (uint16_t t = 0; t < static_cast<uint16_t>(S); ++t) {
+        for (uint16_t t = 0; t < rows; ++t) {
             vector_f32 cur, left, right, y, exp;
             vector_bf16 rounded, act;
             vlds(cur, x, t * Width + j * 64, NORM);
@@ -56,7 +57,8 @@ __simd_callee__ inline void mix(__ubuf__ float *x, __ubuf__ BF *hist, __ubuf__ f
 template <int S, int Stride, bool Replay = true>
 __simd_callee__ inline void prepare(__ubuf__ BF *qkv, __ubuf__ BF *g, __ubuf__ BF *beta, __ubuf__ float *bias,
                                     __ubuf__ float *log_a, __ubuf__ float *decay, __ubuf__ float *weight,
-                                    __ubuf__ float *unit, __ubuf__ half *key, float scale, float lower) {
+                                    __ubuf__ float *unit, __ubuf__ half *key, float scale, float lower,
+                                    uint16_t rows = S, __ubuf__ float *factors = nullptr) {
     mem_bar(VST_VLD);
     auto all = pset_b32(PAT_ALL);
     vector_f32 one, a, dt;
@@ -65,16 +67,36 @@ __simd_callee__ inline void prepare(__ubuf__ BF *qkv, __ubuf__ BF *g, __ubuf__ B
     vexp(a, a, all, MODE_ZEROING);
     vmuls(a, a, -1.f, all, MODE_ZEROING);
     vlds(dt, bias, 0, NORM);
-    for (uint16_t t = 0; t < static_cast<uint16_t>(S); ++t) {
-        vector_bf16 b, raw;
-        vector_f32 w, f;
-        vlds(b, beta, t * Stride, BRC_B16);
-        vcvt(w, b, all, PART_EVEN);
-        vmuls(w, w, -1.f, all, MODE_ZEROING);
-        vexp(w, w, all, MODE_ZEROING);
-        vadd(w, w, one, all, MODE_ZEROING);
-        vdiv(w, one, w, all, MODE_ZEROING);
-        vsts(w, weight, t, ONEPT_B32, all);
+    // Evaluate all independent beta logits with one FP32 sigmoid.
+    // Duplicate indices in BF16 so the even half widens in token order.
+    static_assert(S == 4 || S == 8 || S == 32);
+    vector_bool live, pairs;
+    if constexpr (S == 4) {
+        live = pset_b32(PAT_VL4);
+        pairs = pset_b16(PAT_VL8);
+    } else if constexpr (S == 8) {
+        live = pset_b32(PAT_VL8);
+        pairs = pset_b16(PAT_VL16);
+    } else {
+        live = pset_b32(PAT_VL32);
+        pairs = pset_b16(PAT_VL64);
+    }
+    vector_u16 pos;
+    vector_bf16 logits;
+    vector_f32 w;
+    vci((vector_s16 &)pos, 0, INC_ORDER);
+    vshrs(pos, pos, (uint16_t)1, pairs, MODE_ZEROING);
+    vmuls(pos, pos, (uint16_t)Stride, pairs, MODE_ZEROING);
+    vgather2(logits, beta, pos, pairs);
+    vcvt(w, logits, live, PART_EVEN);
+    vmuls(w, w, -1.f, live, MODE_ZEROING);
+    vexp(w, w, live, MODE_ZEROING);
+    vadd(w, w, one, live, MODE_ZEROING);
+    vdiv(w, one, w, live, MODE_ZEROING);
+    vsts(w, weight, 0, NORM_B32, live);
+    for (uint16_t t = 0; t < rows; ++t) {
+        vector_bf16 raw;
+        vector_f32 f;
         vlds(raw, g, t * DK, UNPK_B16);
         vcvt(f, raw, all, PART_EVEN);
         vadd(f, f, dt, all, MODE_ZEROING);
@@ -93,18 +115,51 @@ __simd_callee__ inline void prepare(__ubuf__ BF *qkv, __ubuf__ BF *g, __ubuf__ B
             vcvt(x, data, all, PART_EVEN);
             vmul(sq, x, x, all, MODE_ZEROING);
             vcadd(sum, sq, all, MODE_ZEROING);
-            vdup(inv, sum, all, POS_LOWEST, MODE_ZEROING);
-            vadds(inv, inv, 1e-6f, all, MODE_ZEROING);
-            vsqrt(inv, inv, all, MODE_ZEROING);
-            vdiv(inv, one, inv, all, MODE_ZEROING);
-            if (j == 0)
-                vmuls(inv, inv, scale, all, MODE_ZEROING);
-            vmul(x, x, inv, all, MODE_ZEROING);
-            vsts(x, unit, (j * S + t) * DK, NORM_B32, all);
-            if (Replay && j == 1) {
-                vector_f16 packed;
-                vcvt(packed, x, all, ROUND_R, RS_DISABLE, PART_EVEN);
-                vsts(packed, key, t * DK, PK_B32, all);
+            if constexpr (Replay) {
+                vdup(inv, sum, all, POS_LOWEST, MODE_ZEROING);
+                vadds(inv, inv, 1e-6f, all, MODE_ZEROING);
+                vsqrt(inv, inv, all, MODE_ZEROING);
+                vdiv(inv, one, inv, all, MODE_ZEROING);
+                if (j == 0)
+                    vmuls(inv, inv, scale, all, MODE_ZEROING);
+                vmul(x, x, inv, all, MODE_ZEROING);
+                vsts(x, unit, (j * S + t) * DK, NORM_B32, all);
+                if (j == 1) {
+                    vector_f16 packed;
+                    vcvt(packed, x, all, ROUND_R, RS_DISABLE, PART_EVEN);
+                    vsts(packed, key, t * DK, PK_B32, all);
+                }
+            } else {
+                vsts(sum, factors, 2 * t + j, ONEPT_B32, all);
+            }
+        }
+    }
+    if constexpr (!Replay) {
+        static_assert(2 * S <= 64);
+        // Preserve the reduction tree of each 64-element vector. Store Q/K
+        // norms in pairs and take the reciprocal square roots in one batch.
+        mem_bar(VST_VLD);
+        uint32_t count = 2 * rows;
+        auto active = plt_b32(count, POST_UPDATE);
+        vector_f32 norms;
+        vlds(norms, factors, 0, NORM);
+        vadds(norms, norms, 1e-6f, active, MODE_ZEROING);
+        vsqrt(norms, norms, active, MODE_ZEROING);
+        vdiv(norms, one, norms, active, MODE_ZEROING);
+        vsts(norms, factors, 0, NORM_B32, active);
+        mem_bar(VST_VLD);
+        for (uint16_t t = 0; t < rows; ++t) {
+#pragma unroll
+            for (uint16_t j = 0; j < 2; ++j) {
+                vector_bf16 data;
+                vector_f32 x, inv;
+                vlds(data, qkv, (j * S + t) * DK, UNPK_B16);
+                vcvt(x, data, all, PART_EVEN);
+                vlds(inv, factors, 2 * t + j, BRC_B32);
+                if (j == 0)
+                    vmuls(inv, inv, scale, all, MODE_ZEROING);
+                vmul(x, x, inv, all, MODE_ZEROING);
+                vsts(x, unit, (j * S + t) * DK, NORM_B32, all);
             }
         }
     }
@@ -210,39 +265,90 @@ __simd_callee__ inline void triangular_solve(__ubuf__ float *dots, __ubuf__ floa
     }
 }
 
-template <int S>
+// Keep the multiply, fused second product and reduction in this order
+// for both the incremental and batched RMS paths.
+__simd_callee__ inline void gate_sum(vector_f32 &sum, vector_f32 lo, vector_f32 hi) {
+    auto all = pset_b32(PAT_ALL);
+    vector_f32 sq;
+    vmul(sq, lo, lo, all, MODE_ZEROING);
+    vmula(sq, hi, hi, all);
+    vcadd(sum, sq, all, MODE_ZEROING);
+}
+
+template <int S, bool Batch = false>
 __simd_callee__ inline void gate_output(__ubuf__ float *value, __ubuf__ BF *g, __ubuf__ float *w, __ubuf__ uint8_t *y,
-                                        __ubuf__ uint16_t *codes, float eps) {
+                                        __ubuf__ uint16_t *codes, float eps, uint16_t rows = S,
+                                        __ubuf__ float *factors = nullptr) {
     mem_bar(VST_VLD);
     auto all = pset_b32(PAT_ALL);
-    vector_f32 one;
+    vector_f32 one, gain[2];
     vbr(one, 1.f);
-    for (uint16_t r = 0; r < static_cast<uint16_t>(S); ++r) {
-        vector_f32 a[2], sq, sum, inv;
+    if constexpr (Batch) {
+        // Prefill has enough rows to amortize a second read. All of
+        // their inverse RMS factors fit in one vector register.
+        static_assert(S <= 64);
+        vlds(gain[0], w, 0, NORM);
+        vlds(gain[1], w, 64, NORM);
+        for (uint16_t r = 0; r < rows; ++r) {
+            vector_f32 lo, hi, sum;
+            vlds(lo, value, r * DV, NORM);
+            vlds(hi, value, r * DV + 64, NORM);
+            gate_sum(sum, lo, hi);
+            vsts(sum, factors, r, ONEPT_B32, all);
+        }
+        mem_bar(VST_VLD);
+        vector_f32 inv;
+        uint32_t count = rows;
+        auto active = plt_b32(count, POST_UPDATE);
+        vlds(inv, factors, 0, NORM);
+        vmuls(inv, inv, 1.f / DV, active, MODE_ZEROING);
+        vadds(inv, inv, eps, active, MODE_ZEROING);
+        vsqrt(inv, inv, active, MODE_ZEROING);
+        vdiv(inv, one, inv, active, MODE_ZEROING);
+        vsts(inv, factors, 0, NORM_B32, active);
+        mem_bar(VST_VLD);
+    }
+    for (uint16_t r = 0; r < rows; ++r) {
+        vector_f32 a[2], inv;
+        if constexpr (Batch)
+            vlds(inv, factors, r, BRC_B32);
         vlds(a[0], value, r * DV, NORM);
         vlds(a[1], value, r * DV + 64, NORM);
-        vmul(sq, a[0], a[0], all, MODE_ZEROING);
-        vmula(sq, a[1], a[1], all);
-        vcadd(sum, sq, all, MODE_ZEROING);
-        vdup(inv, sum, all, POS_LOWEST, MODE_ZEROING);
-        vmuls(inv, inv, 1.f / DV, all, MODE_ZEROING);
-        vadds(inv, inv, eps, all, MODE_ZEROING);
-        vsqrt(inv, inv, all, MODE_ZEROING);
-        vdiv(inv, one, inv, all, MODE_ZEROING);
+        if constexpr (!Batch) {
+            vector_f32 sum;
+            gate_sum(sum, a[0], a[1]);
+            vdup(inv, sum, all, POS_LOWEST, MODE_ZEROING);
+            vmuls(inv, inv, 1.f / DV, all, MODE_ZEROING);
+            vadds(inv, inv, eps, all, MODE_ZEROING);
+            vsqrt(inv, inv, all, MODE_ZEROING);
+            vdiv(inv, one, inv, all, MODE_ZEROING);
+        }
 #pragma unroll
         for (uint16_t j = 0; j < 2; ++j) {
             vector_bf16 gr;
-            vector_f32 logits, gamma;
+            vector_f32 logits;
             vlds(gr, g, r * DV + j * 64, UNPK_B16);
-            vlds(gamma, w, j * 64, NORM);
+            if constexpr (!Batch)
+                vlds(gain[j], w, j * 64, NORM);
             vcvt(logits, gr, all, PART_EVEN);
             vmuls(logits, logits, -1.f, all, MODE_ZEROING);
             vexp(logits, logits, all, MODE_ZEROING);
             vadd(logits, logits, one, all, MODE_ZEROING);
             vmul(a[j], a[j], inv, all, MODE_ZEROING);
-            vmul(a[j], a[j], gamma, all, MODE_ZEROING);
+            vmul(a[j], a[j], gain[j], all, MODE_ZEROING);
             vdiv(a[j], a[j], logits, all, MODE_ZEROING);
-            encode(a[j], y, codes, r * 2 + j, r * 16 + j);
+            vsts(a[j], value, r * DV + j * 64, NORM_B32, all);
+        }
+    }
+    // The input tile is dead after gating. Reuse it in FP32 so the
+    // dependent reductions in encode can run in their own short loop.
+    mem_bar(VST_VLD);
+    for (uint16_t r = 0; r < rows; ++r) {
+#pragma unroll
+        for (uint16_t j = 0; j < 2; ++j) {
+            vector_f32 z;
+            vlds(z, value, r * DV + j * 64, NORM);
+            encode(z, y, codes, r * 2 + j, r * 16 + j);
         }
     }
 }
@@ -253,15 +359,9 @@ template <int S, int BetaWidth> struct HeadScratch {
     float state[DV * DK];
     float value[S * DV];
     BF history[(S + 3) * (2 * DK + DV)];
-    // The convolution finishes reading the filter before project_state.
-    union {
-        float filter[4 * (2 * DK + DV)];
-        float dots[2 * S * DV];
-    };
+    float dots[2 * S * DV];
     BF raw_decay[S * DK];
     BF beta[S * BetaWidth];
-    float log_a[8];
-    float bias[DK];
     float weight[8];
     BF qkv[S * (2 * DK + DV)];
     float unit[2 * S * DK];
@@ -275,6 +375,30 @@ template <int S, int BetaWidth> struct HeadScratch {
     uint16_t codes[128];
 };
 
+// These operands are constant across every request on this head.
+// Both input banks can read them without a second MTE2 transfer.
+struct HeadTerms {
+    float gain[DV];
+    float filter[4 * (2 * DK + DV)];
+    float bias[DK];
+    float log_a[8];
+};
+
+template <int Heads>
+__aicore__ inline void load_terms(__ubuf__ HeadTerms *terms, int h, __gm__ float *filter, __gm__ float *log_a,
+                                  __gm__ float *bias, __gm__ float *norm) {
+    constexpr int P = Heads * DV, Q = Heads * DK;
+    auto f = terms->filter;
+    load(terms->gain, norm, 1, DV, DV);
+    load(terms->log_a, log_a + h, 1, 1, 1);
+    load(terms->bias, bias + h * DK, 1, DK, DK);
+#pragma unroll
+    for (int z = 0; z < 3; ++z) {
+        int width = z == 2 ? DV : DK;
+        load(f + z * 4 * DK, filter + z * Q + h * width, 4, width, 2 * P);
+    }
+}
+
 // A worker owns all positions of a single request and head. The five
 // state tensors share a block number and have independent block pitches.
 template <int Heads, int S>
@@ -284,29 +408,35 @@ __aicore__ inline void scan(int h, __ubuf__ HeadInput<Heads> *input, __gm__ floa
                             __gm__ float *log_a, __gm__ float *bias, __gm__ float *norm, __gm__ uint8_t *out,
                             __gm__ uint8_t *scales, int batch, int blocks, int64_t conv_pitch, int64_t state_pitch,
                             int64_t u_pitch, int64_t k_pitch, int64_t d_pitch, float scale, float lower, float eps,
-                            bool split_tail) {
+                            bool split_tail, bool reuse, bool prefetched) {
     constexpr int P = Heads * DV, Q = Heads * DK, BN = Heads < 16 ? 16 : Heads;
     using Buffers = HeadScratch<S, BN>;
     constexpr int Bank = sizeof(Buffers);
     static_assert(DV == 2 * DK && (S == 4 || S == 8));
-    static_assert(Bank % 32 == 0 && 2 * Bank + DV * sizeof(float) <= InputBase);
-    auto gain = ub<float>(2 * Bank);
-    load(gain, norm, 1, DV, DV);
-    static_assert(OutputTail::Chunk % S == 0);
-    int cut = split_tail ? OutputTail::Chunk / S : -1;
+    static_assert(Bank % 32 == 0 && 2 * Bank + sizeof(HeadTerms) <= InputBase);
+    auto terms = ub<HeadTerms>(2 * Bank);
+    auto f = terms->filter;
+    if (!reuse)
+        load_terms<Heads>(terms, h, filter, log_a, bias, norm);
+    constexpr int Chunk = Heads == 8 ? OutputTail::Chunk : OutputTail::Tp1Chunk;
+    static_assert(Chunk % S == 0 && Chunk % 16 == 0);
+    int cut = split_tail ? Chunk / S : -1;
     for (int req = 0; req < batch; ++req) {
         if (req == cut) {
-            // Signal after all first-half stores. The second half owns
-            // disjoint rows and need not wait for the first Wo tile.
+            // Publish the prefix after both MX planes have reached GM.
+            // The suffix owns disjoint rows and can continue immediately.
             set_intra_block(PIPE_MTE3, OutputTail::Signal);
-            // The request index already advances by one chunk.
-            constexpr int Skip = OutputTail::Tile - OutputTail::Chunk;
-            out += Skip * P;
-            scales += Skip * (P / 32);
+            if constexpr (Heads == 8) {
+                // TP8 packs the first chunks from the eight row strips
+                // together. TP1 already produces rows in output order.
+                constexpr int Skip = OutputTail::Tile - OutputTail::Chunk;
+                out += Skip * P;
+                scales += Skip * (P / 32);
+            }
         }
         int row = req * S, bank = req & 1;
         int slot = ids[req], n = accepted[req];
-        bool live = slot > 0 && slot < blocks && n >= 0 && n <= S;
+        bool live = live_request<S>(slot, blocks, n);
         int base = bank * Bank;
         auto ev = static_cast<event_t>(bank);
         auto work = ub<Buffers>(base);
@@ -315,14 +445,12 @@ __aicore__ inline void scan(int h, __ubuf__ HeadInput<Heads> *input, __gm__ floa
         auto gate = input->gate + row * DV;
         auto v = Heads == 8 ? head_value() + row * DV : work->value;
         auto hist = work->history;
-        auto f = work->filter;
         auto qkv = work->qkv;
         if (req >= 2)
             wait_flag(PIPE_MTE3, PIPE_MTE2, ev);
         if (live) {
-            load(work->state, checkpoint + slot * state_pitch + h * DV * DK, 1, DV * DK, DV * DK);
-            load(work->log_a, log_a + h, 1, 1, 1);
-            load(work->bias, bias + h * DK, 1, DK, DK);
+            if (!prefetched || req > 0)
+                load(work->state, checkpoint + slot * state_pitch + h * DV * DK, 1, DV * DK, DV * DK);
             load(work->raw_decay, g + row * Q + h * DK, S, DK, Q);
             load(work->beta, beta + row * BN, 1, S * BN, S * BN);
             int start = n > 0 ? n - 1 : 0;
@@ -331,7 +459,6 @@ __aicore__ inline void scan(int h, __ubuf__ HeadInput<Heads> *input, __gm__ floa
                 int width = z == 2 ? DV : DK;
                 int col = z * Q + h * width;
                 load(hist + z * (S + 3) * DK, pool + slot * conv_pitch + start * 2 * P + col, 3, width, 2 * P);
-                load(f + z * 4 * DK, filter + col, 4, width, 2 * P);
             }
         }
         // Prefetch independent PA data while FIX is publishing this
@@ -363,12 +490,12 @@ __aicore__ inline void scan(int h, __ubuf__ HeadInput<Heads> *input, __gm__ floa
             // The history store overlaps the remaining Vector work.
             // Keep data dependencies inside this scope with VST_VLD barriers.
             __VEC_SCOPE__ {
-                prepare<S, BN>(qkv, work->raw_decay, work->beta + h, work->bias, work->log_a, work->decay,
+                prepare<S, BN>(qkv, work->raw_decay, work->beta + h, terms->bias, terms->log_a, work->decay,
                                work->weight, work->unit, work->key, scale, lower);
                 coefficients<S>(work->unit, work->decay, work->weighted, work->kk, work->kq);
                 project_state<S>(work->state, work->weighted, work->dots);
                 triangular_solve<S>(work->dots, work->kk, work->kq, work->weight, qkv + S * DV, work->updates);
-                gate_output<S>(work->dots + S * DV, gate, gain, work->output, work->codes, eps);
+                gate_output<S>(work->dots + S * DV, gate, terms->gain, work->output, work->codes, eps);
             }
             set_flag(PIPE_V, PIPE_MTE3, ev);
             wait_flag(PIPE_V, PIPE_MTE3, ev);
