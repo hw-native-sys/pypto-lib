@@ -215,7 +215,7 @@ def _scan_tail_tiles(
 
 
 @pl.jit.inline(auto_scope=False)
-def _panel_plan(flags: pl.Tensor, job: pl.Scalar[pl.INDEX], active: pl.Scalar[pl.INT32], keys: pl.Scalar[pl.INDEX], packed: pl.constexpr):
+def _panel_plan(flags: pl.Tensor, job: pl.Scalar[pl.INDEX], keys: pl.Scalar[pl.INDEX], packed: pl.constexpr):
     """Return the live key count, compressed prefix end, its first row and the window flag."""
     count = keys
     direct_end = pl.cast(0, pl.INDEX)
@@ -223,7 +223,7 @@ def _panel_plan(flags: pl.Tensor, job: pl.Scalar[pl.INDEX], active: pl.Scalar[pl
     direct_window = pl.cast(0, pl.INDEX)
     if not packed:
         workers = pl.tile.get_block_num()
-        if keys == WINDOW_KEYS + INDEX_TOPK and active <= workers * MAX_TRIM_JOBS:
+        if keys == WINDOW_KEYS + INDEX_TOPK and job < MAX_TRIM_JOBS:
             bank = pl.tile.get_block_idx() * 2 + (job & 1)
             header = pl.cast(pl.tensor.read(flags, [2 * workers + bank, job // 2], cache=pl.CachePolicy.DCACHE_BYPASS), pl.INDEX)
             count = (header & 15) * KEY_TILE
@@ -507,12 +507,12 @@ def _mla_cube(
         plan_base = pl.cast(0, pl.INDEX)
         plan_window = pl.cast(0, pl.INDEX)
         if first < last:
-            if keys == WINDOW_KEYS + INDEX_TOPK and active <= step * MAX_TRIM_JOBS:
+            if keys == WINDOW_KEYS + INDEX_TOPK:
                 pl.system.wait_intra_block(PLAN_EVENT, pipe=pl.PipeType.S)
                 pl.system.wait_intra_block(PLAN_EVENT + LANE_EVENT_OFFSET, pipe=pl.PipeType.S)
                 pl.system.set_intra_block(PLAN_EVENT, pipe=pl.PipeType.S)
                 pl.system.set_intra_block(PLAN_EVENT + LANE_EVENT_OFFSET, pipe=pl.PipeType.S)
-            plan_count, plan_end, plan_base, plan_window = _panel_plan(flags, pl.cast(0, pl.INDEX), active, keys, packed)
+            plan_count, plan_end, plan_base, plan_window = _panel_plan(flags, pl.cast(0, pl.INDEX), keys, packed)
             if plan_window > 0:
                 plan_src = pl.cast(pl.tensor.read(plan_indices, [first, 0], cache=pl.CachePolicy.DCACHE_BYPASS), pl.INDEX)
                 _plan_load = pl.tile.gather_row(kv_ring, kv, [0, 0], [plan_src, 0], [WINDOW_KEYS, HEAD_DIM])
@@ -628,7 +628,7 @@ def _mla_cube(
                                             [(token + step) * LOCAL_H, 0], [LOCAL_H, HEAD_DIM - 64],
                                             cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
                 pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0)
-                plan_count, plan_end, plan_base, plan_window = _panel_plan(flags, epoch + 1, active, keys, packed)
+                plan_count, plan_end, plan_base, plan_window = _panel_plan(flags, epoch + 1, keys, packed)
                 if plan_window > 0:
                     plan_src = pl.cast(pl.tensor.read(plan_indices, [token + step, 0], cache=pl.CachePolicy.DCACHE_BYPASS), pl.INDEX)
                     _plan_load = pl.tile.gather_row(kv_ring, kv, [(2 - first_slot) * KEY_TILE, 0], [plan_src, 0], [WINDOW_KEYS, HEAD_DIM])
@@ -1810,8 +1810,10 @@ def _mla_vector(
     sinks = pl.load(sink, [lane * HEAD_TILE], [HEAD_TILE], target_memory=pl.Mem.Vec)
     first, last, step = _query_range(active, packed)
     if not packed:
-        if first < last and keys == WINDOW_KEYS + INDEX_TOPK and active <= step * MAX_TRIM_JOBS:
-            _scan = _scan_tail_tiles(pv_box, plan_indices, flags, first, step, last, lane, pl.tensor.dim(kv, 0))
+        if first < last and keys == WINDOW_KEYS + INDEX_TOPK:
+            # Bound the scan per worker. Jobs beyond this prefix use all key panels.
+            scan_end = pl.min(last, first + step * MAX_TRIM_JOBS)
+            _scan = _scan_tail_tiles(pv_box, plan_indices, flags, first, step, scan_end, lane, pl.tensor.dim(kv, 0))
     if not packed:
         pl.system.set_intra_block(QK_EVENT, pipe=pl.PipeType.V)
         pl.system.set_intra_block(PV_EVENT, pipe=pl.PipeType.V)
@@ -1835,9 +1837,9 @@ def _mla_vector(
             kv_ring, pending, trig, ids, bases, query_ring, pl.cast(0, pl.INDEX), q, cos, sin, rope_positions, kv, indices, extra, ci, first, lane, keys, packed,
         )
         if not packed:
-            if keys == WINDOW_KEYS + INDEX_TOPK and active <= step * MAX_TRIM_JOBS:
+            if keys == WINDOW_KEYS + INDEX_TOPK:
                 pl.system.wait_intra_block(PLAN_EVENT, pipe=pl.PipeType.S)
-            next_count, next_end, _first_row, next_window = _panel_plan(flags, pl.cast(0, pl.INDEX), active, keys, packed)
+            next_count, next_end, _first_row, next_window = _panel_plan(flags, pl.cast(0, pl.INDEX), keys, packed)
         if not packed:
             _post_first_kv(kv_ring, kv, ids, bases, lane, pl.cast(0, pl.INDEX), next_window, packed)
         if packed:
@@ -2091,7 +2093,7 @@ def _mla_vector(
                     _qt = pl.tile.gather_row(tail, qrows, [0, 0], [future * LOCAL_H + lane * HEAD_TILE, HEAD_DIM - 64],
                                              [HEAD_TILE, 64], cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
                     pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 5)
-                    next_count, next_end, _next_row, next_window = _panel_plan(flags, epoch + 1, active, keys, packed)
+                    next_count, next_end, _next_row, next_window = _panel_plan(flags, epoch + 1, keys, packed)
                     index_space = pl.tile.reinterpret_view(raw0, pl.INT32, shape=[1, LANE_WIDTH // 2])
                     staged = pl.tile.slice(index_space, [1, INDEX_TOPK + WINDOW_KEYS], [0, 0])
                     _read_next = pl.tile.gather_row(staged, indices, [0, 0], [future, 0], [1, INDEX_TOPK + WINDOW_KEYS],
