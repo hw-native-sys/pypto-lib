@@ -31,6 +31,7 @@ class Step(NamedTuple):
     pages: int
     tokens: int
     index_parts: tuple[torch.Tensor, ...] = ()
+    decode: bool = False
 
 
 def allocate(device, pages):
@@ -44,22 +45,23 @@ def allocate(device, pages):
     return Cache(storage(CACHE_BYTES).view(torch.float8_e4m3fn), storage(DIM), storage(DIM // 32))
 
 
-def _index_metadata(indexer, sizes):
+def _index_metadata(indexer, sizes, *, decode=False):
     return torch.ops.cann_ops_transformer.quant_lightning_indexer_metadata(
         num_heads_q=INDEX, num_heads_k=1, head_dim=DIM, topk=TOP_K, quant_mode=3,
-        cu_seqlens_q=indexer, seqused_k=sizes, batch_size=len(sizes),
-        max_seqlen_q=-1, max_seqlen_k=-1, layout_q="TND", layout_k="PA_BBND", mask_mode=3, cmp_ratio=1,
+        cu_seqlens_q=None if decode else indexer, seqused_k=sizes, batch_size=len(sizes),
+        max_seqlen_q=STEPS if decode else -1, max_seqlen_k=-1, layout_q="BSND" if decode else "TND",
+        layout_k="PA_BBND", mask_mode=3, cmp_ratio=1,
     )
 
 
-def _step(table, lengths, cumulative, slots, pages, tokens, device):
+def _step(table, lengths, cumulative, slots, pages, tokens, device, *, decode=False):
     import cann_ops_transformer.ops  # noqa: F401
 
     ends = torch.tensor(cumulative, device=device, dtype=torch.int32)
     indexer = torch.tensor([0, *cumulative], device=device, dtype=torch.int32)
     sizes = torch.tensor(lengths, device=device, dtype=torch.int32)
-    meta = _index_metadata(indexer, sizes)
-    return Step(table.to(device), sizes, ends, indexer, slots.to(device), meta, pages, tokens)
+    meta = _index_metadata(indexer, sizes, decode=decode)
+    return Step(table.to(device), sizes, ends, indexer, slots.to(device), meta, pages, tokens, decode=decode)
 
 
 def decode_step(device, lengths, table=None):
@@ -85,7 +87,7 @@ def decode_step(device, lengths, table=None):
     if slots.unique().numel() != slots.numel():
         raise ValueError("Verify requests need disjoint write positions")
     return _step(table.contiguous(), lengths, list(range(STEPS, count * STEPS + 1, STEPS)),
-                 slots.flatten(), int(table.max()) + 1, count * STEPS, device)
+                 slots.flatten(), int(table.max()) + 1, count * STEPS, device, decode=True)
 
 
 def prefill_step(device, rank, rows, *, owner=True):

@@ -30,8 +30,12 @@ The indexer maintains separate key and scale pages.
   A mixed CCE launch reduces each Q-A tile across the full input width,
   stores BF16 and overlaps its RMSNorm with the KV-A projection. Both
   weights must use FRACTAL_NZ. Q-B and the Indexer share the normalized
-  BF16 rows. A second CCE kernel normalizes the latent KV in FP32 and
-  quantizes each group of 128 channels directly to E4M3. The descale is
+  BF16 rows. Decode uses NZ Indexer query and key weights. It rotates
+  and quantizes the two projections together, with query rows first.
+  The Indexer uses eight queries per request in BSND layout with
+  per-request KV lengths and a paged key cache. Prefill keeps TND.
+  A second CCE kernel normalizes the latent KV in FP32 and quantizes
+  each group of 128 channels directly to E4M3. The descale is
   the larger of the absolute maximum and 1e-4, divided by 448. It stores
   the four FP32 descales, the untouched BF16 auxiliary channels and
   both Indexer fields with the same slot mapping. Sparse attention
@@ -119,9 +123,11 @@ length in a 128-row tile. The split output is checked
 byte for byte against a full projection and reduction. Decode graphs with
 11 and 12 requests replay a different input and then the original one.
 Both replays must exactly match eager outputs after clearing the cache.
-A constructed 2304-token context checks
-selection with exactly 2048 positive-scoring positions. Decode projections and
-Q-A normalization are compared with Torch at 8, 136 and 256 tokens.
+Decode Indexer projections match the separate BF16 transforms byte for
+byte at 1, 16 and 32 requests. Two unequal contexts check selection
+with 2048 positive-scoring positions at different offsets.
+Decode projections and Q-A normalization are compared with Torch
+at 8, 136 and 256 tokens.
 Two 32-request cases exercise reversed physical pages, zero groups,
 small values and signed normalization weights. One requires exact
 byte matches to Torch for all three cache fields. For random dyadic

@@ -52,15 +52,31 @@ def _validate(t, shape, dtype):
         raise ValueError(f"Expected a contiguous inference tensor of shape {shape} and type {dtype}")
 
 
-def _index(x, normalized, weights, rotate, scores):
+def _index(x, normalized, weights, rotate, scores, packed=None):
     import torch_npu
 
-    q = F.linear(normalized, weights.index_q).view(-1, INDEX, DIM)
-    k = F.layer_norm(F.linear(x, weights.index_k), (DIM,), weights.norm_weight, weights.norm_bias, 1.0e-6)
-    q, qs = torch_npu.npu_dynamic_mx_quant(q @ rotate, dst_type=FP8, block_size=32)
-    k, ks = torch_npu.npu_dynamic_mx_quant(k[:, None] @ rotate, dst_type=FP8, block_size=32)
+    if packed is None:
+        q = F.linear(normalized, weights.index_q)
+        k = F.linear(x, weights.index_k)
+    else:
+        q = normalized @ packed[0]
+        k = x @ packed[1]
+    k = F.layer_norm(k, (DIM,), weights.norm_weight, weights.norm_bias, 1.0e-6)
+    if packed is None:
+        q = q.view(-1, INDEX, DIM)
+        q, qs = torch_npu.npu_dynamic_mx_quant(q @ rotate, dst_type=FP8, block_size=32)
+        k, ks = torch_npu.npu_dynamic_mx_quant(k[:, None] @ rotate, dst_type=FP8, block_size=32)
+        k = k[:, 0]
+    else:
+        # Decode rotates and quantizes whole rows. Keep the BF16 boundary and all 32-channel groups.
+        rows = len(x) * INDEX
+        joined = torch.cat((q.view(rows, DIM), k), dim=0)
+        data, scales = torch_npu.npu_dynamic_mx_quant(joined @ rotate, dst_type=FP8, block_size=32)
+        q = data[:rows].view(-1, INDEX, DIM)
+        qs = scales[:rows].view(-1, INDEX, DIM // 64, 2)
+        k, ks = data[rows:], scales[rows:]
     importance = F.linear(x.float(), scores) * (INDEX ** -0.5)
-    return q.view(torch.uint8), qs.view(torch.uint8), importance, k[:, 0].view(torch.uint8), ks.view(-1, DIM // 32)
+    return q.view(torch.uint8), qs.view(torch.uint8), importance, k.view(torch.uint8), ks.view(-1, DIM // 32)
 
 
 def _latent(latent, aux):
@@ -72,17 +88,25 @@ def _latent(latent, aux):
     return torch.cat(fields, dim=1)
 
 
-def select(q, qs, scores, cache: Cache, step: Step):
+def select(q, qs, scores, cache: Cache, step: Step, *, scaled=False):
     """Return logical key positions per query, applying the causal right alignment."""
 
     def run(rows, table, lengths, ends, metadata):
+        query = q[rows].view(FP8).contiguous()
+        scale = qs[rows].view(torch.float8_e8m0fnu)
+        weights = scores[rows] if scaled else (scores[rows] * (DIM ** -0.5)).contiguous()
+        if step.decode:
+            # Verify always has STEPS queries per request, even when KV lengths differ.
+            batch = len(lengths)
+            query = query.view(batch, STEPS, INDEX, DIM)
+            scale = scale.view(batch, STEPS, INDEX, DIM // 64, 2)
+            weights = weights.view(batch, STEPS, INDEX)
         result, _ = torch.ops.cann_ops_transformer.quant_lightning_indexer(
-            query=q[rows].view(FP8).contiguous(), key=cache.keys.view(FP8),
-            weights=(scores[rows] * (DIM ** -0.5)).contiguous(),
-            query_dequant_scale=qs[rows].view(torch.float8_e8m0fnu),
+            query=query, key=cache.keys.view(FP8), weights=weights, query_dequant_scale=scale,
             key_dequant_scale=cache.scales.unflatten(-1, (DIM // 64, 2)).view(torch.float8_e8m0fnu),
-            topk=TOP_K, quant_mode=3, cu_seqlens_q=ends, seqused_k=lengths,
-            block_table=table, metadata=metadata, layout_q="TND", layout_k="PA_BBND",
+            topk=TOP_K, quant_mode=3, cu_seqlens_q=None if step.decode else ends, seqused_k=lengths,
+            block_table=table, metadata=metadata, max_seqlen_q=STEPS if step.decode else -1,
+            layout_q="BSND" if step.decode else "TND", layout_k="PA_BBND",
             mask_mode=3, cmp_ratio=1, return_value=0,
         )
         return result.view(-1, 1, TOP_K).int()
@@ -143,6 +167,7 @@ class DSA:
 
         self.qa, self.qb, self.kva = nz(w.qa), nz(w.qb), nz(w.kva)
         self.local_qb = nz(w.qb.view(HEADS, DIM + AUX, Q_RANK)[self.lanes].flatten(0, 1))
+        self.index_projections = nz(w.index_q), nz(w.index_k)
         self.gate, self.out = nz(w.gate), nz(w.out)
         self.out_parts = w.out[:SPLIT_COLUMNS].t(), w.out[SPLIT_COLUMNS:].t()
         if library is None:
@@ -332,7 +357,11 @@ class DSA:
                 content, extra = query.split([DIM, AUX], dim=-1)
                 absorbed = (content.transpose(0, 1) @ self.k).transpose(0, 1)
                 combined = torch.cat((absorbed, extra), dim=-1)
-                q, qs, scores, keys, scales = _index(x, norm, w, self.rotate, self.scores)
+                q, qs, scores, keys, scales = _index(
+                    x, norm, w, self.rotate, self.scores, self.index_projections,
+                )
+                # Apply both FP32 scales in order before joining the transport stream.
+                scores = scores * (DIM ** -0.5)
             full = self.pair.gather(x, TP)
         finally:
             self.pair.stream.wait_stream(self.projections)
@@ -340,7 +369,7 @@ class DSA:
         for tensor in (combined, q, qs, scores, keys, scales):
             tensor.record_stream(self.pair.stream)
         self._write_decode(cache, step.slots, kva, keys, scales)
-        indices = select(q, qs, scores, cache, step)
+        indices = select(q, qs, scores, cache, step, scaled=True)
         latent = self._decode_sfa(combined, cache, indices, step)
         packed = torch_npu.npu_transpose_batchmatmul(
             latent, self.v, bias=None, scale=None, perm_x1=(1, 0, 2), perm_x2=(0, 1, 2),

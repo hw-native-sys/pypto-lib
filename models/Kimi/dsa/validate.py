@@ -17,7 +17,9 @@ import torch
 import torch.nn.functional as F
 
 from golden import validate_golden
-from models.Kimi.dsa.attention import BF, DSA, FP8, SPLIT_ROWS, Weights, _latent, select, sparse_attention
+from models.Kimi.dsa.attention import (
+    BF, DSA, FP8, SPLIT_ROWS, Weights, _index, _latent, select, sparse_attention,
+)
 from models.Kimi.dsa.cache import allocate, decode_step, prefill_step, write, zigzag
 from models.Kimi.dsa.config import (
     AUX, DIM, HEADS, INDEX, KV_RANK, LOCAL, MAX_REQUESTS, PAGE, Q_RANK, STEPS, TOP_K, TP, WIDTH,
@@ -39,22 +41,41 @@ def example_weights(seed=402):
     )
 
 
+def _index_projection_check(layer):
+    # Compare each MX payload and its scales at the boundary consumed by paged selection.
+    gen = torch.Generator().manual_seed(831)
+    for requests in (1, MAX_REQUESTS // 2, MAX_REQUESTS):
+        rows = requests * STEPS
+        x = torch.randn(rows, WIDTH, generator=gen).bfloat16().to(layer.pair.device)
+        norm = torch.randn(rows, Q_RANK, generator=gen).bfloat16().to(layer.pair.device)
+        args = (x, norm, layer.weights, layer.rotate, layer.scores)
+        expected = _index(*args)
+        actual = _index(*args, layer.index_projections)
+        for name, a, b in zip(("q", "qs", "scores", "k", "ks"), actual, expected, strict=True):
+            same = torch.equal(a.view(torch.uint8).cpu(), b.view(torch.uint8).cpu())
+            if a.shape != b.shape or a.dtype != b.dtype or not same:
+                raise AssertionError(f"Decode Indexer {name} differs at {requests} requests")
+
+
 def _index_check(p):
     # Exactly TOP_K of the visible positions have a positive dot product.
     # The expected set crosses page boundaries and excludes both ends.
-    length = TOP_K + 256
-    step = decode_step(p.device, [length])
+    starts = (100, 3)
+    step = decode_step(p.device, [TOP_K + 256, TOP_K + STEPS + 9])
     # The resident cache can outlive the page table for the current batch.
     cache = allocate(p.device, step.pages + 1)
     codes = torch.tensor([-1.0, 1.0]).to(FP8).view(torch.uint8).tolist()
     cache.keys.fill_(codes[0])
-    cache.keys.flatten(0, 2)[PAGE + 100:PAGE + 100 + TOP_K].fill_(codes[1])
+    for request, start in enumerate(starts):
+        offset = (1 + request * step.table.size(1)) * PAGE + start
+        cache.keys.flatten(0, 2)[offset:offset + TOP_K].fill_(codes[1])
     cache.scales.fill_(127)
-    q = torch.full((STEPS, INDEX, DIM), codes[1], device=p.device, dtype=torch.uint8)
-    qs = torch.full((STEPS, INDEX, DIM // 64, 2), 127, device=p.device, dtype=torch.uint8)
-    scores = torch.ones(STEPS, INDEX, device=p.device)
+    q = torch.full((step.tokens, INDEX, DIM), codes[1], device=p.device, dtype=torch.uint8)
+    qs = torch.full((step.tokens, INDEX, DIM // 64, 2), 127, device=p.device, dtype=torch.uint8)
+    scores = torch.ones(step.tokens, INDEX, device=p.device)
     result = select(q, qs, scores, cache, step).cpu().sort(-1).values
-    truth = torch.arange(100, 100 + TOP_K, dtype=torch.int32).expand_as(result)
+    offsets = torch.tensor(starts, dtype=torch.int32).repeat_interleave(STEPS)
+    truth = offsets[:, None, None] + torch.arange(TOP_K, dtype=torch.int32)
     validate_golden({"topk": result}, {"topk": truth}, atol=0, rtol=0)
 
 
@@ -308,6 +329,7 @@ def _decode_replay_check(layer, requests):
 def _run(p):
     w = example_weights()
     layer = DSA(p, w)
+    _index_projection_check(layer)
     _index_check(p)
     _prefill_pack_check(p.device)
     _prefill_check(layer)
