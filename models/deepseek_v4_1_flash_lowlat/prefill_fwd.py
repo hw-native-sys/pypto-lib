@@ -77,10 +77,11 @@ from .gemm import mx_projection_tile, golden_mxfp8_linear_grouped_sum
 from .lm_head import lm_head
 from .prefill_cp_allgather import (
     REPLAY_ROW_BYTES,
+    _engram_all2all_after,
+    _gather_rows_after,
     prefill_cp_gather_rows,
     prefill_cp_ready,
     prefill_cp_redistribute_replay,
-    prefill_engram_all2all,
     prefill_tp_embed_scatter,
     retire_prefill_signals,
 )
@@ -567,7 +568,9 @@ def prefill_engram(
     activation = pl.reshape(lookup, [R, ENGRAM_K])
     quantized, codes = engram_quant(activation, R, 16)
     # Transfer the raw bytes through the distributed integer windows.
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="engram_reuse", allow_early_resolve=False) as free:
+    with pl.at(
+        level=pl.Level.CORE_GROUP, name_hint="engram_reuse", deps=[ready], allow_early_resolve=False
+    ) as free:
         for peer in pl.range(P):
             pld.system.wait(x_arrived, [peer, 0], 2 * (epoch - 1), cmp=pld.WaitCmp.Ge)
     send_workers = pl.min(C // 2, pl.system.available_aiv_count())
@@ -596,13 +599,13 @@ def prefill_engram(
                 exponents = pl.tile.full([1, 192], dtype=pl.UINT8, value=0)
             pl.store(pl.reinterpret_view(bits, pl.FP8E4M3FN), [row, 0], x)
             pl.store(pl.reinterpret_view(exponents, pl.FP8E8M0), [row, 0], sx)
-    prefill_cp_ready(x_arrived, 0, rank, copied, P, 2 * epoch)
+    x_done = prefill_cp_ready(x_arrived, 0, rank, copied, P, 2 * epoch)
     projected = pl.create_tensor([C, KV_OUT_LOCAL], dtype=pl.BF16)
     projected = engram_proj(
         x, wkv, sx, wkv_scale, projected, C, ENGRAM_M_TILE, 128, 128, 4, False, 2, 2, 1, 3, 2, 256
     )
     kv = pl.create_tensor([R, KV_OUT], dtype=pl.BF16)
-    kv, received = prefill_engram_all2all(projected, kv_window, kv_arrived, kv, rank, epoch)
+    kv, received = _engram_all2all_after(projected, kv_window, kv_arrived, kv, rank, epoch, x_done)
     streams = pl.reshape(residual, [R * HC_MULT, D])
     with pl.spmd(
         pl.min(R * HC_MULT, pl.system.available_aiv_count()), name_hint="prefill_engram_gate", deps=[received]
@@ -683,6 +686,7 @@ def prefill_publish_draft_kv(
     arrived: pld.DistributedTensor,
     active: pl.Scalar[pl.INT32],
     rank: pl.Scalar[pl.INT32],
+    sampled_done: pl.Scalar[pl.TASK_ID],
 ):
     """Project captured rows locally, then publish the three packed context banks to all TP ranks."""
     payload, codes = _quantize_latent(hidden, active, MAIN_IN)
@@ -694,6 +698,8 @@ def prefill_publish_draft_kv(
     rms_norm(projected, draft_main_norm_weight, norm, active, D, True)
     x, sx = _quantize_latent(norm, active, D)
     pages = pl.tensor.dim(cache, 1)
+    # Order the exchanges after greedy sampling while local projections can overlap the target head.
+    draft_done = sampled_done
     for layer in pl.range(DSPARK_DRAFT_LAYERS):
         kv = pl.create_tensor([DRAFT_ROWS, HEAD_DIM], dtype=pl.BF16)
         kv = _draft_project(
@@ -729,7 +735,7 @@ def prefill_publish_draft_kv(
                     zero = pl.tile.full([8, WINDOW_CACHE_BYTES], dtype=pl.UINT8, value=0)
                     pl.store(pl.set_validshape(zero, 8 - live, WINDOW_CACHE_BYTES), [row + live, 0], local)
         storage = pl.create_tensor([DRAFT_ROWS_ALL, WINDOW_CACHE_BYTES], dtype=pl.UINT8)
-        records, ready = prefill_cp_gather_rows(
+        records, draft_done = _gather_rows_after(
             local,
             window,
             arrived,
@@ -740,12 +746,13 @@ def prefill_publish_draft_kv(
             pl.cast(layer + 1, pl.INT32),
             P,
             WINDOW_CACHE_BYTES,
+            draft_done,
         )
         flat = pl.reshape(cache[layer], [pages * BLOCK_SIZE, WINDOW_CACHE_BYTES])
         with pl.spmd(
             pl.min(DRAFT_ROWS_ALL, pl.system.available_aiv_count()),
             name_hint="prefill_draft_publish",
-            deps=[ready],
+            deps=[draft_done],
         ) as written:
             for idx in pl.range(pl.tile.get_block_idx(), DRAFT_ROWS_ALL, pl.tile.get_block_num()):
                 slot = pl.read(slots, [idx])
@@ -1676,7 +1683,7 @@ def prefill_fwd(
     )
     lm_head(hidden_states, lm_head_weight, lm_rows, logits, lm_window, lm_arrived, rank, PREFILL_LOGIT_ROWS)
     grid = pl.reshape(logits, [PREFILL_LOGIT_ROWS * (VOCAB // ARGMAX_WIDTH_TILE), ARGMAX_WIDTH_TILE])
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="prefill_greedy"):
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="prefill_greedy") as sampled_done:
         token_id = _greedy_sample_logits(grid, 0)
         pl.write(sampled_ids, [0], token_id)
     retire_prefill_signals(logits, kv_arrived, 0, rank, P, True)
@@ -1695,7 +1702,7 @@ def prefill_fwd(
     retire_prefill_signals(logits, replay_arrived, 0, rank, P, True)
     retire_prefill_signals(logits, head_arrived, 0, rank, P, True)
     retire_prefill_signals(logits, lm_arrived, 0, rank, P, True)
-    return logits, sampled_ids
+    return sampled_done
 
 
 @pl.jit(auto_scope=False)
@@ -2453,7 +2460,7 @@ def l2_prefill_fwd_dspark(
     state_cache_pool.bind_dynamic(0, FWD_STATE_BLOCKS_DYN)
     draft_window_cache.bind_dynamic(1, DRAFT_ORI_BLOCKS_DYN)
     captured = pl.create_tensor([MR, MAIN_IN], dtype=pl.BF16)
-    prefill_fwd(
+    sampled_done = prefill_fwd(
         embedding_ids,
         engram_ids,
         counts,
@@ -2597,6 +2604,7 @@ def l2_prefill_fwd_dspark(
             draft_arrived,
             active,
             rank,
+            sampled_done,
         )
     draft_rows = DSPARK_DRAFT_LAYERS * pl.tensor.dim(draft_window_cache, 1) * BLOCK_SIZE
     draft_records = pl.reshape(draft_window_cache, [draft_rows, WINDOW_CACHE_BYTES])

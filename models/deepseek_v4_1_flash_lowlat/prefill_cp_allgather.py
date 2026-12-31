@@ -354,7 +354,20 @@ def prefill_engram_all2all(
     epoch: pl.Scalar[pl.INT32],
 ):
     """Collect all Engram projection columns for the local sequence shard."""
-    return _join_columns(projected, window, arrived, out, rank, epoch, KV_OUT_LOCAL, pl.system.task_invalid())
+    return _engram_all2all_after(projected, window, arrived, out, rank, epoch, pl.system.task_invalid())
+
+
+@pl.jit.inline(auto_scope=False)
+def _engram_all2all_after(
+    projected: pl.Tensor,
+    window: pld.DistributedTensor,
+    arrived: pld.DistributedTensor,
+    out: pl.Tensor,
+    rank: pl.Scalar[pl.INT32],
+    epoch: pl.Scalar[pl.INT32],
+    after: pl.Scalar[pl.TASK_ID],
+):
+    return _join_columns(projected, window, arrived, out, rank, epoch, KV_OUT_LOCAL, after)
 
 
 @pl.jit.inline(auto_scope=False)
