@@ -348,7 +348,8 @@ def project_index_weights(
                 acc = pl.matmul_acc(acc, full_a, w)
             value = pl.set_validshape(acc, rows, INDEX_H)
             partials = pl.store(value, [split * tokens + row, 0], partials)
-    with pl.spmd(pl.max(pl.min((num_tokens + 15) // 16, 8), 1), name_hint="reduce_idx_w"):
+    reduce_workers = pl.max(1, pl.min((num_tokens + 15) // 16, pl.min(8, pl.system.available_aiv_count())))
+    with pl.spmd(reduce_workers, name_hint="reduce_idx_w"):
         worker = pl.tile.get_block_idx()
         workers = pl.tile.get_block_num()
         for row in pl.range(worker * 16, num_tokens, workers * 16):

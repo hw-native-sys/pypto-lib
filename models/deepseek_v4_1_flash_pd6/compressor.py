@@ -684,7 +684,8 @@ def c2a_compressor_publish(
     cache_flat = pl.reshape(cache, [cache_rows, COMPRESSED_CACHE_BYTES])
     completed = pl.system.task_invalid()
     if partition == "token":
-        token_workers = pl.max(1, pl.min((active_tokens + 15) // 16, 64))
+        aiv_cap = pl.min(64, pl.system.available_aiv_count())
+        token_workers = pl.max(1, pl.min((active_tokens + 15) // 16, aiv_cap))
         with pl.spmd(token_workers, name_hint="c2a_compress") as pooled:
             pooled_state, pooled_latent, pooled_cache = _c2a_compress(
                 kv_proj, score_proj, position_ids, norm_weight,
@@ -694,7 +695,7 @@ def c2a_compressor_publish(
                 cache_flat, active_tokens, native_count,
                 phase_begin=0, phase_end=1, partition="token",
             )
-        state_workers = pl.max(1, pl.min(native_rows, 64))
+        state_workers = pl.max(1, pl.min(native_rows, aiv_cap))
         # Pooling reads historical slots before state commit overwrites them.
         with pl.spmd(state_workers, name_hint="c2a_state_commit", deps=[pooled]) as branch_completed:
             commit_worker = pl.tile.get_block_idx()
