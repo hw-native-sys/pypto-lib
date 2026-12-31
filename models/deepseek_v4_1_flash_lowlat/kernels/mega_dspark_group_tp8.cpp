@@ -6,17 +6,28 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
-// Three consecutive TP8 draft layers on the same 32 mixed clusters.
+// One TP8 draft layer on 32 mixed clusters.
 #include <cstdint>
 #include <pto/pto-inst.hpp>
 #include "tensor.h"
+#include "draft/context_layout.hpp"
 #include "intrinsic.h"
 
 namespace draft_group {
 constexpr int Layers = 3;
 constexpr int WeightCount = 16;
-constexpr int ScratchBytes = 901632;
+constexpr int ScratchBytes = AttentionBytes;
 constexpr int Workspace = 28;
+
+// Assign HC and gate to eight clusters with no PV or OA. The last
+// two N32 shared panels fit behind their respective OA projections.
+__aicore__ inline int ffn_owner(int block) {
+    if (block < 8) return block + 4 + (block >= 4);
+    if (block < 12) return block + 6;
+    if (block < 16) return block - 12;
+    if (block < 18) return block == 16 ? 8 : 13;
+    return block;
+}
 
 __aicore__ inline __gm__ uint64_t* weights(__gm__ int64_t* args, int index, int layer) {
     auto t = reinterpret_cast<__gm__ Tensor*>(args[index]);
@@ -49,6 +60,13 @@ struct Layer {
         } else {
             if (i == 0) return raw[layer ? 30 : 25];
             if (i == 1) return raw[layer ? 31 : 26];
+#ifdef DSPARK_BOUND_EMBED
+            if (i == 9 || i == 10) return raw[i + 1];  // QB and its scale.
+            if (i >= 11 && i <= 18) {
+                auto* views = reinterpret_cast<__gm__ Tensor*>(weights(raw, Workspace, Layers));
+                return reinterpret_cast<int64_t>(views + i - 11);
+            }
+#endif
             if (i <= 27) return raw[i - 2];
             if (i <= 29) return raw[i - 1];
             if (i == 33) return 82 + 2 * layer;
@@ -58,13 +76,19 @@ struct Layer {
         }
     }
 };
+
+#ifdef DSPARK_BOUND_EMBED
+// The step binder finishes before L0 acquires both tables on all 96 cores.
+static_assert(sizeof(Tensor) == 128 && ViewOffset == ScratchBytes + Layers * WeightCount * 8);
+#endif
 } // namespace draft_group
 
 #include "routed_nz_vf.hpp"
-#include "mega_moe_prolog_vf.hpp"
+#include "draft/arguments.hpp"
 #define GROUP_DRAFT_ATTN
 #include "mega_dspark_attn_tp8.cpp"
 #undef GROUP_DRAFT_ATTN
+#include "draft/hc_project.hpp"
 
 namespace draft_ffn {
 #define GROUP_DRAFT_MOE
@@ -72,27 +96,32 @@ namespace draft_ffn {
 #undef GROUP_DRAFT_MOE
 } // namespace draft_ffn
 
-static_assert(WORKSPACE_BYTES == draft_group::ScratchBytes);
+#include "draft/layer.hpp"
 
-extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
+static_assert(WORKSPACE_BYTES == draft_group::ScratchBytes);
+static_assert(lowlat::kDraftLayers == draft_group::Layers);
+static_assert(lowlat::kSpecDraftTokens == dspark::WIDTH);
+static_assert(HC_RING_ROWS == 3088 && HC_SLOT_ROWS == 16);
+
+extern "C" __aicore__ __attribute__((minsize)) void kernel_entry(__gm__ int64_t* args) {
     const int banks = static_cast<int>(args[35]);
-#pragma unroll 1
-    for (int i = 0; i < draft_group::Layers; ++i) {
-        auto table = draft_group::weights(args, draft_group::Workspace, i);
-        dcci(table, cache_line_t::SINGLE_CACHE_LINE);
-        dcci(table + 7, cache_line_t::SINGLE_CACHE_LINE);
-        dcci(table + 15, cache_line_t::SINGLE_CACHE_LINE);
+    const int layer_id = static_cast<int>(args[36]);
+    const int bank = layer_id % banks;
+#ifndef DSPARK_BOUND_EMBED
+    // The dense graph binds the three rows after the Target stack.
+    if (layer_id == 0) {
+        auto* table = draft_group::weights(args, draft_group::Workspace, 0);
+#pragma unroll
+        for (int i = 0; i < draft_group::Layers * draft_group::WeightCount; i += 8)
+            dcci(table + i, SINGLE_CACHE_LINE);
+        dcci(table + draft_group::Layers * draft_group::WeightCount - 1, SINGLE_CACHE_LINE);
         dsb(DSB_DDR);
-        const int bank = i % banks;
-        run_draft_attention({args, i, bank});
-        draft_ffn::run_draft_moe({args, i, bank});
-#if defined(__DAV_CUBE__)
-        // The attention projection and the MoE use independent generations
-        // of the same Cube tickets. W2 already retires all AIVs on V12.
-        if (i + 1 < draft_group::Layers) {
-            mega_sync::aic_signal<13>();
-            mega_sync::aic_wait<13, PIPE_S>();
-        }
-#endif
     }
+#endif
+    lowlat::draft::DraftLayerStages{}.attention({args, layer_id, bank});
+    draft_ffn::moe({args, layer_id, bank});
+#if defined(__DAV_CUBE__)
+    // Retire W2 and all deferred FIX waits before the task returns.
+    pipe_barrier(PIPE_ALL);
+#endif
 }

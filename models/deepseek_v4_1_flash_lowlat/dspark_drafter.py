@@ -47,6 +47,7 @@ from .config import (
 )
 from .config import DRAFT_EXPERTS as N_EXPERTS
 from .config import MOE_INTER_LOCAL as MOE_INTER
+from .decode_metadata import ROPE_ROWS_DYN as DRAFT_ROPE_ROWS_DYN
 from .dspark_attn import DSPARK_ATTN_WORKSPACE_BYTES, dspark_attn, dspark_context_kv, mega_dspark_attn_tp8
 from .gemm import mx_projection_tile
 from .hc import HC_COL_TILE, HC_PARTIAL_STRIDE, clear_hc_padding
@@ -92,6 +93,7 @@ _DSPARK_KERNELS_DIR = Path(__file__).resolve().parent / "kernels"
 GROUP_DRAFT = FUSE_DSPARK_TP8 and MESH_DIRECT
 EMBED_WORKERS = 32 if GROUP_DRAFT else 36
 _DSPARK_GROUP = _DSPARK_KERNELS_DIR / "mega_dspark_group_tp8.cpp"
+DRAFT_BOUND_BYTES = DSPARK_ATTN_WORKSPACE_BYTES + 3 * 16 * 8 + 8 * 128
 DRAFT_GROUP_BYTES = DSPARK_ATTN_WORKSPACE_BYTES + DSPARK_DRAFT_LAYERS * 16 * 8 if GROUP_DRAFT else 1
 
 
@@ -136,13 +138,58 @@ def mega_dspark_group_tp8(
     sig_ctx: pl.Scalar[pl.INT64],
     rank: pl.Scalar[pl.INT32],
     banks: pl.Scalar[pl.INT32],
+    layer_id: pl.Scalar[pl.INT32],
 ):
-    """Run three draft attention and expert pairs in one mixed task."""
+    """Run one draft attention and expert pair."""
+    ...
+
+
+_DSPARK_BOUND_GROUP = _DSPARK_KERNELS_DIR / "mega_dspark_group_embed_tp8.cpp"
+
+
+@pl.jit.extern(
+    core_type="aiv", source=_DSPARK_KERNELS_DIR / "moe" / "bind_weights.cpp",
+    include_dirs=(pto_isa_include_dir(), C.DSPARK_INCLUDE_DIR),
+)
+def bind_draft_weights(
+    norm: pl.Tensor, function: pl.Tensor, scale: pl.Tensor, base: pl.Tensor,
+    gate: pl.Tensor, bias: pl.Tensor, w13: pl.Tensor, s13: pl.Tensor, w2: pl.Tensor, s2: pl.Tensor,
+    w1_shared: pl.Tensor, s1_shared: pl.Tensor, w2_shared: pl.Tensor, s2_shared: pl.Tensor,
+    w3_shared: pl.Tensor, s3_shared: pl.Tensor,
+    wkv: pl.Tensor, skv: pl.Tensor, kv_norm: pl.Tensor, sink: pl.Tensor,
+    woa: pl.Tensor, soa: pl.Tensor, wob: pl.Tensor, sob: pl.Tensor,
+    workspace: pl.Out[pl.Tensor], banks: pl.Scalar[pl.INT32],
+):
+    """Bind graph-lifetime weights before the target stack starts."""
+    ...
+
+
+@pl.jit.extern(
+    core_type="mixed", aic_source=_DSPARK_BOUND_GROUP, aiv_source=_DSPARK_BOUND_GROUP,
+    include_dirs=(pto_isa_include_dir(), C.DSPARK_INCLUDE_DIR), dual_aiv_dispatch=True,
+)
+def mega_dspark_group_embed_tp8(
+    norm: pl.Tensor, function: pl.Tensor, scale: pl.Tensor, base: pl.Tensor,
+    wqa: pl.Tensor, sqa: pl.Tensor, q_norm: pl.Tensor,
+    tables: pl.Tensor, tap_cos: pl.Tensor, tap_sin: pl.Tensor, wqb: pl.Tensor, sqb: pl.Tensor,
+    context_slots: pl.InOut[pl.Tensor], context_cos: pl.InOut[pl.Tensor], context_sin: pl.InOut[pl.Tensor],
+    query_cos: pl.InOut[pl.Tensor], query_sin: pl.InOut[pl.Tensor],
+    cosine: pl.InOut[pl.Tensor], sine: pl.InOut[pl.Tensor],
+    slots: pl.InOut[pl.Tensor], indices: pl.InOut[pl.Tensor],
+    window_cache: pl.InOut[pl.Tensor], mesh_window: pl.InOut[pl.Tensor], mesh_signal: pl.InOut[pl.Tensor],
+    partial: pl.InOut[pl.Tensor], x_hc: pl.InOut[pl.Tensor], pre_mix: pl.InOut[pl.Tensor],
+    attn_hc_mix: pl.InOut[pl.Tensor], attn_workspace: pl.InOut[pl.Tensor], moe_workspace: pl.InOut[pl.Tensor],
+    attention_hidden: pl.InOut[pl.Tensor], moe_hc_mix: pl.InOut[pl.Tensor],
+    win_ctx: pl.Scalar[pl.INT64], sig_ctx: pl.Scalar[pl.INT64], rank: pl.Scalar[pl.INT32], banks: pl.Scalar[pl.INT32],
+    layer_id: pl.Scalar[pl.INT32],
+):
+    """Run one draft layer with the accepted-window prolog on layer zero."""
     ...
 
 
 _DSPARK_CTX_SOURCE = _DSPARK_KERNELS_DIR / "mega_dspark_context_kv_tp8.cpp"
-DSPARK_CTX_WS_BYTES = 551424
+# After the first window publication, the MoE reuses the context allocation.
+DSPARK_CTX_WS_BYTES = DSPARK_MOE_WORKSPACE_BYTES if GROUP_DRAFT else 551424
 
 
 @pl.jit.extern(
@@ -206,6 +253,103 @@ def mega_dspark_ctx_aiv_tp8(
     mode: pl.Scalar[pl.INT32],
 ):
     pass
+
+
+@pl.jit.inline(auto_scope=False)
+def dspark_context_precompute(
+    target_hidden: pl.Tensor,
+    context_workspace: pl.Tensor,
+    main_proj_weight: pl.Tensor,
+    main_proj_scale: pl.Tensor,
+    wkv: pl.Tensor,
+    wkv_scale: pl.Tensor,
+    main_norm_weight: pl.Tensor,
+    kv_norm_weight: pl.Tensor,
+    tokens: pl.Scalar[pl.INT32],
+    proj_after: pl.Scalar[pl.TASK_ID],
+):
+    """Prepare the context projection workspace from all target rows."""
+    dummy_window = pl.create_tensor([1], dtype=pl.UINT8)
+    bank_size = pl.cast(DRAFT_WEIGHT_BANK_SIZE, pl.INT32)
+    with pl.spmd(40, name_hint="dspark_ctx_quant_early", sync_start=True) as quant_done:
+        mega_dspark_ctx_aiv_tp8(
+            target_hidden, main_norm_weight, kv_norm_weight,
+            main_norm_weight, main_norm_weight, dummy_window,
+            dummy_window, context_workspace, tokens, bank_size, 0,
+        )
+    with pl.spmd(32, name_hint="dspark_ctx_project_early", deps=[quant_done, proj_after], sync_start=True) as project_done:
+        mega_dspark_ctx_group_tp8(
+            main_proj_weight, main_proj_scale, wkv, wkv_scale,
+            main_norm_weight, main_norm_weight, main_norm_weight,
+            context_workspace, tokens, bank_size, 2,
+        )
+    return project_done
+
+
+_DSPARK_CONTEXT_TAIL_SOURCE = _DSPARK_KERNELS_DIR / "mega_dspark_context_tail_tp8.cpp"
+_DSPARK_CTX_QUANT_BIND_SOURCE = _DSPARK_KERNELS_DIR / "mega_dspark_ctx_quant_bind_tp8.cpp"
+
+
+@pl.jit.extern(
+    core_type="mixed",
+    aic_source=_DSPARK_CONTEXT_TAIL_SOURCE,
+    aiv_source=_DSPARK_CONTEXT_TAIL_SOURCE,
+    include_dirs=(pto_isa_include_dir(), _DSPARK_KERNELS_DIR, C.DSPARK_INCLUDE_DIR),
+)
+def mega_dspark_context_tail_tp8(
+    target_hidden: pl.Tensor,
+    main_proj_weight: pl.Tensor,
+    main_proj_scale: pl.Tensor,
+    wkv: pl.Tensor,
+    wkv_scale: pl.Tensor,
+    main_norm_weight: pl.Tensor,
+    kv_norm_weight: pl.Tensor,
+    context_rope_cos: pl.Tensor,
+    context_rope_sin: pl.Tensor,
+    context_slots: pl.Tensor,
+    window_cache: pl.InOut[pl.Tensor],
+    ws: pl.InOut[pl.Tensor],
+    arg_table: pl.InOut[pl.Tensor],
+    tokens: pl.Scalar[pl.INT32],
+    bank_size: pl.Scalar[pl.INT32],
+):
+    """Run grouped context projection and three-layer window publication."""
+    ...
+
+
+@pl.jit.extern(
+    core_type="aiv",
+    source=_DSPARK_CTX_QUANT_BIND_SOURCE,
+    include_dirs=(pto_isa_include_dir(), _DSPARK_KERNELS_DIR, C.DSPARK_INCLUDE_DIR),
+)
+def mega_dspark_ctx_quant_bind_tp8(
+    norm: pl.Tensor,
+    function: pl.Tensor,
+    scale: pl.Tensor,
+    base: pl.Tensor,
+    gate: pl.Tensor,
+    bias: pl.Tensor,
+    w13: pl.Tensor,
+    s13: pl.Tensor,
+    w2: pl.Tensor,
+    s2: pl.Tensor,
+    shared_w1: pl.Tensor,
+    shared_s1: pl.Tensor,
+    shared_w2: pl.Tensor,
+    shared_s2: pl.Tensor,
+    shared_w3: pl.Tensor,
+    shared_s3: pl.Tensor,
+    target_hidden: pl.Tensor,
+    main_norm_weight: pl.Tensor,
+    kv_norm_weight: pl.Tensor,
+    context_workspace: pl.InOut[pl.Tensor],
+    arg_table: pl.InOut[pl.Tensor],
+    draft_workspace: pl.Out[pl.Tensor],
+    tokens: pl.Scalar[pl.INT32],
+    bank_size: pl.Scalar[pl.INT32],
+):
+    """Bind Draft weights and quantize captured context rows."""
+    ...
 
 
 @pl.jit.inline(auto_scope=False)
@@ -359,6 +503,9 @@ def dspark_metadata_and_embed_tp8(
     block_tables: pl.Tensor[[DSPARK_DRAFT_LAYERS, B_DYN, TABLE_DYN], pl.INT32],
     query_rope_cos: pl.Tensor[[DSPARK_QUERY_T_DYN, ROPE_DIM // 2], pl.FP32],
     query_rope_sin: pl.Tensor[[DSPARK_QUERY_T_DYN, ROPE_DIM // 2], pl.FP32],
+    context_slots: pl.Tensor[[DSPARK_DRAFT_LAYERS, T_DYN], pl.INT64],
+    context_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
+    context_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     embed_weight: pl.Tensor[[VOCAB_PER_TP, D], pl.BF16],
     padded_slots: pl.Tensor[[DSPARK_DRAFT_LAYERS, MOE_TOKENS], pl.INT64],
     padded_indices: pl.Tensor[[DSPARK_DRAFT_LAYERS, MOE_TOKENS, DSPARK_SWA_INDEX_WIDTH], pl.INT32],
@@ -371,6 +518,7 @@ def dspark_metadata_and_embed_tp8(
     mesh_signal: pld.DistributedTensor,
     rank: pl.Scalar[pl.INT32],
     epoch: pl.Scalar[pl.INT32],
+    pack_context: pl.constexpr = False,
 ):
     """Publish draft metadata, embeddings and padded HC rows in one TP8 task."""
     table_blocks = pl.tensor.dim(block_tables, 2)
@@ -380,7 +528,7 @@ def dspark_metadata_and_embed_tp8(
     bank = pl.cast((epoch - 1) % 2, pl.INDEX)
     lane = bank * (TP_SIZE * T_PAD)
     expected = pl.cast(((epoch + 1) // 2) * (TP_SIZE - 1), pl.INT32)
-    # Reserve 32 lanes for the independent context task on K7.
+    # The context slots and both public rotary tables share the metadata owners.
     with pl.spmd(EMBED_WORKERS, name_hint="dspark_prolog_embed"):
         v = pl.tile.get_block_idx()
         first = pl.read(first_query_positions, [0])
@@ -419,11 +567,22 @@ def dspark_metadata_and_embed_tp8(
                 layer = work % DSPARK_DRAFT_LAYERS
                 row = work // DSPARK_DRAFT_LAYERS
                 request = row // DSPARK_QUERY_WIDTH
-                _build_draft_row_meta(
-                    request == 0 and valid, first, table_blocks, layer, pl.cast(0, pl.INDEX), row,
-                    block_tables, padded_slots, flat_indices,
-                    query_rope_cos, query_rope_sin, rope_cos, rope_sin, DSPARK_QUERY_WIDTH,
-                )
+                # Rows 0..7 carry queries and padding. In the grouped path
+                # rows 8..15 carry the target rows into the layer-zero join.
+                if pack_context and row >= 8:
+                    ctx = row - 8
+                    slot_tile = pl.tile.create([1, 4], pl.INT64)
+                    pl.tile.write(slot_tile, [0, 0], pl.read(context_slots, [layer, ctx]))
+                    pl.store(pl.set_validshape(slot_tile, 1, 1), [layer, row], padded_slots)
+                    if layer == 0:
+                        rope_cos[row : row + 1, :] = context_rope_cos[ctx : ctx + 1, :]
+                        rope_sin[row : row + 1, :] = context_rope_sin[ctx : ctx + 1, :]
+                else:
+                    _build_draft_row_meta(
+                        request == 0 and valid, first, table_blocks, layer, pl.cast(0, pl.INDEX), row,
+                        block_tables, padded_slots, flat_indices,
+                        query_rope_cos, query_rope_sin, rope_cos, rope_sin, DSPARK_QUERY_WIDTH,
+                    )
         else:
             packer = v - 16
             id0 = pl.cast(0, pl.INT64)
@@ -533,8 +692,18 @@ def dspark_drafter(
     rank: pl.Scalar[pl.INT32],
     proj_after: pl.Scalar[pl.TASK_ID],
     defer_final_mesh: pl.constexpr = False,
+    context_workspace: pl.Tensor[[DSPARK_CTX_WS_BYTES], pl.UINT8] = None,
+    context_ready: pl.Scalar[pl.TASK_ID] = None,
+    precomputed_context: pl.constexpr = False,
+    tap_accept: pl.constexpr = False,
+    bound_workspace: pl.Tensor[[DRAFT_BOUND_BYTES], pl.UINT8] = None,
+    tap_cos: pl.Tensor[[DRAFT_ROPE_ROWS_DYN, ROPE_DIM // 2], pl.FP32] = None,
+    tap_sin: pl.Tensor[[DRAFT_ROPE_ROWS_DYN, ROPE_DIM // 2], pl.FP32] = None,
 ):
     """Compose three draft layers and publish their final HC state and coefficients."""
+    if tap_accept:
+        tap_cos.bind_dynamic(0, DRAFT_ROPE_ROWS_DYN)
+        tap_sin.bind_dynamic(0, DRAFT_ROPE_ROWS_DYN)
     target_hidden.bind_dynamic(0, T_DYN)
     context_slots.bind_dynamic(1, T_DYN)
     context_rope_cos.bind_dynamic(0, T_DYN)
@@ -550,39 +719,77 @@ def dspark_drafter(
     block_tables.bind_dynamic(2, TABLE_DYN)
     window_cache.bind_dynamic(1, C.ORI_BLOCKS_DYN)
     context_tokens = pl.tensor.dim(target_hidden, 0)
-    draft_workspace = pl.create_tensor([DRAFT_GROUP_BYTES], dtype=pl.UINT8)
-    if GROUP_DRAFT and defer_final_mesh:
-        with pl.spmd(DSPARK_DRAFT_LAYERS, name_hint="bind_draft_weights"):
-            bind_reuse_weights(
-                ffn_norm_weight, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, gate_weight, correction_bias,
-                routed_w13, routed_w13_scale, routed_w2, routed_w2_scale,
-                shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
-                draft_workspace, DRAFT_WEIGHT_BANK_SIZE, DSPARK_ATTN_WORKSPACE_BYTES,
-            )
-    if FUSE_DSPARK_TP8 and DECODE_BATCH == 1:
-        # Split pure-unit Path B: pure-AIC main_proj (32 Cubes) & 3-layer kv_proj (24 Cubes) overlap
-        # 100% with Path A AIVs (accept_state/accept_rows/dspark_prolog_embed). Pass ready placeholders
-        # for context_rope/slots/window_cache on modes 0 and 1 so DAG never stalls Path B on decode_accept.
+    if precomputed_context:
+        ctx_ws = context_workspace
+        group_ready = context_ready
+    else:
         ctx_ws = pl.create_tensor([DSPARK_CTX_WS_BYTES], dtype=pl.UINT8)
+        group_ready = pl.system.task_invalid()
+    if tap_accept:
+        draft_workspace = bound_workspace
+    else:
+        draft_workspace = pl.create_tensor([DRAFT_GROUP_BYTES], dtype=pl.UINT8)
+    if FUSE_DSPARK_TP8 and DECODE_BATCH == 1:
+        # Without an inline tap, context projections are independent of acceptance.
+        # Only publication consumes the final context slots and rotary tables.
+        ctx_tail_args = pl.create_tensor([96 * 32 * 8], dtype=pl.UINT8)
+        ctx_quant_args = pl.create_tensor([96 * 32 * 8], dtype=pl.UINT8)
         dummy_win = pl.create_tensor([1], dtype=pl.UINT8)
         ctx_tokens_i32 = pl.cast(context_tokens, pl.INT32)
         bank_i32 = pl.cast(DRAFT_WEIGHT_BANK_SIZE, pl.INT32)
+        if precomputed_context and GROUP_DRAFT and defer_final_mesh and not tap_accept:
+            with pl.spmd(DSPARK_DRAFT_LAYERS, name_hint="bind_draft_weights"):
+                bind_reuse_weights(
+                    ffn_norm_weight, hc_ffn_fn, hc_ffn_scale, hc_ffn_base,
+                    gate_weight, correction_bias, routed_w13, routed_w13_scale,
+                    routed_w2, routed_w2_scale,
+                    shared_w1, shared_w1_scale, shared_w2, shared_w2_scale,
+                    shared_w3, shared_w3_scale,
+                    draft_workspace, DRAFT_WEIGHT_BANK_SIZE, DSPARK_ATTN_WORKSPACE_BYTES,
+                )
         # Quantize target_hidden as soon as L37-L39 capture finishes (no HBM contention with LM head);
         # keep main_proj gated on proj_after so it never competes with Target LM head's HBM-bound Cubes.
-        with pl.spmd(40, name_hint="dspark_ctx_quant"):
-            mega_dspark_ctx_aiv_tp8(
-                target_hidden, main_norm_weight, kv_norm_weight,
-                main_norm_weight, main_norm_weight, main_norm_weight,
-                dummy_win, ctx_ws, ctx_tokens_i32, bank_i32, 0,
-            )
-        if GROUP_DRAFT:
-            with pl.spmd(32, name_hint="dspark_ctx_group", deps=[proj_after], sync_start=True):
+        if not precomputed_context:
+            if GROUP_DRAFT and defer_final_mesh:
+                with pl.spmd(40, name_hint="mega_dspark_ctx_quant_bind"):
+                    mega_dspark_ctx_quant_bind_tp8(
+                        ffn_norm_weight, hc_ffn_fn, hc_ffn_scale, hc_ffn_base,
+                        gate_weight, correction_bias, routed_w13, routed_w13_scale,
+                        routed_w2, routed_w2_scale, shared_w1, shared_w1_scale,
+                        shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
+                        target_hidden, main_norm_weight, kv_norm_weight,
+                        ctx_ws, ctx_quant_args, draft_workspace, ctx_tokens_i32, bank_i32,
+                    )
+            else:
+                with pl.spmd(40, name_hint="dspark_ctx_quant"):
+                    mega_dspark_ctx_aiv_tp8(
+                        target_hidden, main_norm_weight, kv_norm_weight,
+                        main_norm_weight, main_norm_weight, main_norm_weight,
+                        dummy_win, ctx_ws, ctx_tokens_i32, bank_i32, 0,
+                    )
+        if GROUP_DRAFT and precomputed_context and not defer_final_mesh:
+            with pl.spmd(24, name_hint="dspark_ctx_window_publish", deps=[context_ready], sync_start=True):
+                mega_dspark_ctx_aiv_tp8(
+                    target_hidden, main_norm_weight, kv_norm_weight,
+                    context_rope_cos, context_rope_sin, context_slots,
+                    window_cache, ctx_ws, ctx_tokens_i32, bank_i32, 3,
+                )
+        elif GROUP_DRAFT and not precomputed_context:
+            with pl.spmd(32, name_hint="mega_dspark_ctx_group", deps=[proj_after], sync_start=True) as ctx_done:
                 mega_dspark_ctx_group_tp8(
                     main_proj_weight, main_proj_scale, wkv, wkv_scale,
                     main_norm_weight, main_norm_weight, main_norm_weight,
                     ctx_ws, ctx_tokens_i32, bank_i32, 2,
                 )
-        else:
+            group_ready = ctx_done
+            if not defer_final_mesh:
+                with pl.spmd(24, name_hint="dspark_ctx_window_publish", deps=[proj_after], sync_start=True):
+                    mega_dspark_ctx_aiv_tp8(
+                        target_hidden, main_norm_weight, kv_norm_weight,
+                        context_rope_cos, context_rope_sin, context_slots,
+                        window_cache, ctx_ws, ctx_tokens_i32, bank_i32, 3,
+                    )
+        elif not GROUP_DRAFT:
             with pl.spmd(32, name_hint="dspark_ctx_main_proj", deps=[proj_after]):
                 mega_dspark_ctx_aic_tp8(
                     main_proj_weight, main_proj_scale, wkv, wkv_scale,
@@ -601,12 +808,13 @@ def dspark_drafter(
                     main_norm_weight, main_norm_weight, main_norm_weight,
                     ctx_ws, ctx_tokens_i32, bank_i32, 1,
                 )
-        with pl.spmd(24, name_hint="dspark_ctx_win_pub3"):
-            mega_dspark_ctx_aiv_tp8(
-                target_hidden, main_norm_weight, kv_norm_weight,
-                context_rope_cos, context_rope_sin, context_slots,
-                window_cache, ctx_ws, ctx_tokens_i32, bank_i32, 3,
-            )
+        if not GROUP_DRAFT:
+            with pl.spmd(24, name_hint="dspark_ctx_win_pub3"):
+                mega_dspark_ctx_aiv_tp8(
+                    target_hidden, main_norm_weight, kv_norm_weight,
+                    context_rope_cos, context_rope_sin, context_slots,
+                    window_cache, ctx_ws, ctx_tokens_i32, bank_i32, 3,
+                )
     else:
         main_x = pl.create_tensor([context_tokens, D], dtype=pl.BF16)
         projected = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
@@ -634,11 +842,14 @@ def dspark_drafter(
     x_hc = pl.reshape(draft_x_hc, [MOE_TOKENS, HC_MULT, D])
     attention_hidden = pl.create_tensor([MOE_TOKENS, HC_MULT, D], dtype=pl.FP32)
     if FUSE_DSPARK_TP8 and DECODE_BATCH == 1:
-        dspark_metadata_and_embed_tp8(
-            anchor_ids, first_query_positions, block_tables, query_rope_cos, query_rope_sin,
-            embedding_weight, padded_slots, padded_indices, rope_cos, rope_sin,
-            x_hc, pre_mix, attention_hidden, mesh_window, mesh_signal, rank, 82,
-        )
+        if not tap_accept:
+            dspark_metadata_and_embed_tp8(
+                anchor_ids, first_query_positions, block_tables, query_rope_cos, query_rope_sin,
+                context_slots, context_rope_cos, context_rope_sin,
+                embedding_weight, padded_slots, padded_indices, rope_cos, rope_sin,
+                x_hc, pre_mix, attention_hidden, mesh_window, mesh_signal, rank, 82,
+                pack_context=GROUP_DRAFT and defer_final_mesh,
+            )
     else:
         padded_ids = pl.create_tensor([MOE_TOKENS], dtype=pl.INT64)
         dspark_metadata(
@@ -657,19 +868,43 @@ def dspark_drafter(
         partial_bf16 = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
         attn_hc_mix = pl.create_tensor([6 * T_PAD, HC_MULT], dtype=pl.FP32)
         moe_hc_mix = pl.create_tensor([6 * T_PAD, HC_MULT], dtype=pl.FP32)
-        moe_workspace = pl.create_tensor([DSPARK_MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
         if GROUP_DRAFT and defer_final_mesh:
-            attn_window, attn_signal = mesh_local_buffers(mesh_window, mesh_signal)
-            with pl.spmd(32, name_hint="mega_dspark_group_tp8", sync_start=True, allow_early_resolve=True):
-                mega_dspark_group_tp8(
-                    attn_norm_weight, hc_attn_fn, hc_attn_scale, hc_attn_base,
-                    wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight,
-                    attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
-                    padded_slots, padded_indices, window_cache, attn_window, attn_signal,
-                    partial_bf16, x_hc, pre_mix, attn_hc_mix, draft_workspace, moe_workspace,
-                    attention_hidden, moe_hc_mix, win_ctx, sig_ctx, rank, DRAFT_WEIGHT_BANK_SIZE,
-                )
+            if tap_accept:
+                # The head publishes D0's accepted window in ctx_ws. The shared
+                # InOut views then order D1 and D2 through the preceding layer.
+                for layer in pl.unroll(DSPARK_DRAFT_LAYERS):
+                    layer_id = pl.cast(layer, pl.INT32)
+                    attn_window, attn_signal = mesh_local_buffers(mesh_window, mesh_signal)
+                    with pl.spmd(
+                        32, name_hint="mega_dspark_group_embed_tp8", sync_start=True, allow_early_resolve=True,
+                    ):
+                        mega_dspark_group_embed_tp8(
+                            attn_norm_weight, hc_attn_fn, hc_attn_scale, hc_attn_base,
+                            wq_a, wq_a_scale, q_norm_weight, block_tables, tap_cos, tap_sin,
+                            wq_b, wq_b_scale, context_slots, context_rope_cos, context_rope_sin,
+                            query_rope_cos, query_rope_sin, rope_cos, rope_sin,
+                            padded_slots, padded_indices, window_cache, attn_window, attn_signal,
+                            partial_bf16, x_hc, pre_mix, attn_hc_mix, draft_workspace, ctx_ws,
+                            attention_hidden, moe_hc_mix, win_ctx, sig_ctx, rank, DRAFT_WEIGHT_BANK_SIZE, layer_id,
+                        )
+            else:
+                for layer in pl.unroll(DSPARK_DRAFT_LAYERS):
+                    layer_id = pl.cast(layer, pl.INT32)
+                    attn_window, attn_signal = mesh_local_buffers(mesh_window, mesh_signal)
+                    with pl.spmd(
+                        32, name_hint="mega_dspark_group_tp8", deps=[group_ready],
+                        sync_start=True, allow_early_resolve=True,
+                    ):
+                        mega_dspark_group_tp8(
+                            attn_norm_weight, hc_attn_fn, hc_attn_scale, hc_attn_base,
+                            wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight,
+                            attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
+                            padded_slots, padded_indices, window_cache, attn_window, attn_signal,
+                            partial_bf16, x_hc, pre_mix, attn_hc_mix, draft_workspace, ctx_ws,
+                            attention_hidden, moe_hc_mix, win_ctx, sig_ctx, rank, DRAFT_WEIGHT_BANK_SIZE, layer_id,
+                        )
         else:
+            moe_workspace = pl.create_tensor([DSPARK_MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
             layer0_x_hc = pl.create_tensor([MOE_TOKENS, HC_MULT, D], dtype=pl.FP32)
             attn_workspace = pl.create_tensor([DSPARK_ATTN_WORKSPACE_BYTES], dtype=pl.UINT8)
             attn_pre = attn_hc_mix[0:T_PAD, :]
@@ -780,6 +1015,6 @@ def dspark_drafter(
                 moe_collapsed, moe_sq, attn_collapsed, attn_sq, layer + 1 < DSPARK_DRAFT_LAYERS, active_only=True,
                 fuse_attn_mesh=False,
                 x_hc_in=x_hc, attn_partial=moe_collapsed, attn_post_mix=attention_pre_mix, attn_residual_mix=moe_sq,
-                moe_hc_mix=attention_pre_mix, skip_moe_mesh=False, projected=False,
+                moe_hc_mix=attention_pre_mix, skip_moe_mesh=False, projected=False, pair_workspace=draft_workspace,
             )
         return attention_hidden, moe_collapsed, pre_mix

@@ -318,6 +318,7 @@ void combineDraftVF(typename Output::TileDType __out__ result, typename Value::T
     }
 }
 
+template <int ProbL1 = PROB_L1, bool Retain = false>
 __aicore__ inline void attend_draft(Args args, int token, int lane) {
     Vec<int32_t, 1, 192> slots;
     Vec<float, 1, 8> sink;
@@ -335,7 +336,7 @@ __aicore__ inline void attend_draft(Args args, int token, int lane) {
         prob.data(), state.data(), scores.data(), slots.data(), sink.data(), lane * 4);
     computed();
     // Twelve NZ blocks, each with four live rows owned by this lane.
-    auto dst = (__cbuf__ uint16_t*)(uint64_t)(PROB_L1 + lane * 4 * 32);
+    auto dst = (__cbuf__ uint16_t*)(uint64_t)(ProbL1 + lane * 4 * 32);
     copy_ubuf_to_cbuf(dst, (__ubuf__ uint16_t*)PROB_UB, 0, 12, 4, 1, 12);
     set_intra_block(PIPE_MTE3, PROB_READY);
 
@@ -345,8 +346,10 @@ __aicore__ inline void attend_draft(Args args, int token, int lane) {
     TASSIGN(result, RESULT_UB);
     wait_intra_block(PIPE_V, VALUE_READY);
     combineDraftVF<decltype(values), decltype(state), decltype(result)>(result.data(), values.data(), state.data());
-    computed();
-    store_vec<BF, 4, 512>(data<BF>(args, ATTN_OUT) + token * 4096 + lane * 2048, result);
+    if constexpr (!Retain) {
+        computed();
+        store_vec<BF, 4, 512>(data<BF>(args, ATTN_OUT) + token * 4096 + lane * 2048, result);
+    }
 }
 
 __aicore__ inline void draft_vector(Args args, int worker, int active) {

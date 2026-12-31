@@ -13,6 +13,7 @@ import torch
 from .config import (
     COMPRESSED_CACHE_BYTES,
     COMPRESSED_CACHE_GROUP,
+    DSPARK_SPEC_TOKENS,
     ROUTED_INTER_TILE,
     ROUTED_W13_K_TILE,
     ROUTED_W13_N_TILE,
@@ -77,20 +78,134 @@ def unpack_fp4_panels(panels: torch.Tensor) -> torch.Tensor:
     return unpack_fp4_e2m1(panels.transpose(-3, -2).flatten(-2))
 
 
-def pack_routed_nz(w13: torch.Tensor, w2: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Convert native TP8 routed FP4 panels into prepacked NZ blocks.
+# Keep the checkpoint expert strides. Cube reads the first plane, V0
+# consumes the following E8 codes. Each W2 owner has one combined burst.
+_TARGET_BAND_WIDTHS = (64, 64, 64, 64, 32)
+_TARGET_W13_BYTES = sum(_TARGET_BAND_WIDTHS) * 5120
+_TARGET_SCALE_BYTES = sum(_TARGET_BAND_WIDTHS) * 160
+_TARGET_W2_PANEL_BYTES = 1600 + 256 * 80 + 32 * 80
 
-    W13 keeps its shape and reorders each lane's K128 strips into 16x32 FP4 blocks.
-    W2 repacks the 20 panels of 256 columns into 32 panels of 160 columns, splits K320
-    into two 160-row halves for the dual AIV lanes, and stores contiguous 16x32
-    FP4 blocks in NZ order. Scales and shared weights retain their layout.
+
+def _transpose_fp4(x: torch.Tensor) -> torch.Tensor:
+    """Transpose the last two axes, moving the nibble pair from N to K."""
+    even, odd = x[..., 0::2, :], x[..., 1::2, :]
+    lo = (even & 15) | (odd << 4)
+    hi = (even >> 4) | (odd & 240)
+    return torch.stack((lo, hi), dim=-1).flatten(-2).transpose(-2, -1).contiguous()
+
+
+def _uses_target_layout(w13: torch.Tensor, w2: torch.Tensor, target: bool | None) -> bool:
+    if w13.shape[:-4] != w2.shape[:-3]:
+        # The serving ABI flattens Draft W13 but keeps W2 [banks, experts].
+        if not target and w2.ndim >= 5 and w2.shape[-4] == 128:
+            if w13.shape[:-4] == w2.shape[:-5] + (w2.shape[-5] * 128,):
+                return False
+        raise ValueError("Mismatched routed weight banks")
+    if target is not None:
+        return target
+    # Draft has 128 experts and an explicit bank axis on W2. Single
+    # experts and partial banks can be selected explicitly by the loader.
+    return DSPARK_SPEC_TOKENS == 7 and w13.ndim >= 5 and w13.shape[-5] in (384, 40 * 384)
+
+
+def pack_target_w13_scale(scale: torch.Tensor, *, inverse: bool = False) -> torch.Tensor:
+    """Convert MX_B_NN bytes to or from five bands of paired K512 exponent codes."""
+    size = _TARGET_SCALE_BYTES if inverse else 102400
+    if scale.shape[-1] != size or scale.element_size() != 1:
+        raise ValueError(f"Expected {size} W13 scale bytes per expert")
+    src = scale.view(torch.uint8).reshape(-1, size)
+    n = src.size(0)
+    if inverse:
+        tiles = src.new_full((n, 5, 2, 4, 10, 256), 127)
+        pairs = torch.stack((src & 15, src >> 4), dim=-1).flatten(1) | 112
+        for band, part in enumerate(pairs.split([w * 320 for w in _TARGET_BAND_WIDTHS], dim=1)):
+            tiles[:, band, :, :_TARGET_BAND_WIDTHS[band] // 16] = part.view(n, 10, 2, -1, 256).permute(0, 2, 3, 1, 4)
+        return tiles.view(*scale.shape[:-1], 102400)
+    tiles = src.view(n, 5, 2, 4, 10, 256)
+    if (tiles[:, -1, :, 2:] != 127).any():
+        raise ValueError("Expected neutral W13 pad scales")
+    if ((src >> 4) != 7).any():
+        raise ValueError("W13 E8M0 exponent outside the lossless range [112, 127]")
+    parts = [tiles[:, b, :, :w // 16].permute(0, 3, 1, 2, 4).flatten(1) for b, w in enumerate(_TARGET_BAND_WIDTHS)]
+    pairs = torch.cat(parts, dim=1)
+    return ((pairs[:, ::2] & 15) | (pairs[:, 1::2] << 4)).view(*scale.shape[:-1], _TARGET_SCALE_BYTES)
+
+
+def unpack_target_scales(w13: torch.Tensor, w2: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Read both scale planes from the packed target records."""
+    codes = w13.flatten(-4)[..., _TARGET_W13_BYTES:_TARGET_W13_BYTES + _TARGET_SCALE_BYTES]
+    panels = w2.flatten(-3)[..., :32 * _TARGET_W2_PANEL_BYTES].unflatten(-1, (32, _TARGET_W2_PANEL_BYTES))
+    return pack_target_w13_scale(codes, inverse=True), panels[..., :1600].flatten(-2)
+
+
+def _pack_target(up, s13, down, s2):
+    n = len(up)
+    lanes = up.view(n, 5, 2, 20, 2, 64, 2, 32).permute(0, 3, 2, 4, 6, 5, 1, 7)
+    stripes = _transpose_fp4(lanes.reshape(n, 80, 2, 64, 160))
+    owners = down.view(n, 20, 320, 128).transpose(1, 2).reshape(n, 320, 32, 80).transpose(1, 2)
+    if stripes[:, :, :, 288:].any() or owners[:, :, 288:].any():
+        raise ValueError("Expected zero FP4 padding beyond the 288 live channels")
+    if (s2.reshape(-1, 5, 16, 2)[:, -1, :, 1] != 127).any():
+        raise ValueError("Expected neutral W2 pad scales")
+    bands = [p.flatten(1) for p in stripes[:, :, :, :288].split(_TARGET_BAND_WIDTHS, dim=3)]
+    records = torch.cat([*bands, pack_target_w13_scale(s13)], dim=1)
+    prefix = _transpose_fp4(owners[:, :, :256].reshape(n, 32, 4, 64, 80)).flatten(2)
+    tail = _transpose_fp4(owners[:, :, 256:288]).flatten(2)
+    panels = torch.cat((s2.view(n, 32, 1600), prefix, tail), dim=2)
+    return records, panels.flatten(1)
+
+
+def _unpack_target(up, down):
+    n = len(up)
+    bands = up[:, :_TARGET_W13_BYTES].split([w * 5120 for w in _TARGET_BAND_WIDTHS], dim=1)
+    stripes = up.new_zeros(n, 80, 2, 320, 32)
+    stripes[:, :, :, :288] = torch.cat([p.view(n, 80, 2, -1, 32) for p in bands], dim=3)
+    raw = _transpose_fp4(stripes).view(n, 20, 2, 2, 2, 64, 5, 32)
+    lanes = raw.permute(0, 6, 2, 1, 3, 5, 4, 7).reshape(n, -1)
+    panels = down[:, :32 * _TARGET_W2_PANEL_BYTES].view(n, 32, _TARGET_W2_PANEL_BYTES)
+    owners = down.new_zeros(n, 32, 320, 80)
+    owners[:, :, :256] = _transpose_fp4(panels[:, :, 1600:22080].view(n, 32, 4, 160, 32)).flatten(2, 3)
+    owners[:, :, 256:288] = _transpose_fp4(panels[:, :, 22080:].view(n, 32, 160, 16))
+    return lanes, owners.transpose(1, 2).reshape(n, 320, 20, 128).transpose(1, 2).reshape(n, -1)
+
+
+def _target_payload(w13, w2, inverse, s13=None, s2=None):
+    if not inverse:
+        for scale, size in ((s13, 102400), (s2, 51200)):
+            if scale is None or scale.element_size() != 1 or scale.shape != (*w13.shape[:-4], size):
+                raise ValueError("The target layout requires both original flattened MX_B_NN scale banks")
+        s13 = s13.view(torch.uint8).reshape(-1, 102400)
+        s2 = s2.view(torch.uint8).reshape(-1, 51200)
+    src13, src2 = w13.reshape(-1, 5120 * 320), w2.reshape(-1, 5120 * 160)
+    dst13, dst2 = torch.zeros_like(src13), torch.zeros_like(src2)
+    # Bound the transient transpose buffers even for a 40-layer checkpoint.
+    for first in range(0, len(src13), 8):
+        bank = slice(first, first + 8)
+        if inverse:
+            up, down = _unpack_target(src13[bank], src2[bank])
+        else:
+            up, down = _pack_target(src13[bank], s13[bank], src2[bank], s2[bank])
+        dst13[bank, :up.size(1)] = up
+        dst2[bank, :down.size(1)] = down
+    shape = (20, 320, 128) if inverse else (32, 320, 80)
+    return dst13.view_as(w13), dst2.view(*w2.shape[:-3], *shape)
+
+
+def pack_routed_nz(
+    w13: torch.Tensor, w2: torch.Tensor, *, target: bool | None = None,
+    w13_scale: torch.Tensor | None = None, w2_scale: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack TP8 payloads. The target layout consumes both MX_B_NN scale banks.
+
+    W2 scales retain their MX_B_NN order. Draft, K5 and standalone NZ
+    operators use the lane-interleaved FP8 expansion layout.
     """
     if w13.dtype != torch.uint8 or w2.dtype != torch.uint8:
         raise TypeError("Expected packed FP4 bytes")
     if w13.shape[-4:] != (5, 2, 2560, 64) or w2.shape[-3:] != (20, 320, 128):
         raise ValueError("Expected TP8 native W13 and W2 panel shapes")
-    if w13.shape[:-4] != w2.shape[:-3]:
-        raise ValueError("Mismatched routed weight banks")
+    if _uses_target_layout(w13, w2, target):
+        return _target_payload(w13, w2, inverse=False, s13=w13_scale, s2=w2_scale)
     down = w2.transpose(-3, -2).flatten(-2).unflatten(-1, (32, 80)).transpose(-3, -2)
 
     def pack(weight, rows):
@@ -99,13 +214,42 @@ def pack_routed_nz(w13: torch.Tensor, w2: torch.Tensor) -> tuple[torch.Tensor, t
     return pack(w13, 128), pack(down, 160)
 
 
-def unpack_routed_nz(w13: torch.Tensor, w2: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def unpack_routed_nz(
+    w13: torch.Tensor, w2: torch.Tensor, *, target: bool | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Recover native TP8 weight panels for the Torch reference."""
+    if _uses_target_layout(w13, w2, target):
+        return _target_payload(w13, w2, inverse=True)
+
     def unpack(weight, rows):
         return weight.reshape(-1, weight.shape[-1] // 16, rows, 16).transpose(1, 2).contiguous().view(weight.shape)
 
     down = unpack(w2, 160).transpose(-3, -2).flatten(-2)
     return unpack(w13, 128), down.unflatten(-1, (20, 128)).transpose(-3, -2).contiguous()
+
+
+def pack_target_routed_nz(
+    w13: torch.Tensor, s13: torch.Tensor, w2: torch.Tensor, s2: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Convert original TP8 checkpoint NZ into target expert records. Retain both MX_B_NN banks as supplied."""
+    if w13.dtype != torch.uint8 or w2.dtype != torch.uint8 or s13.element_size() != 1 or s2.element_size() != 1:
+        raise TypeError("Expected packed E2M1 weights and byte scales")
+    banks = w13.shape[:-4]
+    if w13.shape[-4:] != (5, 2, 2560, 64) or w2.shape != (*banks, 32, 320, 80):
+        raise ValueError("Expected matching TP8 Target NZ expert banks")
+    if s13.shape != (*banks, 102400) or s2.shape != (*banks, 51200):
+        raise ValueError("Expected matching flattened Target MX_B_NN banks")
+    up = w13.reshape(-1, 5, 2, 2560, 64)
+    down = w2.reshape(-1, 32, 320, 80)
+    s13, s2 = s13.reshape(-1, 102400), s2.reshape(-1, 51200)
+    dst13, dst2 = torch.empty_like(up), torch.empty_like(down)
+    for first in range(0, len(up), 8):
+        bank = slice(first, first + 8)
+        lanes, panels = unpack_routed_nz(up[bank], down[bank], target=False)
+        dst13[bank], dst2[bank] = pack_routed_nz(
+            lanes, panels, target=True, w13_scale=s13[bank], w2_scale=s2[bank],
+        )
+    return dst13.view_as(w13), dst2.view_as(w2)
 
 
 def interleave_w13(w1: torch.Tensor, w3: torch.Tensor) -> torch.Tensor:
@@ -153,6 +297,13 @@ def pack_bf16_nz(weight: torch.Tensor) -> torch.Tensor:
     *leading, k, n = weight.shape
     blocked = weight.reshape(*leading, k // 16, 16, n // 16, 16)
     return blocked.movedim(-2, -4).contiguous().reshape(weight.shape)
+
+
+def pack_target_gate_nz(weight: torch.Tensor) -> torch.Tensor:
+    """Keep the dense Gate ABI required by the external compile harness."""
+    if weight.dtype != torch.bfloat16 or weight.shape[-1] != 5120 or weight.shape[-2] % 32:
+        raise ValueError("Expected BF16 gate rows with a K=5120 axis and 32-row panels")
+    return weight.contiguous()
 
 
 def pack_mx_b_scale(scale: torch.Tensor) -> torch.Tensor:

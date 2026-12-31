@@ -176,6 +176,43 @@ def mega_engram_aiv_tp8(
     pass
 
 
+@pl.jit.extern(
+    core_type="aiv",
+    source=_ENGRAM_KERNELS_DIR / "mega_engram_aiv_mesh_tp8.cpp",
+    include_dirs=(pto_isa_include_dir(), _ENGRAM_KERNELS_DIR),
+)
+def mega_engram_aiv_mesh_tp8(
+    ids: pl.Tensor,
+    table: pl.Tensor,
+    scales: pl.Tensor,
+    weight: pl.Tensor,
+    local_kv: pl.Tensor,
+    window: pl.Tensor,
+    signal: pl.Tensor,
+    mesh_residual: pl.Tensor,
+    mesh_partial: pl.Tensor,
+    mesh_hc_mix: pl.Tensor,
+    mesh_window: pl.Tensor,
+    mesh_signal: pl.Tensor,
+    x_hc: pl.InOut[pl.Tensor],
+    prep_ws: pl.Out[pl.Tensor],
+    table_ctx: pl.Scalar[pl.INT64],
+    scales_ctx: pl.Scalar[pl.INT64],
+    win_ctx: pl.Scalar[pl.INT64],
+    sig_ctx: pl.Scalar[pl.INT64],
+    mesh_win_ctx: pl.Scalar[pl.INT64],
+    mesh_sig_ctx: pl.Scalar[pl.INT64],
+    rank: pl.Scalar[pl.INT32],
+    slot: pl.Scalar[pl.INT32],
+    shard_rows: pl.Scalar[pl.INT64],
+    tokens: pl.Scalar[pl.INT32],
+    mesh_epoch: pl.Scalar[pl.INT32],
+    mode: pl.Scalar[pl.INT32],
+):
+    """Overlap the second Engram bank with the incoming HC mesh."""
+    ...
+
+
 @pl.jit
 def copy_engram_rank(
     host_scales: pld.DistributedTensor,
@@ -202,6 +239,48 @@ def copy_engram_rank(
 
 
 @pl.jit.inline(auto_scope=False)
+def engram_hash_row(
+    tokens: pl.Tensor, meta: pl.Tensor, token_map: pl.Tensor,
+    multipliers: pl.Tensor, primes: pl.Tensor, offsets: pl.Tensor,
+    ids: pl.Tensor, layer: pl.Scalar[pl.INDEX], row: pl.Scalar[pl.INDEX],
+    slot: pl.Scalar[pl.INT32], active: pl.Scalar[pl.BOOL], history_start: pl.constexpr,
+):
+    """Write one lookup row using the caller's validated slot and active mask."""
+    result = pl.tile.full([1, N_HASH_COLS], dtype=pl.INT32, value=-1)
+    if active:
+        offset = row % DECODE_SEQ
+        pad = pl.read(token_map, [ENGRAM_PAD_ID])
+        factors = pl.load(multipliers, [layer, 0], [1, NGRAM_SIZE])
+        moduli = pl.load(primes, [layer, 0], [1, N_HASH_COLS])
+        bases = pl.load(offsets, [layer, 0], [1, N_HASH_COLS])
+        rolling = pl.cast(0, pl.INT64)
+        blocked = False
+        for shift in pl.unroll(NGRAM_SIZE):
+            if offset >= shift:
+                raw = pl.read(tokens, [slot, offset - shift])
+            else:
+                prior = pl.read(meta, [slot, history_start + shift - offset - 1])
+                raw = pl.cast(prior, pl.INT64)
+            blocked = blocked or raw < 0 or raw >= VOCAB
+            mapped = pad
+            if not blocked:
+                mapped = pl.read(token_map, [raw])
+            factor = pl.tile.read(factors, [0, shift])
+            rolling = rolling ^ (pl.cast(mapped, pl.INT64) * factor)
+            if shift > 0:
+                for head in pl.range(N_HASH_HEADS):
+                    col = (shift - 1) * N_HASH_HEADS + head
+                    prime = pl.cast(pl.tile.read(moduli, [0, col]), pl.INT64)
+                    residue = rolling % prime
+                    if residue < 0:
+                        residue = residue + prime
+                    value = pl.cast(residue, pl.INT32) + pl.tile.read(bases, [0, col])
+                    pl.tile.write(result, [0, col], value)
+    pl.store(result, [layer * T_PAD + row, 0], ids)
+    return ids
+
+
+@pl.jit.inline(auto_scope=False)
 def engram_hash(
     tokens: pl.Tensor,
     meta: pl.Tensor,
@@ -221,41 +300,15 @@ def engram_hash(
         for work in pl.range(core, 2 * T_PAD, workers):
             layer = work // T_PAD
             row = work % T_PAD
-            result = pl.tile.full([1, N_HASH_COLS], dtype=pl.INT32, value=-1)
+            slot = pl.cast(-1, pl.INT32)
+            active = False
             if row < DECODE_BATCH * DECODE_SEQ:
                 request = row // DECODE_SEQ
-                offset = row % DECODE_SEQ
                 slot = pl.read(slots, [request])
                 width = pl.read(widths, [request])
-                if slot >= 0 and slot < DECODE_BATCH and offset < width:
-                    pad = pl.read(token_map, [ENGRAM_PAD_ID])
-                    factors = pl.load(multipliers, [layer, 0], [1, NGRAM_SIZE])
-                    moduli = pl.load(primes, [layer, 0], [1, N_HASH_COLS])
-                    bases = pl.load(offsets, [layer, 0], [1, N_HASH_COLS])
-                    rolling = pl.cast(0, pl.INT64)
-                    blocked = False
-                    for shift in pl.unroll(NGRAM_SIZE):
-                        if offset >= shift:
-                            raw = pl.read(tokens, [slot, offset - shift])
-                        else:
-                            prior = pl.read(meta, [slot, history_start + shift - offset - 1])
-                            raw = pl.cast(prior, pl.INT64)
-                        blocked = blocked or raw < 0 or raw >= VOCAB
-                        mapped = pad
-                        if not blocked:
-                            mapped = pl.read(token_map, [raw])
-                        factor = pl.tile.read(factors, [0, shift])
-                        rolling = rolling ^ (pl.cast(mapped, pl.INT64) * factor)
-                        if shift > 0:
-                            for head in pl.range(N_HASH_HEADS):
-                                col = (shift - 1) * N_HASH_HEADS + head
-                                prime = pl.cast(pl.tile.read(moduli, [0, col]), pl.INT64)
-                                residue = rolling % prime
-                                if residue < 0:
-                                    residue = residue + prime
-                                value = pl.cast(residue, pl.INT32) + pl.tile.read(bases, [0, col])
-                                pl.tile.write(result, [0, col], value)
-            pl.store(result, [work, 0], ids)
+                active = slot >= 0 and slot < DECODE_BATCH and row % DECODE_SEQ < width
+            engram_hash_row(tokens, meta, token_map, multipliers, primes, offsets, ids,
+                            layer, row, slot, active, history_start)
     return pl.reshape(ids, [2 * T_PAD * N_HASH_COLS, 1])
 
 
@@ -782,13 +835,22 @@ def _launch_engram_aiv(
         mw_ctx = pl.cast(0, pl.INT64)
         ms_ctx = pl.cast(0, pl.INT64)
     with pl.spmd(workers, name_hint=name_hint, sync_start=sync_start, deps=[dep0, dep1]) as tid:
-        mega_engram_aiv_tp8(
-            ids, table_buf, scales_buf, weight, local_kv, win_buf, sig_buf,
-            mesh_residual, mesh_partial, mesh_hc_mix, mw_buf, ms_buf, out, prep_ws,
-            table_ctx, scales_ctx, win_ctx, sig_ctx, mw_ctx, ms_ctx,
-            rank, pl.cast(layer, pl.INT32), pl.cast(shard_rows, pl.INT64), pl.cast(tokens, pl.INT32),
-            mesh_epoch, mode,
-        )
+        if use_mesh:
+            mega_engram_aiv_mesh_tp8(
+                ids, table_buf, scales_buf, weight, local_kv, win_buf, sig_buf,
+                mesh_residual, mesh_partial, mesh_hc_mix, mw_buf, ms_buf, out, prep_ws,
+                table_ctx, scales_ctx, win_ctx, sig_ctx, mw_ctx, ms_ctx,
+                rank, pl.cast(layer, pl.INT32), pl.cast(shard_rows, pl.INT64), pl.cast(tokens, pl.INT32),
+                mesh_epoch, mode,
+            )
+        else:
+            mega_engram_aiv_tp8(
+                ids, table_buf, scales_buf, weight, local_kv, win_buf, sig_buf,
+                mesh_residual, mesh_partial, mesh_hc_mix, mw_buf, ms_buf, out, prep_ws,
+                table_ctx, scales_ctx, win_ctx, sig_ctx, mw_ctx, ms_ctx,
+                rank, pl.cast(layer, pl.INT32), pl.cast(shard_rows, pl.INT64), pl.cast(tokens, pl.INT32),
+                mesh_epoch, mode,
+            )
     return tid
 
 

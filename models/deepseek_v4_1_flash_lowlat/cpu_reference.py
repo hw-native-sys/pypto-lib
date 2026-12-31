@@ -258,6 +258,70 @@ def test_tp8_routed_nz():
     assert torch.equal(restored_down, down)
 
 
+def test_target_expert_records():
+    """Check the precise five W13 bands and all 32 K288 bursts against logical FP4 and E8 lanes."""
+    import pytest
+
+    from .quant import pack_fp4_e2m1, pack_target_routed_nz, pack_target_w13_scale, unpack_routed_nz, unpack_target_scales
+
+    rng = torch.Generator().manual_seed(974)
+
+    def codes(shape, low=0, high=16):
+        return torch.randint(low, high, shape, generator=rng, dtype=torch.uint8)
+
+    gate, up = (F.pad(codes((2, 5120, 288)), (0, 32)) for _ in range(2))
+    down = F.pad(codes((2, 288, 5120)), (0, 0, 0, 32))
+    sg, su = (F.pad(codes((2, 160, 288), 112, 128), (0, 32), value=127) for _ in range(2))
+    sd = F.pad(codes((2, 9, 5120), 110, 130), (0, 0, 0, 1), value=127)
+    # Use explicit TP8 axes even when the caller is running the TP2 suite.
+    w13 = torch.cat([a.reshape(2, 5120, 5, 64) for a in (gate, up)], -1)
+    w13 = pack_fp4_e2m1(w13).view(2, 20, 2, 128, 5, 64).permute(0, 4, 2, 1, 3, 5).flatten(3, 4)
+    w2 = pack_fp4_panels(down, 256)
+    s13 = pack_mx_b_scale_banks(torch.cat([a.view(2, 160, 5, 64) for a in (sg, su)], -1).flatten(-2))
+    s2 = pack_mx_b_scale_banks(sd)
+    record, burst = pack_routed_nz(w13, w2, target=True, w13_scale=s13.view(torch.float8_e8m0fnu), w2_scale=s2)
+    nz13, nz2 = pack_routed_nz(w13, w2, target=False)
+    from_nz = pack_target_routed_nz(nz13, s13, nz2, s2)
+    assert torch.equal(record, from_nz[0]) and torch.equal(burst, from_nz[1])
+    values, exponents = [], []
+    for col in range(0, 288, 64):
+        end = min(col + 64, 288)
+        fp4 = torch.stack([a[:, :, col:end] for a in (gate, up)], 2)
+        values.append(pack_fp4_e2m1(fp4.unflatten(1, (80, 64)).permute(0, 1, 3, 4, 2)).flatten(1))
+        e8 = torch.stack([a[:, :, col:end] for a in (sg, su)], 2)
+        e8 = e8.reshape(2, 10, 8, 2, 2, -1, 16).permute(0, 1, 4, 5, 2, 6, 3)
+        exponents.append(e8.flatten(1))
+    valid = torch.cat(exponents, 1)
+    assert torch.equal(record.flatten(1)[:, :1474560], torch.cat(values, 1))
+    packed = record.flatten(1)[:, 1474560:1520640]
+    decoded = torch.stack((packed & 15, packed >> 4), -1).flatten(1) | 112
+    assert torch.equal(decoded, valid)
+    assert not record.flatten(1)[:, 1520640:].any()
+    panels = burst.flatten(1)[:, :788480].view(2, 32, 24640)
+    assert torch.equal(panels[:, :, :1600], s2.view(2, 32, 1600))
+    prefix = down[:, :256].view(2, 4, 64, 32, 160).permute(0, 3, 1, 4, 2)
+    tail = down[:, 256:288].view(2, 32, 32, 160).permute(0, 2, 3, 1)
+    assert torch.equal(panels[:, :, 1600:22080], pack_fp4_e2m1(prefix).flatten(2))
+    assert torch.equal(panels[:, :, 22080:], pack_fp4_e2m1(tail).flatten(2))
+    assert not burst.flatten(1)[:, 788480:].any()
+    for actual, expected in zip((*unpack_routed_nz(record, burst, target=True), *unpack_target_scales(record, burst)),
+                                (w13, w2, s13, s2)):
+        assert torch.equal(actual, expected)
+
+    for bad in (111, 128):
+        s13[0, 0] = bad
+        with pytest.raises(ValueError, match="lossless"):
+            pack_target_w13_scale(s13)
+    with pytest.raises(ValueError, match="scale banks"):
+        pack_routed_nz(w13, w2, target=True)
+    s2[0, 129] = 0
+    with pytest.raises(ValueError, match="pad scales"):
+        pack_routed_nz(w13, w2, target=True, w13_scale=s13, w2_scale=s2)
+    w2[1, -1, -1, -1] = 1
+    with pytest.raises(ValueError, match="FP4 padding"):
+        pack_routed_nz(w13, w2, target=True, w13_scale=s13, w2_scale=s2)
+
+
 def test_engram_projection():
     """Compare both packed scale banks and every TP column boundary with dense projection."""
     generator = torch.Generator().manual_seed(41)
@@ -723,6 +787,45 @@ def test_decode_terminal_publication():
     meta[..., state.STATE_PROPOSAL_START:] = 0
     with pytest.raises(AssertionError):
         verify_decode_state_outputs(outputs, start_pos=start)
+
+
+def test_packed_reuse_query_handoff():
+    """Check the A5 Reuse image from a prebuilt TP8 decode graph with packed weights."""
+    import json
+    import os
+    import re
+    import subprocess
+    from pathlib import Path
+
+    import pytest
+
+    runtime = os.environ.get("DSV41_REUSE_V2_RUNTIME_DIR")
+    if not runtime:
+        pytest.skip("Set DSV41_REUSE_V2_RUNTIME_DIR to the compiled packed MLA graph")
+    rank = Path(runtime) / "next_levels" / "decode_fwd_rank"
+    kernels = json.loads((rank / "binary_manifest.json").read_text())["kernels"]
+
+    def instructions(core):
+        name = f"mega_reuse_layer_tp8_{core}"
+        binary = next(k["binary"]["path"] for k in kernels if k["name"] == name)
+        dump = subprocess.check_output(["llvm-objdump", "-d", rank / binary], text=True)
+        return " ".join(dump.split())
+
+    # QueryReady on FIX must reach MTE1 before the first compressed key extract.
+    cube = instructions("aic")
+    start = cube.index("WAIT_INTRA_BLOCKI.F #10 ")
+    first_key = cube.index("LOAD_L1_TO_L0B_2DV2.b16", start)
+    relay = cube[start:first_key]
+    assert re.findall(r"(SET|WAIT)_FLAGI\.F\.MTE1 #0 ", relay) == ["SET", "WAIT"]
+    assert "WAIT_INTRA_BLOCKI.MTE1 #25 " in relay  # QueryV1 on the second vector lane.
+
+    # A 512-byte latent clear at the rotary base would cover exactly query row zero.
+    vector = instructions("aiv")
+    rotary = 53248
+    latent = rotary + 16 * 128 * 4
+    assert not re.search(rf"SMOVI S\d+, #{rotary} ", vector)
+    assert re.search(rf"SMOVI S\d+, #{latent} ", vector)
+    assert re.search(rf"MOVI X\d+, #{latent + 8 * 32} ", vector)  # Exponents after the payload.
 
 
 def test_window_publish_bytes():

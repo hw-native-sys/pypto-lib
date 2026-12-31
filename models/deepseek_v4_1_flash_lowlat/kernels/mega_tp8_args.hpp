@@ -186,8 +186,22 @@ __aicore__ inline void computed() {
     wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
 }
 
+// Use uncached scalar reads for a single peer stamp or counter. Its
+// producer orders payload before signal. Callers order subsequent DMA
+// after the acquire and own the reset for an equality stamp.
+template <bool Exact>
+__aicore__ inline void wait_peer(__gm__ int32_t* signal, int32_t value) {
+    for (unsigned attempt = 0; ; ++attempt) {
+        const int32_t seen = ld_dev(signal, 0);
+        if (Exact ? seen == value : seen >= value)
+            return;
+        if (attempt == 100000000)
+            trap();
+    }
+}
+
 // 60-AIV one-hop TP8 BF16 mesh all-gather into bank laneRow (4 groups x (7 send + 7 wait + 1 local)).
-template <uint16_t MeshReadyFlag>
+template <uint16_t MeshReadyFlag, bool CachedPeers = false>
 __aicore__ inline void one_hop_mesh_exchange(int v, int rank, int epoch, int64_t win_ctx,
                                              __gm__ bfloat16_t* partial_base, __gm__ bfloat16_t* window,
                                              __gm__ int32_t* signals) {
@@ -213,8 +227,10 @@ __aicore__ inline void one_hop_mesh_exchange(int v, int rank, int epoch, int64_t
             pto::TEXPANDS(stamp, epoch);
             set_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
             const int peer = strip >= rank ? strip + 1 : strip;
-            refresh_peers(win_ctx, rank, peer);
-            dsb(DSB_DDR);
+            if constexpr (!CachedPeers) {
+                refresh_peers(win_ctx, rank, peer);
+                dsb(DSB_DDR);
+            }
             pto::Tile<pto::TileType::Vec, BF, 2, D> stage;
             pto::TASSIGN(stage, 0);
             MeshRow2 src(partial);
@@ -241,8 +257,8 @@ __aicore__ inline void one_hop_mesh_exchange(int v, int rank, int epoch, int64_t
             const int peer = index >= rank ? index + 1 : index;
             const int row = laneRow + peer * 16 + STAMP_ROW + send_start;
             auto flag = reinterpret_cast<__gm__ int32_t*>(window + row * D);
-            MeshSignal ready(flag);
-            pto::comm::TWAIT(ready, epoch, pto::comm::WaitCmp::EQ);
+            wait_peer<true>(flag, epoch);
+            dsb(DSB_DDR);
             st_dev(uint32_t{0}, reinterpret_cast<__gm__ uint32_t*>(flag), 0);
             aiv_signal_after_scalar<MeshReadyFlag, EVENT_ID6>();
         } else {

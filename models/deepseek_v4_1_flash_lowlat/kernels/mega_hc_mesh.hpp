@@ -581,13 +581,8 @@ __aicore__ inline void pull_hc(Args args, int v, int epoch, bool retain, __gm__ 
     const int observer = v;
 #endif
 #if !defined(PAIRED_FFN) && !defined(DSPARK_HC_PRODUCER)
-    // The first layer enters after producer retirement. Later layers consume
-    // their W2 ticket here on the publisher and on MTE2 for all other lanes.
+    // The publisher enters after the previous task has retired W2.
     if (observer == 7) {
-#ifdef PAIRED_REUSE
-        if (args.iteration)
-            mega_sync::aiv_wait<reuse_pair::LayerDone, PIPE_S>();
-#endif
         dsb(DSB_DDR);
         st_dev(generation + 1, ready, 0);
         dsb(DSB_DDR);
@@ -600,10 +595,6 @@ __aicore__ inline void pull_hc(Args args, int v, int epoch, bool retain, __gm__ 
     Vec<BF, Strips, 256> collapsed;
     Vec<BF, 8 * Strips, 256> strips;
     load_vec<float, 4, cols, 5120>(residual, 0, data<float>(args, X_HC_IN) + row * 20480 + col);
-#ifdef PAIRED_REUSE
-    if (args.iteration && observer != 7)
-        mega_sync::aiv_wait<reuse_pair::LayerDone, PIPE_MTE2>();
-#endif
 #ifndef PAIRED_FFN
     load_vec<float, 1, 4>(post, 12288, post_mix + row * 4);
     load_vec<float, 1, 4>(pre, 12352, pre_mix + row * 4);

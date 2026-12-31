@@ -23,6 +23,22 @@ namespace {
 using BF = bfloat16_t;
 using Args = __gm__ int64_t*;
 
+#ifdef MLA_SOURCE_MODE
+using namespace source_bank;
+enum Arg {
+    X_NORM = source_task::Scratch, WORKSPACE = X_NORM,
+    CMP_SLOTS = source_task::Slots, REQ_IDS = source_task::Requests,
+    COMPRESSED = source_task::Compressed, INDEX_CACHE = source_task::Keys,
+    INDEX_CACHE_SCALE = source_task::Scales,
+#if MLA_SOURCE_MODE == 2
+    CMP_COSINE = source_task::Cos, CMP_SINE = source_task::Sin, QUERY_START_LOC = source_task::Starts,
+    POS_IDS = source_task::Positions, STATE_TABLE = source_task::StateTable, STATE_CACHE = source_task::State
+#else
+    CMP_COSINE = source_task::Rope, CMP_SINE = source_task::Rope + 64,
+    QUERY_START_LOC = -1, POS_IDS = -1, STATE_TABLE = -1, STATE_CACHE = -1
+#endif
+};
+#else
 enum Arg {
     X_NORM, CMP_WKV, CMP_WGATE, CMP_NORM, INDEX_WK, INDEX_NORM,
     CMP_COSINE, CMP_SINE, CMP_SLOTS, QUERY_START_LOC, POS_IDS, REQ_IDS,
@@ -30,6 +46,7 @@ enum Arg {
     TOKENS, STATE_BLOCKS, IS_C2A
 };
 static_assert(WORKSPACE == 17 && TOKENS == 18 && STATE_BLOCKS == 19 && IS_C2A == 20);
+#endif
 constexpr int MAX_T = dspark::WIDTH + 1;
 constexpr int STATE_CAP = 8;
 static_assert(MAX_T <= 8);
@@ -49,6 +66,12 @@ constexpr int WORKSPACE_BYTES = IDX_SCALES + 8 * 64 + 512;
 static_assert(IDX_SCALES == 86016 && WORKSPACE_BYTES == 87040);
 
 template <class T> __aicore__ inline __gm__ T* data(Args args, Arg arg) {
+#if defined(MLA_SOURCE_MODE) && MLA_SOURCE_MODE == 1
+    if (arg == CMP_SINE) {
+        auto cs = source_task::tensor(args, source_task::Rope);
+        return reinterpret_cast<__gm__ T*>(cs->buffer.addr) + cs->start_offset + args[source_task::SineRow] * 32;
+    }
+#endif
     auto tensor = reinterpret_cast<__gm__ Tensor*>(args[arg]);
     return reinterpret_cast<__gm__ T*>(tensor->buffer.addr) + tensor->start_offset;
 }
@@ -56,6 +79,9 @@ template <class T> __aicore__ inline __gm__ T* data(Args args, Arg arg) {
 template <class T> __aicore__ inline __gm__ T* ws(Args args, Field field) {
     auto base = reinterpret_cast<uint64_t>(data<uint8_t>(args, WORKSPACE));
     auto alignedBase = (base + 511) & ~uint64_t(511);
+#ifdef MLA_SOURCE_MODE
+    alignedBase += source_task::CompressOffset;
+#endif
     return reinterpret_cast<__gm__ T*>(alignedBase + field);
 }
 
@@ -73,14 +99,19 @@ using ND = GlobalTensor<T, Shape<1, 1, 1, R, C>, pto::Stride<R * Pitch, R * Pitc
 template <class T, int R, int C> using Vec = Tile<TileType::Vec, T, R, C>;
 
 // Single-generation FFTS and intra-cluster ticket map (zero reuse, zero SYNCALL).
+#ifdef MLA_SOURCE_MODE
+constexpr uint16_t SRC_AIC_CMP_DONE = 4, SRC_AIC_IDXK_DONE = 5;
+constexpr uint16_t SRC_AIV_POOL_DONE = 6, SRC_AIV_LATENT_DONE = 7;
+#else
 constexpr uint16_t SRC_AIC_CMP_DONE = 0;
 constexpr uint16_t SRC_AIC_IDXK_DONE = 1;
 constexpr uint16_t SRC_AIV_POOL_DONE = 0;
 constexpr uint16_t SRC_AIV_LATENT_DONE = 1;
 constexpr uint16_t SRC_AIV_IDX_SCALES_DONE = 2;
 
+#endif
 constexpr int SRC_LOCAL_CMP_READY = 2;    // C -> V0 (all 32)
-constexpr int SRC_LOCAL_LATENT_READY = 3; // V0 -> C (0..3)
+constexpr int SRC_LOCAL_LATENT_READY = 3; // V0 -> C (0..3 project, 4..31 load queries)
 constexpr int SRC_LOCAL_IDXK_READY = 4;   // C -> V0 (all 32)
 
 #if defined(__DAV_CUBE__)
@@ -553,6 +584,11 @@ __aicore__ inline void c2a_publish_token(Args args, int token, int active, int s
     valid_out = valid;
     state_row_out = valid ? block * STATE_CAP + (pos % STATE_CAP) : -1;
 
+#ifdef MLA_SOURCE_MODE
+    // Each token owner consumes the compressor FIX quorum, including even
+    // positions. Metadata loads above overlap the end of the projection.
+    wait_intra_block(PIPE_MTE2, SRC_LOCAL_CMP_READY);
+#endif
     if (valid && (pos & 1) == 1) {
         Vec<float, 1, 512> ck, cs, pk, ps, scratch;
         Vec<BF, 1, 512> gamma, latent, work;
@@ -610,6 +646,9 @@ __aicore__ inline void c1a_publish_token(Args args, int token, int active, bool 
     Vec<float, 1, 32> cosv, sinv;
     Vec<uint8_t, 1, 256> payload;
     Vec<BF, 1, 64> factors;
+#ifdef MLA_SOURCE_MODE
+    wait_intra_block(PIPE_MTE2, SRC_LOCAL_CMP_READY);
+#endif
     load_vec<BF, 1, 512>(src, 1024, cmp_ptr<BF, PROLOG_CMP_KV_OFFSET, CMP_KV>(args, precomputed) + token * 512);
     load_vec<BF, 1, 512>(gamma, 2048, data<BF>(args, CMP_NORM));
     load_vec<float, 1, 32>(cosv, 3072, data<float>(args, CMP_COSINE) + token * 32);
@@ -658,9 +697,18 @@ __aicore__ inline void publish_one_index_key(Args args, int token, int active) {
     set_ctrl(sbitset0(get_ctrl(), 60));
     computed();
     store_vec<uint8_t, 1, 64>(data<uint8_t>(args, INDEX_CACHE) + slot * 64, payload);
+#ifdef MLA_SOURCE_MODE
+    // unique_slot assigns the last writer for each physical row. The
+    // scale is one aligned word, so disjoint rows never need a shared
+    // 32-byte store or a serial read-modify-write on worker zero.
+    auto scales = reinterpret_cast<__gm__ uint32_t*>(data<uint8_t>(args, INDEX_CACHE_SCALE));
+    st_dev(scale_w.GetValue(0), scales + slot, 0);
+#else
     store_vec<uint32_t, 1, 8>(ws<uint32_t>(args, IDX_SCALES) + token * 16, scale_w);
+#endif
 }
 
+#ifndef MLA_SOURCE_MODE
 __aicore__ inline void commit_index_key_scales(Args args, int active) {
     Vec<int64_t, 1, 8> slots_t;
     Vec<uint32_t, 8, 16> scales_t;
@@ -678,6 +726,8 @@ __aicore__ inline void commit_index_key_scales(Args args, int active) {
                                  (__ubuf__ uint8_t*)(256 + token * 64), 0, 1, 4, 0, 0, 0);
     }
 }
+
+#endif
 
 __aicore__ inline void source_vector(Args args, int worker, int active, int state_blocks, bool is_c2a,
                                      bool precomputed) {
@@ -713,7 +763,13 @@ __aicore__ inline void source_vector(Args args, int worker, int active, int stat
         store_vec<float, 1, 512>(data<float>(args, STATE_CACHE) + state_row * 1024 + 512, sc);
     }
     mega_sync::aiv_signal<SRC_AIV_LATENT_DONE>();
+#ifdef MLA_SOURCE_MODE
+    // This quorum also covers all eight index queries. Non-projection
+    // clusters can load them while clusters 0..3 project the new keys.
+    mega_sync::aiv_forward_to_aic<SRC_AIV_LATENT_DONE, SRC_LOCAL_LATENT_READY>(lane == 0);
+#else
     mega_sync::aiv_forward_to_aic<SRC_AIV_LATENT_DONE, SRC_LOCAL_LATENT_READY>(lane == 0 && worker < 4);
+#endif
 
     if (lane == 0) {
         wait_intra_block(PIPE_MTE2, SRC_LOCAL_IDXK_READY);
@@ -723,6 +779,7 @@ __aicore__ inline void source_vector(Args args, int worker, int active, int stat
             publish_one_index_key(args, worker, active);
         }
     }
+#ifndef MLA_SOURCE_MODE
     mega_sync::aiv_signal<SRC_AIV_IDX_SCALES_DONE>();
     if (lane == 0 && worker == 0 && active > 0) {
         mega_sync::aiv_wait<SRC_AIV_IDX_SCALES_DONE, PIPE_MTE2>();
@@ -732,10 +789,12 @@ __aicore__ inline void source_vector(Args args, int worker, int active, int stat
     } else {
         mega_sync::aiv_wait<SRC_AIV_IDX_SCALES_DONE, PIPE_MTE3>();
     }
+#endif
 }
 #endif
 } // namespace
 
+#ifndef MLA_SOURCE_MODE
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     set_atomic_none();
     const int worker = get_block_idx(args);
@@ -759,3 +818,4 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
 #endif
     pipe_barrier(PIPE_ALL);
 }
+#endif

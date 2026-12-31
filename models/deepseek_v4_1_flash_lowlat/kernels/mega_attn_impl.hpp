@@ -48,8 +48,6 @@ template <class T> __aicore__ inline __gm__ T* data(Args args, Arg arg) {
 #ifdef PAIRED_REUSE
     if (arg <= SWB && args.bank)
         ptr += static_cast<uint64_t>(tensor->shapes[0] / 40) * tensor->strides[0] * args.bank;
-    if (arg == WINDOW)
-        ptr += static_cast<uint64_t>(tensor->shapes[0] / args.count) * tensor->strides[0] * args.iteration;
 #elif defined(GROUP_DRAFT_ATTN)
     if (arg >= NORM_WEIGHT && arg <= SWB)
         ptr += static_cast<uint64_t>(tensor->strides[0]) * args.bank;
@@ -585,7 +583,7 @@ __aicore__ inline void project(Mat<16, FullK>& x, ScaleA<FullK>& sx, Mat<FullK, 
 #endif
 
 #ifndef MEGA_PROLOG_ONLY
-namespace attn_v2 {
+namespace split_attention {
 using BF = bfloat16_t;
 constexpr int CUBE_HEADS = 16;
 constexpr int LOCAL_H = 8;
@@ -595,6 +593,7 @@ constexpr int KEY_HALF = 64;
 constexpr int VEC_KEYS = 32;
 constexpr int QK_WIDTH = 128;
 constexpr int QK_CHUNKS = DIM / QK_WIDTH;
+constexpr int QK_HALF_CHUNKS = DIM / KEY_HALF;
 constexpr int PV_CHUNK_N = 128;
 constexpr int PV_CHUNKS = DIM / PV_CHUNK_N;
 constexpr int AIV_BANK = 16;
@@ -619,7 +618,7 @@ static_assert(SA_WIN_KV_LO + 65536 <= SA_Q_BASE);
 static_assert(SA_WIN_P_L1 + 16 * 128 * 2 <= SA_KV_LO);
 static_assert(SA_WIN_KV_HI + 65536 <= 512 * 1024);
 
-// Fine-grained FFTS & local ticket map (aligned with reuse_v2, disjoint from MoE & OAPipe flags 0, 1).
+// Fine-grained FFTS & local ticket map (aligned with packed_reuse, disjoint from MoE & OAPipe flags 0, 1).
 enum VEvent : uint16_t { V_JOINT_STATS = 12 };
 enum CEvent : uint16_t {
     C_ALL_PARTS = 3,
@@ -681,33 +680,41 @@ __aicore__ inline void load_group(__gm__ F8* x, __gm__ E8* scales) {
     set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(Half));
 }
 
-using QKLeft16 = gather::Left<CUBE_HEADS, QK_WIDTH>;
-using QKRight128 = gather::Right<QK_WIDTH, TILE_KEYS>;
-using QKAcc16 = gather::Acc<CUBE_HEADS, TILE_KEYS>;
 using Score16 = Vec<float, CUBE_HEADS, TILE_KEYS>;
+using QKLeftHalf = gather::Left<CUBE_HEADS, KEY_HALF>;
+using QKRightHalf = gather::Right<KEY_HALF, KEY_HALF>;
+using QKAccHalf = gather::Acc<CUBE_HEADS, KEY_HALF>;
+constexpr int QK_STAGE_BYTES = KEY_HALF * KEY_HALF * sizeof(BF);
+constexpr int QK_STAGE_COUNT = 4;
 
+// The 64-key half is the complete L0B cartridge for one QK K-fragment.
 template <typename DstTile, typename SrcTile>
-__tf__ PTO_INTERNAL void extract_qk128_right_half(DstTile& dst, SrcTile& src, int half, int chunk) {
-    auto* out = (__cb__ BF*)__cce_get_tile_ptr(dst.data()) + half * 1024;
+__tf__ PTO_INTERNAL void extract_qk_right64(DstTile& dst, SrcTile& src, int chunk) {
+    auto* out = (__cb__ BF*)__cce_get_tile_ptr(dst.data());
     auto* in = (__cbuf__ BF*)__cce_get_tile_ptr(src.data());
-    pto_load_cbuf_to_cb<false>(out, in, 0, chunk * 8, 4, 8, 4, 8);
+    pto_load_cbuf_to_cb<false>(out, in, 0, chunk * 4, 4, 4, 4, 4);
 }
 
 template <bool ToVec1>
-__tf__ __aicore__ inline void store_qk16(Score16::TileDType __out__ dst, QKAcc16::TileDType __in__ src) {
-    SetLoop3Para();
-    auto output = (__ubuf__ float*)__cce_get_tile_ptr(dst);
-    auto input = (__cc__ float*)__cce_get_tile_ptr(src);
+__aicore__ inline void store_qk_half(Score16& dst, QKAccHalf& src, uint16_t col) {
     constexpr auto mode = ToVec1 ? AccToVecMode::SingleModeVec1 : AccToVecMode::SingleModeVec0;
-    constexpr uint8_t dual = GetDualDstCtl<Score16, QKAcc16, mode, QuantMode_t::NoQuant>();
-    constexpr uint32_t stride = GetTmovAccDstStride<Score16, QKAcc16>();
-    pto_copy_matrix_cc_to_ub(
-        output, input, 0, TILE_KEYS, CUBE_HEADS, stride, CUBE_HEADS, dual, ToVec1, 0, 3,
-        QuantMode_t::NoQuant, 0, false, true, 0, 0, false, false, 0, false, false, false, false, false, false);
+    TINSERT<Score16, QKAccHalf, mode>(dst, src, 0, col);
 }
 
-// Split-admit query helper (pure-asc-k7 c0e62b8): allows Q[0..384) to start QK chunks 0..2
-// overlapped with V0's rotary tail Q[384..512) on a separate release.
+__aicore__ inline void preload_wob_lo(Args args, int block) {
+    if (oa_owner(block)) {
+        Mat<1024, 160> w;
+        ScaleB<1024, 160> sw;
+        TASSIGN(w, WOB_BASE_LO);
+        TASSIGN(sw, SWB_BASE_LO);
+        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
+        load_panel<1024, 160, 5120>(w, sw, data<F8>(args, WOB), data<E8>(args, SWB), block);
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+    }
+}
+
+// Split-admit query helper for the two MTE2 query releases.
 template <int Offset, int Width, int Event>
 __aicore__ inline void admit_query(__gm__ BF* q, int base) {
     static_assert(Offset + Width <= DIM && Offset % QK_WIDTH == 0);
@@ -720,83 +727,75 @@ __aicore__ inline void admit_query(__gm__ BF* q, int base) {
     set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(Event));
 }
 
-template <int Offset, int Width, int Event>
-__aicore__ inline void extract_query(int q_l1_base) {
-    constexpr int byte_off = Offset * CUBE_HEADS * (int)sizeof(BF);
-    gather::Mat<CUBE_HEADS, Width> q_l1;
-    gather::Left<CUBE_HEADS, Width> resident;
-    TASSIGN(q_l1, q_l1_base + byte_off);
-    TASSIGN(resident, QUERY_L0A + byte_off);
-    wait_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(Event));
-    TEXTRACT(resident, q_l1, 0, 0);
-}
-
 __aicore__ inline void load_q16(Args args, int token, int base) {
     auto* q = data<BF>(args, QUERY) + token * gather::row_stride(args, QUERY);
     admit_query<0, DIM, 0>(q, base);
 }
 
-// Resident-Q 4-chunk QK (CUBE_HEADS=16, QK_WIDTH=128).
-// First call (!Resident) extracts Q into L0A QUERY_L0A and pre-extracts K chunks 0 & 1 ahead of Q MTE2.
-// SplitQ=true extracts Q[0..384) on EVENT_ID0 at chunk 0 and Q[384..512) on EVENT_ID1 at chunk 3.
-template <bool Resident, bool ToVec1, int KvLo, int KvHi, int AccBase, int ScoreUb, int ScoreFlag, bool SplitQ = false>
+// Four L0B stages and two exact 64-key accumulators implement the QK ring.
+template <bool Resident, bool ToVec1, int KvLo, int KvHi, int AccBase, int ScoreUb, int ScoreFlag,
+          bool SplitQ = false, bool PrimeRing = false>
 __aicore__ inline void compute_qk16(int q_l1_base) {
     set_ctrl(sbitset0(get_ctrl(), 51));
     gather::KVTranspose lo, hi;
     TASSIGN(lo, KvLo);
     TASSIGN(hi, KvHi);
-    QKAcc16 acc;
-    TASSIGN(acc, AccBase);
-    if constexpr (!Resident) {
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            QKRight128 b;
-            TASSIGN(b, i * RIGHT_BANK_BYTES);
-            extract_qk128_right_half(b, lo, 0, i);
-            extract_qk128_right_half(b, hi, 1, i);
-        }
-    }
-#pragma unroll
-    for (int chunk = 0; chunk < QK_CHUNKS; ++chunk) {
-        const auto slot = static_cast<event_t>(4 + 2 * (chunk & 1));
-        QKLeft16 a;
-        QKRight128 b;
-        TASSIGN(a, QUERY_L0A + chunk * CUBE_HEADS * QK_WIDTH * sizeof(BF));
-        TASSIGN(b, (chunk & 1) * RIGHT_BANK_BYTES);
-        if (Resident || chunk >= 2) {
-            wait_flag(PIPE_M, PIPE_MTE1, slot);
-            extract_qk128_right_half(b, lo, 0, chunk);
-            extract_qk128_right_half(b, hi, 1, chunk);
-        }
-        if constexpr (!Resident) {
-            if constexpr (SplitQ) {
-                if (chunk == 0)
-                    extract_query<0, 384, 0>(q_l1_base);
-                else if (chunk == 3)
-                    extract_query<384, 128, 1>(q_l1_base);
-            } else if (chunk == 0) {
-                extract_query<0, DIM, 0>(q_l1_base);
-            }
-        }
-        set_flag(PIPE_MTE1, PIPE_M, slot);
-        wait_flag(PIPE_MTE1, PIPE_M, slot);
-        if (chunk == 0)
-            TMATMUL<AccPhase::Partial>(acc, a, b);
-        else if (chunk + 1 == QK_CHUNKS)
-            TMATMUL_ACC<AccPhase::Final>(acc, a, b);
-        else
-            TMATMUL_ACC<AccPhase::Partial>(acc, a, b);
-        set_flag(PIPE_M, PIPE_MTE1, slot);
-    }
+    QKAccHalf acc_lo, acc_hi;
+    TASSIGN(acc_lo, AccBase);
+    TASSIGN(acc_hi, AccBase + CUBE_HEADS * KEY_HALF * sizeof(float));
     Score16 score;
     TASSIGN(score, ScoreUb);
-    store_qk16<ToVec1>(score.data(), acc.data());
+    QKLeftHalf a[QK_HALF_CHUNKS];
+    QKRightHalf b[QK_STAGE_COUNT];
+    for (int chunk = 0; chunk < QK_HALF_CHUNKS; ++chunk)
+        TASSIGN(a[chunk], QUERY_L0A + chunk * CUBE_HEADS * KEY_HALF * sizeof(BF));
+    for (int stage = 0; stage < QK_STAGE_COUNT; ++stage)
+        TASSIGN(b[stage], stage * QK_STAGE_BYTES);
+    if constexpr (PrimeRing) {
+        for (int stage = 0; stage < QK_STAGE_COUNT; ++stage)
+            set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(4 + stage));
+    }
+    if constexpr (!Resident) {
+        gather::Mat<CUBE_HEADS, DIM> q_l1;
+        TASSIGN(q_l1, q_l1_base);
+        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+        if constexpr (SplitQ) {
+            for (int chunk = 0; chunk < 6; ++chunk)
+                TEXTRACT(a[chunk], q_l1, 0, chunk * KEY_HALF);
+            wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
+            for (int chunk = 6; chunk < QK_HALF_CHUNKS; ++chunk)
+                TEXTRACT(a[chunk], q_l1, 0, chunk * KEY_HALF);
+        } else {
+            for (int chunk = 0; chunk < QK_HALF_CHUNKS; ++chunk)
+                TEXTRACT(a[chunk], q_l1, 0, chunk * KEY_HALF);
+        }
+    }
+    for (int phase = 0; phase < 2; ++phase) {
+        QKAccHalf& acc = phase == 0 ? acc_lo : acc_hi;
+        auto& kv = phase == 0 ? lo : hi;
+        for (int chunk = 0; chunk < QK_HALF_CHUNKS; ++chunk) {
+            const int stage = chunk & (QK_STAGE_COUNT - 1);
+            const auto slot = static_cast<event_t>(4 + stage);
+            wait_flag(PIPE_M, PIPE_MTE1, slot);
+            extract_qk_right64(b[stage], kv, chunk);
+            set_flag(PIPE_MTE1, PIPE_M, slot);
+            wait_flag(PIPE_MTE1, PIPE_M, slot);
+            if (chunk == 0)
+                TMATMUL(acc, a[chunk], b[stage]);
+            else
+                TMATMUL_ACC(acc, a[chunk], b[stage]);
+            set_flag(PIPE_M, PIPE_MTE1, slot);
+        }
+        set_flag(PIPE_M, PIPE_FIX, static_cast<event_t>(phase));
+        wait_flag(PIPE_M, PIPE_FIX, static_cast<event_t>(phase));
+        store_qk_half<ToVec1>(score, acc, static_cast<uint16_t>(phase * KEY_HALF));
+    }
     set_intra_block(PIPE_FIX, ToVec1 ? (ScoreFlag + AIV_BANK) : ScoreFlag);
 }
 
-// 4-MMAD double-buffered PV for CUBE_HEADS=16, TILE_KEYS=128, DIM=512 (direct Fixpipe TSTORE).
-template <int PBase, int KvLo, int KvHi, int AccBase, int PFlag, bool FromVec1>
-__aicore__ inline void compute_pv16(__gm__ float* target) {
+// Two PV banks consume the same four-stage QK ring after score publication.
+template <int PBase, int KvLo, int KvHi, int AccBase, int PFlag, bool FromVec1, bool PreloadOb = false>
+__aicore__ inline void compute_pv16(__gm__ float* target, Args args, int block) {
     set_ctrl(sbitset1(get_ctrl(), 51));
     gather::Mat<CUBE_HEADS, TILE_KEYS> p_l1;
     gather::KVTile kv_lo, kv_hi;
@@ -805,10 +804,8 @@ __aicore__ inline void compute_pv16(__gm__ float* target) {
     TASSIGN(kv_hi, KvHi);
     gather::Left<CUBE_HEADS, TILE_KEYS> p;
     TASSIGN(p, FromVec1 ? 4096 : 0);
-    // Pre-extract first 2 N=128 V chunks into L0B banks 0 & 1 while P softmax completes.
-#pragma unroll
     for (int i = 0; i < 2; ++i) {
-        const auto slot = static_cast<event_t>(4 + 2 * i);
+        const auto slot = static_cast<event_t>(4 + i);
         gather::Right<KEY_HALF, PV_CHUNK_N> v_lo, v_hi;
         TASSIGN(v_lo, i * RIGHT_BANK_BYTES);
         TASSIGN(v_hi, i * RIGHT_BANK_BYTES + 16384);
@@ -820,10 +817,9 @@ __aicore__ inline void compute_pv16(__gm__ float* target) {
     TEXTRACT(p, p_l1, 0, 0);
     set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
     wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
-#pragma unroll
     for (int chunk = 0; chunk < PV_CHUNKS; ++chunk) {
         const int bank = chunk & 1;
-        const auto slot = static_cast<event_t>(4 + 2 * bank);
+        const auto slot = static_cast<event_t>(4 + bank);
         if (chunk >= 2) {
             gather::Right<KEY_HALF, PV_CHUNK_N> v_lo, v_hi;
             TASSIGN(v_lo, bank * RIGHT_BANK_BYTES);
@@ -832,6 +828,9 @@ __aicore__ inline void compute_pv16(__gm__ float* target) {
             TEXTRACT(v_lo, kv_lo, 0, chunk * PV_CHUNK_N);
             TEXTRACT(v_hi, kv_hi, 0, chunk * PV_CHUNK_N);
             set_flag(PIPE_MTE1, PIPE_M, slot);
+            if constexpr (PreloadOb)
+                if (chunk + 1 == PV_CHUNKS)
+                    preload_wob_lo(args, get_block_idx(args));
             wait_flag(PIPE_MTE1, PIPE_M, slot);
         }
         gather::Right<TILE_KEYS, PV_CHUNK_N> v;
@@ -854,7 +853,8 @@ __aicore__ inline void compute_pv16(__gm__ float* target) {
 template <uint16_t CAllParts, uint16_t CMergeLo, uint16_t CMergeHi, uint16_t CLatentLo, uint16_t CLatentHi,
           int LPartsReady, int LMergeReady, int LLatentReady, class OaScaleTag>
 __attribute__((always_inline)) __aicore__ inline void run_oa_ob_cube(Args args, int block, uint64_t saved_ctrl,
-                                                                     OaScaleTag oa_scale_tag, __gm__ BF* output) {
+                                                                     OaScaleTag oa_scale_tag, __gm__ BF* output,
+                                                                     bool wob_preloaded = false) {
     const bool oa = oa_owner(block);
     Mat<4096, 64> wa;
     ScaleB<4096, 64> sa;
@@ -867,7 +867,7 @@ __attribute__((always_inline)) __aicore__ inline void run_oa_ob_cube(Args args, 
     // Retire own PV Fixpipe L0C [0..64 KiB) read BEFORE CAllParts, and start OA's cold-HBM WOB_BASE_LO
     // DMA immediately (overlapped with win_owner's 2nd QK/PV, stage_rhs_nz<4096>, Merge, and O-A!).
     set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
-    if (oa) {
+    if (oa && !wob_preloaded) {
         load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), block);
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
     }
@@ -979,26 +979,29 @@ __aicore__ inline void standalone_cube(Args args, int block, PartsTag parts_tag,
     static_assert(8 * 5 * 4096 + 8 * 5 * 16 <= 8 * 5 * PART_STRIDE);
     if (FullBatch || live_tok) {
         mega_sync::aic_wait_both<L_KV_STAGED, PIPE_MTE1>();
-        compute_qk16<false, false, SA_KV_LO, SA_KV_HI, QK_ACC_BASE, gather::SCORE_UB, L_SCORE_READY>(SA_Q_BASE);
+        compute_qk16<false, false, SA_KV_LO, SA_KV_HI, QK_ACC_BASE, gather::SCORE_UB, L_SCORE_READY, false, true>(SA_Q_BASE);
         if (has_win) {
             mega_sync::aic_wait_both<L_WIN_KV_STAGED, PIPE_MTE1>();
-            compute_qk16<true, true, SA_WIN_KV_LO, SA_WIN_KV_HI, WIN_QK_ACC_BASE, gather::SCORE_UB, L_WIN_SCORE_READY>(
+            compute_qk16<true, true, SA_WIN_KV_LO, SA_WIN_KV_HI, WIN_QK_ACC_BASE, gather::SCORE_UB, L_WIN_SCORE_READY, false, false>(
                 SA_Q_BASE);
         }
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID6);
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
         auto* parts = data<float>(args, parts_tag);
-        compute_pv16<SA_P_L1, SA_KV_LO, SA_KV_HI, 0, L_P_READY, false>(parts + (tok * 5 + 1 + cidx) * split_stride);
+        compute_pv16<SA_P_L1, SA_KV_LO, SA_KV_HI, 0, L_P_READY, false, true>(
+            parts + (tok * 5 + 1 + cidx) * split_stride, args, block);
         if (has_win)
             compute_pv16<SA_WIN_P_L1, SA_WIN_KV_LO, SA_WIN_KV_HI, 32768, L_WIN_P_READY, true>(
-                parts + (tok * 5) * split_stride);
+                parts + (tok * 5) * split_stride, args, block);
         wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID4);
-        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID6);
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID5);
         set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
         wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
     }
 
     run_oa_ob_cube<C_ALL_PARTS, C_MERGE_LO, C_MERGE_HI, C_LATENT_LO, C_LATENT_HI,
                    L_PARTS_READY, L_MERGE_READY, L_LATENT_READY>(
-        args, block, saved_ctrl, partial_tag, output);
+        args, block, saved_ctrl, partial_tag, output, FullBatch || live_tok);
 }
 #endif
 
@@ -1548,7 +1551,7 @@ __aicore__ inline void standalone_vector(Args args, int block, PartsTag parts_ta
     set_ctrl_safe(saved_ctrl);
 }
 #endif
-} // namespace attn_v2
+} // namespace split_attention
 #endif
 
 #if defined(__DAV_VEC__) && !defined(MEGA_PROLOG_ONLY)
