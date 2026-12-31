@@ -19,6 +19,6 @@ vllm_kernel_site="$(python -c 'import sysconfig; p=sysconfig.get_paths(); print(
 if [[ "$vllm_kernel_scripts" == */deepseek-v4-1-flash-dspark-vllm-kernel ]]; then
     vllm_kernel_scripts+=":$vllm_kernel_lib/.github/scripts/deepseek-v4-flash-dspark-vllm-kernel"
 fi
-export PYTHONPATH="$vllm_kernel_scripts:$vllm_kernel_lib:$vllm_kernel_lib/models/$2:$vllm_kernel_site${PYTHONPATH:+:$PYTHONPATH}${ASCEND_HOME_PATH:+:$ASCEND_HOME_PATH/python/site-packages}"
+export PYTHONPATH="$vllm_kernel_scripts:$vllm_kernel_lib:$vllm_kernel_lib/models/$2:$vllm_kernel_lib/.github/scripts/vllm_common:$vllm_kernel_site${PYTHONPATH:+:$PYTHONPATH}${ASCEND_HOME_PATH:+:$ASCEND_HOME_PATH/python/site-packages}"
 export TORCH_DEVICE_BACKEND_AUTOLOAD=0
 unset vllm_kernel_scripts vllm_kernel_lib vllm_kernel_site

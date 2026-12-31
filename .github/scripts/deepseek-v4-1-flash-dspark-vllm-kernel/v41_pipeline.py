@@ -7,15 +7,16 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Record before prefill and retire one bounded DSpark result on its own CPU group."""
+"""Adapt V4.1 accepted-token payloads to the shared NPU result pipeline."""
 
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 
 import torch
 import torch.distributed as dist
 from dspark_kernel import rank_local_stage
 from v41_rank import DecodeRank
 from v41_state import ROWS
+from vllm_async_results import AsyncResults, pre_record, result_group
 
 
 class PreRecordedRank(DecodeRank):
@@ -24,96 +25,63 @@ class PreRecordedRank(DecodeRank):
     def __init__(self, group, worker):
         super().__init__(group, worker)
         try:
-            with rank_local_stage(group, "verify V4.1 recording"):
-                if not self.capture:
-                    raise ValueError("Pre-recording requires capture mode")
-                self.verify()
-            self.record()
+            pre_record(self.capture, self.verify, self.record, rank_local_stage(group, "verify V4.1 recording"))
         except BaseException:
             self.close()
             raise
 
 
 class AsyncRank(PreRecordedRank):
-    """One outstanding result, two alternating destinations, one stream per rank."""
-
-    pending = None
-    executor = None
+    delivery = None
     results = None
 
     def __init__(self, group, worker):
         super().__init__(group, worker)
         try:
-            self.index = 0
-            # Scheduling a dummy batch may issue a broadcast on the DP group
-            # while the result thread still needs to deliver the previous IDs.
-            self.results = dist.new_group(ranks=dist.get_process_group_ranks(group), backend="gloo")
+            self.results = result_group(group)
             with rank_local_stage(group, "initialize V4.1 result thread"):
-                self.slots = [
-                    torch.empty(ROWS + 1, dtype=torch.int32, device="cpu", pin_memory=self.rank == 0)
-                    for _ in range(2)
-                ]
-                self.events = [torch.npu.Event() for _ in self.slots]
-                self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v41-result")
-                self.executor.submit(self._bind).result()
+                self.delivery = AsyncResults(self.device, self.results, rank_local_stage, self._slot)
         except BaseException:
             self.close()
             raise
 
-    def _bind(self):
-        torch.npu.set_device(self.device)
-        if torch.npu.current_device() != self.device.index:
-            raise RuntimeError("Failed to bind the V4.1 result thread")
+    def _slot(self):
+        return torch.empty(ROWS + 1, dtype=torch.int32, device="cpu", pin_memory=self.rank == 0)
 
-    def _complete(self, event, slot, generation):
-        with torch.inference_mode(False):
-            with rank_local_stage(self.results, "wait for V4.1 decode"):
-                if torch.npu.current_device() != self.device.index:
-                    raise RuntimeError("Wrong device on V4.1 result thread")
-                event.synchronize()
-                if generation != self.request.generation or not self.request.active:
-                    raise RuntimeError("Stale V4.1 decode result")
-            # receive copies the IDs out of the staging slot before publishing.
-            return tuple(self.receive(self.results, slot, generation))
-
-    def _settle(self):
-        if self.pending is not None:
-            self.pending.result()
-            self.pending = None
+    def _copy(self, slot):
+        if self.rank == 0:
+            values = self.request.values
+            slot[:1].copy_(values["accepted_counts"][:1], non_blocking=True)
+            slot[1:].copy_(values["accepted_ids"][0, :ROWS], non_blocking=True)
 
     def step(self):
-        # Preparing the *other* slot may overlap delivery. Reusing device
-        # output buffers or deciding whether to replay must wait for delivery.
-        index = self.index % len(self.slots)
-        slot, event = self.slots[index], self.events[index]
-        self._settle()
+        self.delivery.drain()
         if self.delivered >= self.limit:
             done = Future()
             done.set_result(())
             return done
 
         self.launch()
-        with rank_local_stage(self.group, "enqueue V4.1 result copy"), torch.inference_mode():
-            if self.rank == 0:
-                values = self.request.values
-                slot[:1].copy_(values["accepted_counts"][:1], non_blocking=True)
-                slot[1:].copy_(values["accepted_ids"][0, :ROWS], non_blocking=True)
-            event.record(torch.npu.current_stream())
-        self.pending = self.executor.submit(self._complete, event, slot, self.request.generation)
-        self.index += 1
-        return self.pending
+        generation = self.request.generation
+
+        def validate():
+            if generation != self.request.generation or not self.request.active:
+                raise RuntimeError("Stale V4.1 decode result")
+
+        def deliver(group, slot):
+            return tuple(self.receive(group, slot, generation))
+
+        return self.delivery.submit(self._copy, validate, deliver)
 
     def finish(self):
-        self._settle()
+        self.delivery.drain()
         return super().finish()
 
     def close(self):
         try:
-            self._settle()
+            if self.delivery is not None:
+                self.delivery.close()
         finally:
-            if self.executor is not None:
-                self.executor.shutdown(wait=True)
-                self.executor = None
             try:
                 if self.results is not None:
                     dist.destroy_process_group(self.results)

@@ -44,10 +44,9 @@ def _rank(rank, group, results):
     bridge.rank, bridge.leader = rank, 0
     bridge.group, bridge.results = group, results
     bridge.device = SimpleNamespace(index=rank)
-    bridge.index = 0
-    bridge.executor = ThreadPoolExecutor(max_workers=1)
-    bridge.events = [_Event(), _Event()]
-    bridge.slots = [torch.empty(5, dtype=torch.int32) for _ in range(2)]
+    bridge.delivery = pipeline.AsyncResults(
+        bridge.device, results, pipeline.rank_local_stage, lambda: torch.empty(5, dtype=torch.int32),
+    )
     bridge.accepted, bridge.delivered, bridge.limit = [], 1, 7
     bridge.delivered_ids = []
     bridge.launch = lambda: None
@@ -72,25 +71,25 @@ def _rank(rank, group, results):
 def local_rank(monkeypatch):
     monkeypatch.setattr(pipeline, "rank_local_stage", lambda *args: nullcontext())
     monkeypatch.setattr(dist, "broadcast", lambda *args, **kwargs: None)
-    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_device=lambda: 0, current_stream=lambda: 0),
-                        raising=False)
+    npu = _fake_npu(0)
+    monkeypatch.setattr(torch, "npu", npu, raising=False)
     bridge = _rank(0, None, None)
     try:
         yield bridge
     finally:
-        for event in bridge.events:
+        for event in bridge.delivery.events:
             event.ready.set()
-        if bridge.executor is not None:
-            bridge.executor.shutdown(wait=True)
+        if bridge.delivery.executor is not None:
+            bridge.delivery.executor.shutdown(wait=True)
 
 
 def test_one_outstanding_step_and_clipped_tail(local_rank):
     rank = local_rank
     rank.limit = 5
     launched = []
-    rank.launch = lambda: launched.append(rank.index)
+    rank.launch = lambda: launched.append(rank.delivery.index)
     first = rank.step()
-    assert rank.events[0].waiting.wait(timeout=10)
+    assert rank.delivery.events[0].waiting.wait(timeout=10)
     assert not first.done() and rank.delivered == 1
     rank.request.values["accepted_ids"].fill_(10)
     with ThreadPoolExecutor(max_workers=1) as scheduler:
@@ -98,11 +97,11 @@ def test_one_outstanding_step_and_clipped_tail(local_rank):
         try:
             assert not second_submit.done() and launched == [0]
         finally:
-            rank.events[0].ready.set()
+            rank.delivery.events[0].ready.set()
         second = second_submit.result(timeout=10)
     assert first.result() == (1, 2, 3)
-    assert rank.events[1].waiting.wait(timeout=10)
-    rank.events[1].ready.set()
+    assert rank.delivery.events[1].waiting.wait(timeout=10)
+    rank.delivery.events[1].ready.set()
     assert second.result(timeout=10) == (10,)
     assert rank.step().result() == ()
     assert launched == [0, 1]
@@ -115,17 +114,17 @@ def test_one_outstanding_step_and_clipped_tail(local_rank):
 def test_finish_drains_before_reusing_slot(local_rank):
     rank = local_rank
     future = rank.step()
-    assert rank.events[0].waiting.wait(timeout=10)
+    assert rank.delivery.events[0].waiting.wait(timeout=10)
     with ThreadPoolExecutor(max_workers=1) as caller:
         retirement = caller.submit(rank.finish)
         try:
             assert rank.request.active and not retirement.done()
         finally:
-            rank.events[0].ready.set()
+            rank.delivery.events[0].ready.set()
         assert retirement.result(timeout=10)["generation"] == 2
     assert future.result() == (1, 2, 3)
     rank.start(1)
-    assert rank.step().result() == () and rank.index == 1
+    assert rank.step().result() == () and rank.delivery.index == 1
     receipt = rank.finish()
     assert receipt["accepted_counts"] == receipt["delivered_ids"] == []
 
@@ -133,15 +132,15 @@ def test_finish_drains_before_reusing_slot(local_rank):
 def test_result_cannot_escape_its_generation(local_rank):
     rank = local_rank
     future = rank.step()
-    assert rank.events[0].waiting.wait(timeout=10)
+    assert rank.delivery.events[0].waiting.wait(timeout=10)
     rank.request.generation += 1
-    rank.events[0].ready.set()
+    rank.delivery.events[0].ready.set()
     with pytest.raises(RuntimeError, match="Stale"):
         future.result(timeout=10)
     assert rank.delivered == 1 and not rank.accepted
     with pytest.raises(RuntimeError, match="Stale"):
         rank.close()
-    assert rank.executor is None and rank.request is None
+    assert rank.delivery.executor is None and rank.request is None
 
 
 def test_result_thread_rejects_wrong_device(local_rank, monkeypatch):
@@ -199,29 +198,29 @@ def test_record_once_before_first_request(monkeypatch):
 def _distributed(rank, rendezvous):
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
     group = dist.group.WORLD
-    results = dist.new_group(ranks=[0, 1], backend="gloo", timeout=timedelta(seconds=30))
-    torch.npu = SimpleNamespace(current_device=lambda: rank, current_stream=lambda: 0)
+    results = pipeline.result_group(group)
+    torch.npu = _fake_npu(rank)
     bridge = _rank(rank, group, results)
     try:
         future = bridge.step()
-        assert bridge.events[0].waiting.wait(timeout=10)
+        assert bridge.delivery.events[0].waiting.wait(timeout=10)
         # An unrelated scheduler collective must complete while both threads wait.
         phase = torch.tensor([23 if rank == 0 else -1])
         dist.broadcast(phase, src=0, group=group)
         assert phase.item() == 23 and not future.done()
-        bridge.events[0].ready.set()
+        bridge.delivery.events[0].ready.set()
         assert future.result(timeout=10) == (1, 2, 3)
         if rank == 1:
-            bridge.events[1].failure = RuntimeError("event failed")
+            bridge.delivery.events[1].failure = RuntimeError("event failed")
         future = bridge.step()
-        bridge.events[1].ready.set()
+        bridge.delivery.events[1].ready.set()
         with pytest.raises(RuntimeError, match="rank 1.*event failed"):
             future.result(timeout=10)
         assert bridge.delivered == 4 and bridge.accepted == [3]
     finally:
-        for event in bridge.events:
+        for event in bridge.delivery.events:
             event.ready.set()
-        bridge.executor.shutdown(wait=True)
+        bridge.delivery.executor.shutdown(wait=True)
         dist.destroy_process_group(results)
         dist.destroy_process_group(group)
 
@@ -289,3 +288,47 @@ def test_compare_rejects_unverified_results(matched):
         run["native_match"] = matched
     with pytest.raises(ValueError, match="native reference"):
         compare([run, run])
+
+
+def _fake_npu(rank):
+    return SimpleNamespace(
+        Event=_Event, set_device=lambda device: None, current_device=lambda: rank, current_stream=lambda: 0,
+    )
+
+
+def test_reuse_with_structured_payload(monkeypatch):
+    from vllm_async_results import AsyncResults
+
+    monkeypatch.setattr(torch, "npu", _fake_npu(0), raising=False)
+    channel = object()
+    buffers = []
+
+    def allocate():
+        slot = {"scores": torch.zeros(2, 3), "lengths": torch.zeros(2, dtype=torch.int64)}
+        buffers.append(slot)
+        return slot
+
+    def deliver(group, slot):
+        assert group is channel
+        return slot["scores"].tolist(), slot["lengths"].tolist()
+
+    pipe = AsyncResults(SimpleNamespace(index=0), channel, lambda *args: nullcontext(), allocate)
+    outputs = []
+    try:
+        for i in range(3):
+            def copy(slot, value=i):
+                assert slot is buffers[value % 2]
+                slot["scores"].fill_(value)
+                slot["lengths"].copy_(torch.tensor([value, value + 1]))
+
+            future = pipe.submit(copy, lambda: None, deliver)
+            pipe.events[i % 2].ready.set()
+            with pytest.raises(RuntimeError, match="drained"):
+                pipe.submit(copy, lambda: None, deliver)
+            pipe.drain()
+            outputs.append(future.result())
+    finally:
+        pipe.close()
+    assert outputs == [([[i] * 3] * 2, [i, i + 1]) for i in range(3)]
+    with pytest.raises(RuntimeError, match="open"):
+        pipe.submit(copy, lambda: None, deliver)

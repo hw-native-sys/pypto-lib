@@ -67,3 +67,29 @@ accepted sequence on that group. The scheduler can use the original
 group independently. A new launch waits for the previous result to
 protect shared device buffers. Finishing or shutting down drains the
 pending result before releasing the graph or changing the generation.
+
+## Reusing delivery in another graph worker
+
+Source `vllm_kernel_env.sh` with the new recipe and model. Import
+`pre_record`, `result_group` and `AsyncResults` from
+`vllm_common/vllm_async_results.py` using the module name `vllm_async_results`.
+The shared module imports only Torch and the Python standard library.
+
+1. Pass the capture flag, verification and recording callbacks and a
+   collective error context to `pre_record`. Create the result group on
+   all ranks in the same order. The caller owns that group.
+2. Construct `AsyncResults(device, group, stage, make_slot)` under a
+   coordinated initialization stage. The factory allocates two independent
+   host destinations, one per call. Pin buffers used for asynchronous D2H.
+3. Drain before checking the next launch condition or overwriting device
+   outputs. After launch call `submit(copy, validate, deliver)` on the same
+   stream. Copy enqueues transfers into the supplied slot. Validate checks
+   the captured request generation after event completion on every rank.
+   The stage context must propagate local errors before any delivery
+   collective. Deliver receives the group and slot and returns an owned
+   result. Keep broadcasts and payload interpretation in that callback.
+4. Drain before request retirement. Close the pipeline before destroying
+   its group and releasing graph resources, including on failure.
+
+The structured-payload test uses a two-row score matrix and independent
+lengths. It exercises slot reuse without assuming a token layout or draft count.
