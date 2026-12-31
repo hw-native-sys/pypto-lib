@@ -47,8 +47,13 @@ The indexer maintains separate key and scale pages.
   the larger of the absolute maximum and 1e-4, divided by 448. It stores
   the four FP32 descales, the untouched BF16 auxiliary channels and
   both Indexer fields with the same slot mapping. Sparse attention
-  keeps all 96 heads without padding. Each Cube pair processes 48
-  heads per Cube. Four Vector cores gather the selected KV rows in
+  keeps all 96 heads without padding. Each Cube pair takes a
+  consecutive range of queries with 48 heads per Cube. Decode uses
+  the fixed eight queries per request to compute this range directly.
+  The kernel rounds the maximum number of keys per query up to
+  whole 128-key tiles, then multiplies by the query count per pair.
+  This gives every Vector core the same barrier count, including
+  idle cores. Four Vector cores gather the selected KV rows in
   Indexer order, including partial causal tiles. One vector function
   dequantizes each row in four groups of 128 and copies its 64 BF16
   auxiliary channels into the same NZ tile. Both Cubes share three

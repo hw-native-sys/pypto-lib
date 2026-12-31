@@ -32,6 +32,44 @@ using Sparse = Service<bfloat16_t, fp8_e4m3fn_t, float, bfloat16_t, false, true,
                        QSFA_LAYOUT::PA_BSND, QSFATemplateMode::SCFA_TEMPLATE_MODE, Split, false, true>;
 
 namespace BaseApi {
+// Decode TND has eight Verify queries per request. The live KV length includes all eight.
+template <>
+__aicore__ inline void Sparse<QSFAVectorService, true>::ComputeNeedInitQSFA(CVSharedParams &params) const {
+    params.needInit = 0;
+}
+
+#ifdef __DAV_CUBE__
+using DecodeOp = KvQuantSparseFlashAttentionMla<Sparse<QSFAMatmulService, true>,
+                                               Sparse<QSFAVectorServiceDummy, true>>;
+#else
+using DecodeOp = KvQuantSparseFlashAttentionMla<Sparse<QSFAMatmulServiceDummy, true>,
+                                               Sparse<QSFAVectorService, true>>;
+#endif
+
+// Give each Cube pair a consecutive range of queries with 48 heads per Cube.
+template <>
+__aicore__ inline void DecodeOp::InitCalcParamsEach() {
+    constexpr uint32_t Steps = 8;
+    uint32_t total = constInfo.bSize * Steps;
+    uint32_t pairs = GetBlockNum() / 2;
+    uint32_t perPair = (total + pairs - 1) / pairs;
+    usedCoreNum = 2 * ((total + perPair - 1) / perPair);
+    // Every Vector core participates in the same number of mode-0 barriers, including idle cores.
+    uint32_t keys = Min(constInfo.sparseBlockCount, constInfo.s2Size);
+    maxS2LoopCnt = perPair * ((keys + constInfo.s2BaseSize - 1) / constInfo.s2BaseSize);
+    if (aicIdx >= usedCoreNum) {
+        return;
+    }
+    uint32_t first = (aicIdx / 2) * perPair;
+    uint32_t last = Min(first + perPair, total) - 1;
+    constInfo.bN2Start = first / Steps;
+    constInfo.gS1Start = first % Steps;
+    constInfo.bN2End = last / Steps;
+    constInfo.gS1End = last % Steps;
+    constInfo.s2Start = 0;
+    constInfo.s2End = 0;
+}
+
 // Prefill maps both halves to the same contiguous prompt after the null page.
 // The indexer returns exactly 2048 entries or a shorter causal prefix.
 template <>
