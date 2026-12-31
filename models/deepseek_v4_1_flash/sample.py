@@ -734,7 +734,7 @@ def sample_lm_head_topk(
 
 @pl.jit.inline(auto_scope=False)
 def prepare_read_rows(
-    # decode_prepare produces [token, logical_slot, physical_pool_row, ...].
+    # decode_prepare produces [token, pool_slot, physical_pool_row, ...].
     proposals: pl.Tensor,
     active_widths: pl.Tensor[[DECODE_BATCH], pl.INT32],
     read_rows: pl.Out[pl.Tensor[[DECODE_BATCH * DECODE_SEQ], pl.INT32]],

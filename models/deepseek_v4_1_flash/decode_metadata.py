@@ -48,6 +48,7 @@ MAX_TOKEN_PADDED = (MAX_TOKEN + 15) // 16 * 16
 PACK_X_HC_TILE = D if MAX_TOKEN_PADDED >= 64 else D // 2 if MAX_TOKEN_PADDED >= 32 else D // 4
 PREPARE_STARTS = DECODE_BATCH + 1
 REQUEST_TILE = (DECODE_BATCH + 7) // 8 * 8
+INIT_MASK_TILE = 64
 PUBLISH_META_TILE = 8
 
 
@@ -66,21 +67,28 @@ def apply_dspark_slot_inits(
     state_tokens.bind_dynamic(0, STATE_SLOTS_DYN)
     state_meta.bind_dynamic(0, STATE_SLOTS_DYN)
     state_slots = pl.tensor.dim(state_tokens, 0)
+    flat_init_mask = pl.reshape(init_slot_mask, [1, state_slots])
     for _core in pl.spmd(1, name_hint="apply_dspark_slot_inits"):
-        for slot in pl.range(state_slots):
-            if pl.read(init_slot_mask, [slot]) != 0:
-                tokens_tile = pl.load(init_state_tokens, [slot, 0], [1, 8], [1, STATE_TOKEN_WIDTH])
-                pl.store(
-                    pl.set_validshape(tokens_tile, 1, STATE_TOKEN_WIDTH),
-                    [slot, 0],
-                    state_tokens,
-                )
-                meta_tile = pl.load(init_state_meta, [slot, 0], [1, 16], [1, STATE_META_WIDTH])
-                pl.store(
-                    pl.set_validshape(meta_tile, 1, STATE_META_WIDTH),
-                    [slot, 0],
-                    state_meta,
-                )
+        for base in pl.range(0, state_slots, INIT_MASK_TILE):
+            chunk = pl.min(INIT_MASK_TILE, state_slots - base)
+            mask_tile = pl.load(flat_init_mask, [0, base], [1, INIT_MASK_TILE], [1, chunk])
+            for offset in pl.range(chunk):
+                if pl.tile.read(mask_tile, [0, offset]) != 0:
+                    slot = base + offset
+                    tokens_tile = pl.load(init_state_tokens, [slot, 0], [1, 8], [1, STATE_TOKEN_WIDTH])
+                    pl.store(
+                        pl.set_validshape(tokens_tile, 1, STATE_TOKEN_WIDTH),
+                        [slot, 0],
+                        state_tokens,
+                    )
+                    meta_tile = pl.load(init_state_meta, [slot, 0], [1, 16], [1, STATE_META_WIDTH])
+                    # Compact MTP pool rows are batch-row-indexed per step; clear any staged draft count.
+                    pl.tile.write(meta_tile, [0, STATE_DRAFT_COUNT], pl.cast(0, pl.INT32))
+                    pl.store(
+                        pl.set_validshape(meta_tile, 1, STATE_META_WIDTH),
+                        [slot, 0],
+                        state_meta,
+                    )
 
 
 @pl.jit.inline(auto_scope=False)
@@ -164,10 +172,9 @@ def decode_prepare(
                     limit = pl.tile.read(header, [0, STATE_LIMIT])
                     if valid == 1 and generation == expected and anchor < limit:
                         owner = pl.tile.read(owners, [0, request])
-                        count = pl.tile.read(header, [0, STATE_DRAFT_COUNT])
+                        count = pl.cast(0, pl.INT32)
                         if owner >= 0:
                             count = pl.cast(DSPARK_QUERY_WIDTH, pl.INT32)
-                        count = pl.max(pl.min(count, DSPARK_QUERY_WIDTH), 0)
                         width = pl.cast(1, pl.INT32)
                         if anchor + count < limit:
                             width = pl.cast(count + 1, pl.INT32)
@@ -183,16 +190,13 @@ def decode_prepare(
                                 token = pl.tile.read(tokens, [0, offset])
                             position = pl.cast(anchor + offset, pl.INT32)
                             mapped_request = pl.cast(request, pl.INT32)
-                            if offset > 0:
-                                # The preceding logit row verifies this token.
+                            if offset > 0 and owner >= 0:
+                                # The preceding logit row verifies this token against owner's compact pool block.
                                 proposal_row = row - 1
-                                pool_slot = slot
-                                if owner >= 0:
-                                    pool_slot = owner
                                 pair = pl.full([1, SAMPLED_IDS_PAD], dtype=pl.INT32, value=-1)
                                 pl.write(pair, [0, 0], pl.cast(token, pl.INT32))
-                                pl.write(pair, [0, 1], pl.cast(pool_slot, pl.INT32))
-                                pool_row = (pool_slot + 1) * DSPARK_QUERY_WIDTH + offset - 1
+                                pl.write(pair, [0, 1], pl.cast(owner, pl.INT32))
+                                pool_row = (owner + 1) * DSPARK_QUERY_WIDTH + offset - 1
                                 pl.write(pair, [0, 2], pl.cast(pool_row, pl.INT32))
                                 proposals[proposal_row : proposal_row + 1, :] = pair
                         if offset == 0 and owner == request:

@@ -1713,9 +1713,12 @@ if __name__ == "__main__":
     )
     decode_steps = sum(_resident_loop_sizes()) if _bench_enabled() else 1
     stage_slot_init = decode_steps == 1 if args.stage_slot_init is None else args.stage_slot_init
+    state_slots = args.state_slots
+    if state_slots is None and args.golden_data is None and not _bench_enabled():
+        state_slots = DECODE_BATCH + 4
     specs = build_tensor_specs(
         args.active_requests, start_pos=args.start_pos, decode_steps=decode_steps,
-        stage_slot_init=stage_slot_init, state_slots=args.state_slots,
+        stage_slot_init=stage_slot_init, state_slots=state_slots,
     )
     with (
         engram_projection_codegen(),
