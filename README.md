@@ -21,6 +21,7 @@ Files ending in `_draft.py` are works-in-progress and excluded from CI.
 
 | Model | Implementation |
 | --- | --- |
+| [Qwen3.5-0.8B](docs/models/qwen3_5_0_8b/index.md) | BF16 checkpoint inference with interleaved Gated DeltaNet and grouped-query attention, packed scheduling and paged KV. |
 | [Qwen3-14B](docs/models/qwen3_14b/index.md) | Single-card BF16 prefill and decode with grouped-query attention and a paged KV cache. The directory also includes A8W8 projections, TurboQuant variants, and sampling kernels. |
 | [DeepSeek V4-Flash MTP](docs/models/deepseek_v4_flash_mtp/index.md) | W8A8 prefill and decode with expert-parallel MoE. Each rank handles its own decode attention batch, and the multi-token prediction (MTP) layer proposes one draft token per request. |
 | [DeepSeek V4-Flash DSpark](docs/models/deepseek_v4_flash_dspark/index.md) | A wide-batch configuration of the same checkpoint. A three-layer drafter proposes seven tokens per request, and the target splits the verification rows across the attention group. |
