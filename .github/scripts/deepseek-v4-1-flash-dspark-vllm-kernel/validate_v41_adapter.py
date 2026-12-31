@@ -352,6 +352,21 @@ def _check_drive_errors(rank, group):
         _drive(engine, rank == 0, [1, 2, 3], None, "9", group)
     assert not steps
 
+    # Fail the second poll on the peer. Neither rank may enter the second step.
+    poll = ValueError("poll failure") if rank == 1 else True
+    engine.has_unfinished_requests = Mock(side_effect=[True, poll, False])
+    engine.step = Mock(return_value=[])
+    with pytest.raises(RuntimeError, match="rank 1.*ValueError: poll failure"):
+        _drive(engine, rank == 0, [1, 2, 3], None, "9", group)
+    engine.step.assert_called_once_with()
+
+    # Fail the second step on the owner. Neither rank may poll a third time.
+    engine.has_unfinished_requests = Mock(side_effect=[True, True, False])
+    engine.step = Mock(side_effect=[[], ValueError("step failure") if rank == 0 else []])
+    with pytest.raises(RuntimeError, match="rank 0.*ValueError: step failure"):
+        _drive(engine, rank == 0, [1, 2, 3], None, "9", group)
+    assert engine.has_unfinished_requests.call_count == 2
+
 
 def _gloo_rank(rank, rendezvous):
     from datetime import timedelta
@@ -834,7 +849,8 @@ assert ROWS == fused.DECODE_SEQ == k + 1
 assert fused.MAX_TOKEN == 16 * ROWS
 assert fused.target_fwd.MOE_TOKENS == 16 * ROWS
 assert fused.draft.DRAFT_WEIGHT_BANK_SIZE == 3
-layout = DSparkResourceLayout(8, 256, vocab_size=129280)
+layout = DSparkResourceLayout(8, 256, vocab_size=129280, draft_tokens=k)
+assert layout == DSparkResourceLayout(8, 256, vocab_size=129280)
 assert layout.state_shapes["state_tokens"][-1] == ROWS
 assert accepted_tokens(ROWS, list(range(ROWS))) == list(range(ROWS))
 try:

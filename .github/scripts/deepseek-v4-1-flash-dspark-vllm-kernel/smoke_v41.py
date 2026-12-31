@@ -94,10 +94,17 @@ def _drive(engine, owner, prompt, params, request_id, group):
     with rank_local_stage(group, "submit V4.1 request"):
         if owner:
             engine.add_request(request_id, {"prompt_token_ids": prompt}, params)
-    while engine.has_unfinished_requests():
-        outputs = engine.step()
-        elapsed = perf_counter() - started
-        # Drain the same DP steps on every rank, without a barrier per token.
+    while True:
+        # vLLM polls DP-wide work. Propagate local errors before any rank
+        # enters the next engine call, which can itself perform collectives.
+        with rank_local_stage(group, "poll V4.1 engine"):
+            unfinished = engine.has_unfinished_requests()
+        if not unfinished:
+            break
+        with rank_local_stage(group, "step V4.1 engine"):
+            outputs = engine.step()
+            elapsed = perf_counter() - started
+        # Output validation can wait until all scheduled steps are drained.
         if error is not None:
             continue
         try:
