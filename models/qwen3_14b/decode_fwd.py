@@ -802,13 +802,14 @@ def _token_embed_inline(
 ) -> pl.Tensor[[BATCH_DYN, HIDDEN], pl.BF16]:
     batch = pl.tensor.dim(sampled_ids, 0)
     for b in pl.parallel(batch):
-        hidden_row = next_hidden[b:b + 1, 0:HIDDEN]
+        sampled_row = sampled_ids[b : b + 1, 0:SAMPLED_IDS_PAD]
+        hidden_row = next_hidden[b : b + 1, 0:HIDDEN]
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="token_embed"):
-            token_id = pl.read(sampled_ids, [b, 0])
+            token_id = pl.read(sampled_row, [0, 0])
             token_row = pl.cast(token_id, target_type=pl.INDEX)
             for k0 in pl.range(0, HIDDEN, EMBED_HIDDEN_CHUNK):
-                hidden_chunk = pl.slice(embed_weight, [1, EMBED_HIDDEN_CHUNK], [token_row, k0])
-                hidden_row[0:1, k0:k0 + EMBED_HIDDEN_CHUNK] = hidden_chunk
+                hidden_chunk = embed_weight[token_row : token_row + 1, k0 : k0 + EMBED_HIDDEN_CHUNK]
+                hidden_row[0:1, k0 : k0 + EMBED_HIDDEN_CHUNK] = hidden_chunk
     return next_hidden
 
 
@@ -819,7 +820,8 @@ def _greedy_sample_inline(
 ) -> pl.Tensor[[BATCH_DYN, SAMPLED_IDS_PAD], pl.INT32]:
     batch = pl.tensor.dim(logits, 0)
     for b in pl.parallel(batch):
-        sampled_row = sampled_ids[b:b + 1, 0:SAMPLED_IDS_PAD]
+        logits_row = logits[b : b + 1, 0:VOCAB]
+        sampled_row = sampled_ids[b : b + 1, 0:SAMPLED_IDS_PAD]
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="greedy_sample"):
             # Page Attention uses explicit scratch MemRefs, which intentionally
             # skips module-wide PlanMemory.  Use the tile reduction form with
@@ -837,8 +839,8 @@ def _greedy_sample_inline(
             for c in pl.range(SAMPLE_REAL_NUM_VOCAB_CHUNKS):
                 c0 = c * SAMPLE_VOCAB_CHUNK
                 local_scores = pl.load(
-                    logits,
-                    [b, c0],
+                    logits_row,
+                    [0, c0],
                     [1, SAMPLE_VOCAB_CHUNK],
                     target_memory=pl.MemorySpace.Vec,
                 )
@@ -869,8 +871,8 @@ def _greedy_sample_inline(
             chunk_base = chunk_i32 * pl.cast(SAMPLE_VOCAB_CHUNK, target_type=pl.INT32)
             chunk_base_idx = pl.cast(chunk_base, target_type=pl.INDEX)
             winning_logits = pl.load(
-                logits,
-                [pl.cast(b, pl.INDEX), chunk_base_idx],
+                logits_row,
+                [0, chunk_base_idx],
                 [1, SAMPLE_VOCAB_CHUNK],
                 target_memory=pl.MemorySpace.Vec,
             )
@@ -1590,14 +1592,7 @@ def _layer_graph_context():
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# On-the-fly random fixtures and Torch goldens for one/two-layer validation.
-#
-# The default `-p a2a3 -d N` run builds a deterministic RANDOM fixture, computes
-# the golden with `golden_decode_layer` (a torch reference mirroring the kernel's
-# math AND its bf16 cast points), runs one and two decode_fwd_layers
-# (hidden -> hidden, no LM head) on device through the
-# `golden/` harness (golden.run), and validates the device output against the
-# golden — no pre-generated data files needed.
+# Random fixtures for one/two-layer goldens and one-layer full-decode validation.
 #
 # Fixture scales are chosen so the (unnormalized) residual-stream output stays
 # O(1) and attention is well conditioned: large output magnitudes make the bf16
@@ -1927,37 +1922,45 @@ def _golden_decode_logits(values: dict) -> None:
     values["next_hidden"] = reference["hidden_states"].clone()
 
 
-def _golden_decode_feedback(values: dict) -> None:
-    """Reference one decode layer, sampling and its complete token mirror."""
+def _golden_decode_sampling(values: dict) -> None:
+    """Reference one decode layer and greedy sampling."""
     _golden_decode_logits(values)
     values["sampled_ids_out"] = torch.zeros_like(values["sampled_ids_out"])
     values["sampled_ids_out"][:, 0] = values["out"].argmax(-1).to(torch.int32)
+
+
+def _golden_decode_feedback(values: dict) -> None:
+    """Reference one decode layer, sampling and its complete token mirror."""
+    _golden_decode_sampling(values)
     values["host_ids"] = values["sampled_ids_out"].clone()
 
 
 def _compare_feedback_ids(actual, expected, *, actual_outputs, expected_outputs, **kwargs):
-    """Validate sampling numerically and require an exact full-row mirror."""
+    """Validate sampling and padding, including the full Host mirror for feedback."""
     _validate_decode_observation(
         actual_outputs["out"], actual_outputs["sampled_ids_out"], expected_outputs["out"], "feedback",
     )
-    if not torch.equal(actual_outputs["host_ids"], actual_outputs["sampled_ids_out"]):
+    if "host_ids" in expected_outputs and not torch.equal(actual_outputs["host_ids"], actual_outputs["sampled_ids_out"]):
         return False, "Host token mirror differs from sampled IDs"
     if not torch.equal(actual_outputs["sampled_ids_out"][:, 1:], expected_outputs["sampled_ids_out"][:, 1:]):
         return False, "Sampled token padding differs from the reference"
     return True, ""
 
 
-def _composed_decode_inputs(seed: int, batch: int) -> dict:
+def _composed_decode_inputs(seed: int, batch: int, *, layer_inputs: dict | None = None) -> dict:
     """Build distinct token rows and private KV for composed decode validation."""
-    inputs = random_inputs(seed=seed, batch=batch, seq_lens_values=[1] * batch)
-    inputs.pop("hidden_states")
+    inputs = (random_inputs(seed=seed, batch=batch, seq_lens_values=[1] * batch)
+              if layer_inputs is None else dict(layer_inputs))
+    hidden = inputs.pop("hidden_states")
     generator = torch.Generator().manual_seed(seed)
     inputs["final_norm_weight"] = torch.ones((1, HIDDEN), dtype=torch.float32)
     inputs["lm_head_weight"] = torch.randn((VOCAB, HIDDEN), generator=generator).to(torch.bfloat16) * 0.02
     inputs["out"] = torch.full((batch, VOCAB), float("nan"), dtype=torch.float32)
     inputs["embed_weight"] = torch.zeros((VOCAB, HIDDEN), dtype=torch.bfloat16)
     token_count = min(batch, REAL_VOCAB)
-    inputs["embed_weight"][:token_count] = torch.randn((token_count, HIDDEN), generator=generator).to(torch.bfloat16)
+    if layer_inputs is None:
+        hidden = torch.randn((token_count, HIDDEN), generator=generator).to(torch.bfloat16)
+    inputs["embed_weight"][:token_count] = hidden[:token_count]
     inputs["sampled_ids_in"] = torch.zeros((batch, SAMPLED_IDS_PAD), dtype=torch.int32)
     inputs["sampled_ids_in"][:, 0] = torch.arange(batch, dtype=torch.int32) % REAL_VOCAB
     inputs["sampled_ids_out"] = torch.full((batch, SAMPLED_IDS_PAD), -1, dtype=torch.int32)
@@ -2000,32 +2003,35 @@ def _validate_logits_codegen(compiled) -> None:
         raise RuntimeError("Logits-only orchestration differs from the selected layer scheduling")
 
 
-def _validate_composed_logits(config, seed: int, batch: int) -> None:
-    """Validate the production logits-only entry against independent output and KV goldens."""
+def _validate_composed_decode(config, inputs: dict, *, sample: bool) -> None:
+    """Run the logits or sampling entry with the same independent Torch and KV checks."""
     from golden import TensorSpec, ratio_allclose, run
 
-    inputs = _composed_decode_inputs(seed, batch)
+    entry = decode_fwd if sample else decode_logits
     specs = []
-    for name in decode_logits.param_names:
+    for name in entry.param_names:
         value = inputs[name]
         specs.append(TensorSpec(name, list(value.shape), value.dtype, init_value=lambda value=value: value.clone()))
+    comparisons = {
+        "out": _compare_decode_logits,
+        "next_hidden": ratio_allclose(atol=0.0, rtol=0.0, max_error_ratio=0.0),
+        "k_cache": _compare_decode_cache, "v_cache": _compare_decode_cache,
+    }
+    if sample:
+        comparisons["sampled_ids_out"] = _compare_feedback_ids
     with _layer_graph_context():
         result = run(
-            fn=decode_logits,
+            fn=entry,
             specs=specs,
-            golden_fn=_golden_decode_logits,
+            golden_fn=_golden_decode_sampling if sample else _golden_decode_logits,
             config=config,
             rtol=5e-2,
             atol=5e-2,
-            compare_fn={
-                "out": _compare_decode_logits,
-                "next_hidden": ratio_allclose(atol=0.0, rtol=0.0, max_error_ratio=0.0),
-                "k_cache": _compare_decode_cache, "v_cache": _compare_decode_cache,
-            },
+            compare_fn=comparisons,
         )
     if not result.passed:
-        raise RuntimeError(result.error or "Composed logits-only validation failed")
-    print(f"[decode-logits] PASS: one layer, B{batch}, logits, embedding and KV writeback")
+        raise RuntimeError(result.error or "Composed decode validation failed")
+    print(f"[decode] PASS: one layer, B{inputs['seq_lens'].numel()}, sampling={sample}")
 
 
 def _validate_composed_feedback(config, seed: int, batch: int) -> None:
@@ -2073,6 +2079,8 @@ def _run_decode_replays(compiled, call_args: list[torch.Tensor], config, repetit
     k_cache, v_cache, logits, sampled_ids, next_hidden = decode_args[-5:]
     caches = (k_cache, v_cache)
     snapshots = [cache.clone() for cache in caches]
+    embed_weight, sampled_ids_in = decode_args[-7:-5]
+    expected_hidden = embed_weight[sampled_ids_in[:, 0].long()].detach().cpu()
     host_ids = call_args[-1] if feedback else None
     observations = []
     changed_logits = 0
@@ -2087,6 +2095,10 @@ def _run_decode_replays(compiled, call_args: list[torch.Tensor], config, repetit
             if host_ids is not None:
                 host_ids.fill_(-2)
             compiled(*call_args, config=config)
+            if not torch.equal(next_hidden.detach().cpu(), expected_hidden):
+                raise AssertionError(f"decode replay {replay + 1}: token embedding differs from input IDs")
+            if torch.count_nonzero(sampled_ids[:, 1:]).item():
+                raise AssertionError(f"decode replay {replay + 1}: sampled-ID padding is not zero")
             if host_ids is not None and not torch.equal(host_ids, sampled_ids):
                 raise AssertionError(f"decode replay {replay + 1}: Host token mirror differs from sampled IDs")
             current_logits = logits.detach().cpu().contiguous().clone()
@@ -2212,7 +2224,7 @@ if __name__ == "__main__":
         default=False,
         help="validate decode_fwd (N stacked layers + on-device LM head "
         "-> logits) against a host chain reference, instead of the default "
-        "single-layer golden test.",
+        "layer goldens and one-layer full-decode validation.",
     )
     parser.add_argument("--validate-logits", action="store_true",
                         help="validate the logits-only entry against one-layer output and KV goldens")
@@ -2324,16 +2336,16 @@ if __name__ == "__main__":
 
     set_backend_type(_backend_type(args.backend_type))
 
-    # The default golden drives a one-layer decode_fwd_layers chunk.  The smoke
-    # instead traces the production dynamic decode_fwd entry for one layer.
+    # Initial layer bounds for the default goldens and production-entry smoke.
     # Both loop bounds are Python globals read at trace time, so bind them before
     # either entry can compile.
     _CHUNK_NLAYERS = 1
     _FWD_NLAYERS = 1
 
     if args.validate_logits:
-        _validate_composed_logits(
-            dict(backend_type=args.backend_type, device_id=args.device), args.seed, batch=args.batch,
+        _validate_composed_decode(
+            dict(backend_type=args.backend_type, device_id=args.device),
+            _composed_decode_inputs(args.seed, args.batch), sample=False,
         )
         raise SystemExit(0)
 
@@ -2404,9 +2416,9 @@ if __name__ == "__main__":
             if not mirror_result.passed:
                 raise RuntimeError(mirror_result.error or "Token mirror differs from device sampling output")
 
-        _validate_composed_logits(
+        _validate_composed_decode(
             dict(backend_type=args.backend_type, execution_mode=args.execution_mode, device_id=args.device),
-            args.seed, batch=BATCH_PAD + 1,
+            _composed_decode_inputs(args.seed, BATCH_PAD + 1), sample=False,
         )
 
         inputs = random_inputs(
@@ -2475,6 +2487,12 @@ if __name__ == "__main__":
                 if result.error:
                     print(result.error)
                 raise SystemExit(1)
+        # The harness acquires the device for each dispatch, including full decode.
+        del layer_inputs, specs
+        _validate_composed_decode(
+            dict(backend_type=args.backend_type, execution_mode=args.execution_mode, device_id=args.device),
+            _composed_decode_inputs(args.seed, BATCH_PAD, layer_inputs=inputs), sample=True,
+        )
         # Replace the L2 process and release its CANN state before L3 opens the same device.
         # This avoids forking the L3 worker with live L2 CANN state on a2a3 (hw-native-sys/simpler#3434).
         command = [
