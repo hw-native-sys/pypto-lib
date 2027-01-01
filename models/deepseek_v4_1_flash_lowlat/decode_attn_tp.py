@@ -59,11 +59,12 @@ from .decode_indexer import (
     select_qli,
 )
 from .hc import HF32_LINEAR_K_L0_TILE, HF32_LINEAR_T_TILE, hc_linear, hc_sinkhorn
+from .index_topk import query_topk
 from .lightning_indexer import prepare_score_metadata
 from .o_proj_tp import (
     MESH_REUSE_WORKSPACE_BYTES, mega_mesh_reuse_attn_tp8, mega_sparse_attn_o_proj_hc_post, o_proj_hc_post,
 )
-from .qkv_proj_rope import attention_norm_quant, qkv_proj_rope, query_proj_rope, query_topk
+from .qkv_proj_rope import attention_norm_quant, qkv_proj_rope, query_proj_rope
 from .sparse_attention import gather_sparse_attention
 
 # model config

@@ -27,22 +27,38 @@ from pypto.ir import DistributedConfig
 from golden import TensorSpec, run
 from golden.spec import SparseZero
 
+from .compressor import STATE_WIDTH
 from .config import (
     BLOCK_SIZE,
+    C2A_SOURCE_COUNT,
     COMPRESSED_CACHE_BYTES,
     COMPRESSED_POOL_UNIT_ROWS,
     D,
     DECODE_SEQ,
     DSPARK_DRAFT_LAYERS,
     FLASH,
+    FWD_C1A_TABLE_DYN,
+    FWD_C2A_TABLE_DYN,
+    FWD_CMP_BLOCKS_DYN,
+    FWD_INDEX_BLOCKS_DYN,
+    FWD_ORI_BLOCKS_DYN,
+    FWD_STATE_BLOCKS_DYN,
+    HC_DIM,
+    HEAD_DIM,
     INDEX_CACHE_GROUP,
+    INDEX_SOURCE_COUNT,
+    KV_SOURCE_COUNT,
     LOCAL_H,
     LOCAL_O_GROUPS,
     LOCAL_O_WIDTH,
     MIN_WINDOW_TABLE_PAGES,
+    MIX_HC,
     MOE_INTER_LOCAL,
     MX_GROUP,
     N_EXPERTS,
+    O_GROUP_IN,
+    O_LORA,
+    Q_LORA,
     ROUTED_NZ,
     ROUTED_W13_PANEL_BYTES,
     ROUTED_W13_PANELS,
@@ -119,29 +135,10 @@ from .prefill_c1a_reindex import c1a_reindex_workspace, allocate_reindex_metadat
 from .prefill_c1a_reuse import prefill_c1a_reuse
 from .prefill_layer import MR, MC, pad_attention, prefill_moe
 from .sample import ARGMAX_WIDTH_TILE, _greedy_sample_logits
-from .target_layers import (
-    C2A_SOURCE_COUNT,
-    FWD_C1A_TABLE_DYN,
-    FWD_C2A_TABLE_DYN,
-    FWD_CMP_BLOCKS_DYN,
-    FWD_INDEX_BLOCKS_DYN,
-    FWD_ORI_BLOCKS_DYN,
-    FWD_STATE_BLOCKS_DYN,
-    INDEX_SOURCE_COUNT,
-    KV_SOURCE_COUNT,
-    STATE_WIDTH,
-    _slice_attn_weights,
-    _slice_ffn_weights,
-)
+from .weight_slices import _slice_attn_weights, _slice_ffn_weights
 
 HC_MULT = FLASH.hc_mult
-HC_DIM = FLASH.hc_dim
-MIX_HC = FLASH.mix_hc
-Q_LORA = FLASH.q_lora_rank
-HEAD_DIM = FLASH.head_dim
 ROPE_DIM = FLASH.qk_rope_head_dim
-O_LORA = FLASH.o_lora_rank
-O_GROUP_IN = FLASH.num_attention_heads * HEAD_DIM // FLASH.o_groups
 INDEX_H = FLASH.index_n_heads
 INDEX_DIM = FLASH.index_head_dim
 INDEX_TOPK = FLASH.index_topk

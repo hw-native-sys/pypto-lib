@@ -33,7 +33,7 @@ from .config import (
     TP_SIZE,
     VOCAB_PER_TP,
 )
-from .markov import MARKOV_RANK, _markov_scores
+from .markov_scores import MARKOV_RANK, _markov_scores
 from .vocab_argmax import WINNER_WORDS, exchange_winners, fold_winner_records, vocab_panel_winner
 
 VOCAB = FLASH.vocab_size

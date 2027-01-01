@@ -29,7 +29,6 @@ from models.deepseek_v4_1_flash_lowlat.gemm import (
     mx_projection_tile,
 )
 from .hc import hc_head_norm, hc_norm_quant_from_collapsed, hc_rms
-from .index_topk import attention_topk
 from .rmsnorm import EPS
 
 # model config
@@ -759,76 +758,6 @@ def _qb_window(
     cache, query = _qb_cube(qb_payload, qb_scales, wq_b, wq_b_scale, rope_cos, rope_sin, kv_projection, kv_norm, slots, num_tokens, cache, query)
     cache, query = _qb_vector(qb_payload, qb_scales, wq_b, wq_b_scale, rope_cos, rope_sin, kv_projection, kv_norm, slots, num_tokens, cache, query)
     return cache, query
-
-
-@pl.jit.incore(level=pl.Level.AIC)
-def _qb_pick_cube(
-    qb_payload: pl.Tensor, qb_scales: pl.Tensor, wq_b: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ], wq_b_scale: pl.Tensor,
-    rope_cos: pl.Tensor, rope_sin: pl.Tensor, scores: pl.Tensor, lengths: pl.Tensor, table: pl.Tensor,
-    requests: pl.Tensor, columns: pl.Scalar[pl.INDEX], shift: pl.Scalar[pl.INT32],
-    num_tokens: pl.Scalar[pl.INT32], indices: pl.Out[pl.Tensor], query: pl.Out[pl.Tensor],
-):
-    pl.func_attr({"split_aiv": True})
-    peer = pl.system.import_peer_buffer(name="query_tile", peer_func="_qb_pick_vector")
-    pl.system.aic_initialize_pipe(peer, dir_mask=1, slot_size=8192, slot_num=2, id=0)
-    _qb_project(qb_payload, qb_scales, wq_b, wq_b_scale)
-    return indices, query
-
-
-@pl.jit.incore(level=pl.Level.AIV)
-def _qb_pick_vector(
-    qb_payload: pl.Tensor, qb_scales: pl.Tensor, wq_b: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ], wq_b_scale: pl.Tensor,
-    rope_cos: pl.Tensor, rope_sin: pl.Tensor, scores: pl.Tensor, lengths: pl.Tensor, table: pl.Tensor,
-    requests: pl.Tensor, columns: pl.Scalar[pl.INDEX], shift: pl.Scalar[pl.INT32],
-    num_tokens: pl.Scalar[pl.INT32], indices: pl.Out[pl.Tensor], query: pl.Out[pl.Tensor],
-):
-    pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
-    ring = pl.system.reserve_buffer(name="query_tile", size=16384)
-    pl.system.aiv_initialize_pipe(ring, dir_mask=1, slot_size=8192, slot_num=2, id=0)
-    worker = pl.tile.get_block_idx()
-    lane = pl.tile.get_subblock_idx()
-    if lane == 0:
-        query = _qb_rotate(worker, rope_cos, rope_sin, num_tokens, query, manual_sync=True)
-    else:
-        indices = attention_topk(scores, lengths, table, requests, columns, num_tokens, shift, indices)
-    return indices, query
-
-
-@pl.jit.incore(level=pl.Level.CORE_GROUP)
-def _qb_pick(
-    qb_payload: pl.Tensor, qb_scales: pl.Tensor, wq_b: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ], wq_b_scale: pl.Tensor,
-    rope_cos: pl.Tensor, rope_sin: pl.Tensor, scores: pl.Tensor, lengths: pl.Tensor, table: pl.Tensor,
-    requests: pl.Tensor, columns: pl.Scalar[pl.INDEX], shift: pl.Scalar[pl.INT32],
-    num_tokens: pl.Scalar[pl.INT32], indices: pl.Out[pl.Tensor], query: pl.Out[pl.Tensor],
-):
-    indices, query = _qb_pick_cube(
-        qb_payload, qb_scales, wq_b, wq_b_scale, rope_cos, rope_sin,
-        scores, lengths, table, requests, columns, shift, num_tokens, indices, query,
-    )
-    indices, query = _qb_pick_vector(
-        qb_payload, qb_scales, wq_b, wq_b_scale, rope_cos, rope_sin,
-        scores, lengths, table, requests, columns, shift, num_tokens, indices, query,
-    )
-    return indices, query
-
-
-@pl.jit.inline(auto_scope=False)
-def query_topk(
-    qb_payload: pl.Tensor, qb_scales: pl.Tensor, wq_b: pl.Tensor, wq_b_scale: pl.Tensor,
-    rope_cos: pl.Tensor, rope_sin: pl.Tensor, scores: pl.Tensor, lengths: pl.Tensor, table: pl.Tensor,
-    requests: pl.Tensor, shift: pl.constexpr, num_tokens: pl.Scalar[pl.INT32], indices: pl.Tensor, query: pl.Tensor,
-):
-    """Pair the Q-B cube and RoPE on AIV0 with full attention selection on AIV1."""
-    wq_b_nz: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN, pl.NZ] = wq_b[:, :]
-    # Both refresh types share one mixed kernel, which requires identical physical row strides.
-    columns = pl.tensor.dim(table, 1)
-    flat_table = pl.reshape(table, [pl.tensor.dim(table, 0) * columns])
-    panels = pl.reshape(scores, [pl.tensor.dim(scores, 0) * (pl.tensor.dim(scores, 1) // 128), 128])
-    with pl.spmd(pl.min(32, pl.system.available_cluster_count()), name_hint="query_topk", allow_early_resolve=True):
-        _indices, _query = _qb_pick(
-            qb_payload, qb_scales, wq_b_nz, wq_b_scale, rope_cos, rope_sin,
-            panels, lengths, flat_table, requests, columns, pl.cast(shift, pl.INT32), num_tokens, indices, query,
-        )
 
 
 @pl.jit.inline(auto_scope=False)
