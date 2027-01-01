@@ -319,6 +319,7 @@ def prepare_prefill_inputs(
 ):
     """Plan one chunk, retaining the previous plan's storage and window coverage.
 
+    Reuse a prior plan at its committed end or restart at position zero.
     For external caches without coverage metadata, swa_valid_start declares
     the first readable position in the contiguous prefix ending at start_pos.
     """
@@ -340,6 +341,10 @@ def prepare_prefill_inputs(
     limit = _single(max_seq_len, min(FLASH.max_position_embeddings, max(capacity, end + DECODE_SEQ)))
     if not 0 <= valid_from <= start or not end <= limit <= FLASH.max_position_embeddings:
         raise ValueError("Prompt chunk outside the retained sequence range")
+    if cache_state is not None and "window_valid_end" in cache_state:
+        committed = cache_state["window_valid_end"]
+        if start not in (0, committed):
+            raise ValueError(f"Prior prefill plan requires start_pos=0 or the committed end {committed}")
     if history_tail is None:
         if start and cache_state is not None:
             history_tail = cache_state.get("history_tail")
