@@ -1,0 +1,103 @@
+diff --git a/csrc/buffers/engram.hpp b/csrc/buffers/engram.hpp
+index 3de2f67..f1e9bfe 100644
+--- a/csrc/buffers/engram.hpp
++++ b/csrc/buffers/engram.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+
++#include <algorithm>
+ #include <functional>
+ #include <optional>
+ #include <vector>
+@@ -86,6 +87,27 @@ public:
+         num_engram_sf_packs = num_sf_packs;
+     }
+
++    void initialize_synthetic_storage() {
++        EP_HOST_ASSERT(not destroyed and not num_engram_entries_per_layer.empty());
++        EP_HOST_ASSERT(engram_elem_size == 1 and num_engram_sf_packs > 0);
++        comm::barrier(*context);
++        int64_t entries = 0;
++        for (const auto count: num_engram_entries_per_layer)
++            entries += count;
++        const auto fill = [](void* buffer, int64_t bytes, int value) {
++            constexpr int64_t chunk_size = 1ll << 30;
++            for (int64_t offset = 0; offset < bytes; offset += chunk_size) {
++                const auto count = std::min(chunk_size, bytes - offset);
++                ACL_CHECK(aclrtMemset(math::advance_ptr<void>(buffer, offset), count, value, count));
++            }
++        };
++        // Each FP8 element is finite and each packed UE8M0 scale represents one.
++        fill(context->local_rdma_storage_ptr, entries * engram_hidden, 0x20);
++        fill(math::advance_ptr<void>(context->buffer, num_engram_recv_bytes),
++             entries * num_engram_sf_packs * sizeof(sf_pack_t), 0x7f);
++        comm::barrier(*context);
++    }
++
+     void write(const std::vector<torch::Tensor>& storages,
+                const std::optional<std::vector<torch::Tensor>>& sfs) {
+         EP_HOST_ASSERT(not destroyed);
+diff --git a/csrc/comm/stream.hpp b/csrc/comm/stream.hpp
+index 8326a27..8fd04c0 100644
+--- a/csrc/comm/stream.hpp
++++ b/csrc/comm/stream.hpp
+@@ -29,7 +29,11 @@ static void stream_wait(const c10_npu::NPUStream& stream, const EventHandle& eve
+ }
+
+ static bool is_stream_capturing(const c10_npu::NPUStream& stream) {
+-    return c10_npu::isStreamCapturingMayInitCtx(stream.stream());
++    aclmdlRICaptureStatus status = ACL_MODEL_RI_CAPTURE_STATUS_NONE;
++    aclmdlRI model = nullptr;
++    const auto result = aclmdlRICaptureGetInfo(stream.stream(), &status, &model);
++    TORCH_CHECK(result == ACL_SUCCESS, "aclmdlRICaptureGetInfo failed: ", result);
++    return status == ACL_MODEL_RI_CAPTURE_STATUS_ACTIVE;
+ }
+
+ }  // namespace deep_ep::comm
+diff --git a/csrc/kernels/comm/hcomm.hpp b/csrc/kernels/comm/hcomm.hpp
+index ab1c94a..3d4132c 100644
+--- a/csrc/kernels/comm/hcomm.hpp
++++ b/csrc/kernels/comm/hcomm.hpp
+@@ -24,6 +24,13 @@
+ #include "symmetric.hpp"
+ #include "../../comm/topology.hpp"
+
++#include <dlfcn.h>
++inline HcommResult LocalHcommChannelGetRemoteMems(ChannelHandle ch, uint32_t* n, CommMem** m, char*** t) {
++    using Fn = HcommResult(*)(ChannelHandle, uint32_t*, CommMem**, char***);
++    static const auto f = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "HcommChannelGetRemoteMems"));
++    if (!f) throw std::runtime_error("HcommChannelGetRemoteMems unavailable in the current CANN");
++    return f(ch,n,m,t);
++}
+ namespace deep_ep {
+
+ // Peers share the c10d group name and create buffers in the same order within that group.
+@@ -325,7 +332,7 @@ private:
+         uint32_t num_mems = 0;
+         CommMem* remote_mems = nullptr;
+         char** mem_tags = nullptr;
+-        HCOMM_CHECK(HcommChannelGetRemoteMems(channel, &num_mems, &remote_mems, &mem_tags));
++        HCOMM_CHECK(LocalHcommChannelGetRemoteMems(channel, &num_mems, &remote_mems, &mem_tags));
+
+         uint64_t peer_ptr = 0;
+         int num_matches = 0;
+@@ -423,7 +430,7 @@ private:
+             char** mem_tags = nullptr;
+             CommMem* remote_mems = nullptr;
+             uint32_t num_mems = 0;
+-            HCOMM_CHECK(HcommChannelGetRemoteMems(scaleout_channel_handles[channel_idx], &num_mems, &remote_mems, &mem_tags));
++            HCOMM_CHECK(LocalHcommChannelGetRemoteMems(scaleout_channel_handles[channel_idx], &num_mems, &remote_mems, &mem_tags));
+             EP_HOST_ASSERT(num_mems == 1 and remote_mems != nullptr and mem_tags != nullptr);
+             EP_HOST_ASSERT(mem_tags[0] != nullptr and buffer_uid == mem_tags[0]);
+             EP_HOST_ASSERT(remote_mems[0].addr != nullptr and remote_mems[0].size == static_cast<uint64_t>(num_bytes));
+diff --git a/csrc/python_api.cpp b/csrc/python_api.cpp
+index f16fee6..e80788b 100644
+--- a/csrc/python_api.cpp
++++ b/csrc/python_api.cpp
+@@ -53,5 +53,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+         .def(py::init<int, int, comm::ProcessGroup, int64_t, int64_t, bool, int, bool>())
+         .def_readonly("context", &EngramBuffer::context)
+         .def("set_config", &EngramBuffer::set_config)
++        .def("initialize_synthetic_storage", &EngramBuffer::initialize_synthetic_storage)
+         .def("write", &EngramBuffer::write)
+         .def("fetch", &EngramBuffer::fetch);

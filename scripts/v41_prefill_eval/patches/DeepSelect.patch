@@ -1,0 +1,31 @@
+diff --git a/csrc/api.cpp b/csrc/api.cpp
+index 60cfa2f..df87df9 100644
+--- a/csrc/api.cpp
++++ b/csrc/api.cpp
+@@ -99,10 +99,7 @@ void topk(
+         int64_t cur_stride = tensor.stride(0);
+         uint64_t itemsize = tensor.dtype().itemsize();
+         TORCH_CHECK(cur_stride * itemsize % alignment_requirement_bytes == 0,
+-            std::format("{}.stride(0) (currently {} numbers) must be a multiple of {} Bytes ({} numbers)",
+-                tensor_name, cur_stride,
+-                alignment_requirement_bytes, alignment_requirement_bytes / itemsize
+-            )
++            "invalid row stride: ", tensor_name, ", stride=", cur_stride, ", required bytes=", alignment_requirement_bytes
+         );
+     };
+     check_dim0_stride("input", input, INPUT_STRIDE_ALIGNMENT_REQUIREMENT);
+diff --git a/setup.py b/setup.py
+index 848c1e8..86c91ad 100644
+--- a/setup.py
++++ b/setup.py
+@@ -5,6 +5,9 @@ from pathlib import Path
+
+ from setuptools import setup, find_packages
+
+-import tests.kernelkit as kk
++import importlib.util
++kk_spec=importlib.util.spec_from_file_location("ds_kernelkit_platform", "tests/kernelkit/platform.py")
++kk=importlib.util.module_from_spec(kk_spec)
++kk_spec.loader.exec_module(kk)
+
+ exec(open("deep_select/__version__.py").read())

@@ -1,0 +1,22 @@
+diff --git a/src/ir/transforms/init_memref.cpp b/src/ir/transforms/init_memref.cpp
+index 23428b1..4acc51c 100644
+--- a/src/ir/transforms/init_memref.cpp
++++ b/src/ir/transforms/init_memref.cpp
+@@ -720,6 +720,8 @@ class DeclaredAllocCollector : public IRVisitor {
+ // Mutator to initialize MemRef for variables
+ class InitMemRefMutator : public IRMutator {
+  public:
++  using IRMutator::RemapTypeViaVisitor;
++
+   InitMemRefMutator(const DeclaredAllocMap& declared_allocs, const backend::Backend* target,
+                     FunctionType func_type, ProgramPtr program, const VectorCastAlignment& align_vectors)
+       : declared_allocs_(declared_allocs),
+@@ -1539,6 +1541,8 @@ FunctionPtr TransformInitMemRef(const FunctionPtr& func, const ProgramPtr& progr
+   auto result_func = MutableCopy(normalized_func);
+   result_func->params_ = new_params;
+   result_func->body_ = new_body;
++  // Dynamic return extents must refer to the newly allocated parameters.
++  for (auto& type : result_func->return_types_) type = mutator.RemapTypeViaVisitor(type);
+   // The custom function rebuild bypasses IRMutator::VisitFunction. Keep
+   // parameter-valued attrs (including external return contracts) attached to
+   // the fresh Vars whose tensor types now carry memory references.

@@ -1,0 +1,45 @@
+diff --git a/csrc/apis/aclnn.hpp b/csrc/apis/aclnn.hpp
+index b00efdb..b7672f3 100644
+--- a/csrc/apis/aclnn.hpp
++++ b/csrc/apis/aclnn.hpp
+@@ -8,7 +8,9 @@
+ #include <aclnnop/aclnn_matmul.h>
+ #include <aclnnop/aclnn_batch_matmul.h>
+ #include <aclnnop/aclnn_addmm.h>
++#if __has_include(<aclnnop/aclnn_gemm_syrk.h>)
+ #include <aclnnop/aclnn_gemm_syrk.h>
++#endif
+
+ #include <deep_jit/backend/ascend/driver.hpp>
+ #include <deep_jit/utils/exception.hpp>
+@@ -262,6 +264,7 @@ inline constexpr auto aclnn_bf16_gemm_tn = aclnn_bf16_gemm<true, true>;
+ inline constexpr auto aclnn_bf16_gemm_tt = aclnn_bf16_gemm<true, false>;
+
+ // D = A @ A.mT for BF16 A and D, with either 2D or batched 3D tensors.
++#if __has_include(<aclnnop/aclnn_gemm_syrk.h>)
+ static void batched_syrk(const torch::Tensor& a, const torch::Tensor& d) {
+     DJ_HOST_ASSERT(a.dim() == 2 or a.dim() == 3);
+     DJ_HOST_ASSERT(d.dim() == a.dim());
+@@ -303,6 +306,10 @@ static void batched_syrk(const torch::Tensor& a, const torch::Tensor& d) {
+     DJ_ACL_CHECK(aclnnGemmSyrk(ws_ptr, ws_size, executor, get_current_npu_stream()));
+ }
+
++#else
++static void batched_syrk(const torch::Tensor&, const torch::Tensor&) { TORCH_CHECK(false,"CANN has no aclnnGemmSyrk"); }
++#endif
++
+ static void batched_symm(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d) {
+     for (const auto& tensor : {a, b, d})
+         DJ_HOST_ASSERT(tensor.dim() == 2 or tensor.dim() == 3);
+diff --git a/setup.py b/setup.py
+index f3529fd..09ee425 100644
+--- a/setup.py
++++ b/setup.py
+@@ -9,7 +9,6 @@ from pathlib import Path
+ from setuptools import find_packages
+ from setuptools.command.build_py import build_py
+ from torch.utils.cpp_extension import CppExtension, BuildExtension
+-from scripts.generate_pyi import generate_pyi_file
+
+
+ DG_SKIP_BUILD = int(os.getenv('DG_SKIP_BUILD', '0')) == 1

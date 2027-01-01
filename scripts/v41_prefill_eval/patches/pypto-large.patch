@@ -1,0 +1,62 @@
+--- a/models/deepseek_v4_1_flash/config.py
++++ b/models/deepseek_v4_1_flash/config.py
+@@ -259,7 +259,7 @@
+ # Retain every verified row until acceptance selects the next decode position.
+ STATE_CAPACITY = (DECODE_SEQ + 7) // 8 * 8
+ DECODE_MAX_TOKENS = DECODE_BATCH * DECODE_SEQ
+-PREFILL_MAX_TOKENS = 8192
++PREFILL_MAX_TOKENS = 16384
+ WINDOW_CACHE_GROUP = 32
+ COMPRESSED_CACHE_GROUP = 16
+ INDEX_CACHE_GROUP = 32
+--- a/models/deepseek_v4_1_flash/prefill_indexer.py
++++ b/models/deepseek_v4_1_flash/prefill_indexer.py
+@@ -290,7 +290,7 @@
+ @pl.jit.inline(auto_scope=False)
+ def dense_prefill_tile(keys: pl.Scalar[pl.INDEX]):
+     """Budget 512 MiB for BF16 scores, keeping query slices aligned to the M256 projection."""
+-    width = pl.max(256, (pl.min(keys, MAX_REQUEST_KEYS) + 255) // 256 * 256)
++    width = pl.max(256, (pl.min(keys, 131072) + 255) // 256 * 256)
+     tiles = (512 * 1024 * 1024 // (256 * 2)) // width
+     return 256 * pl.min(4, pl.max(1, tiles))
+
+@@ -315,7 +315,7 @@
+     """
+     tokens = num_tokens
+     # Stores are relative to ks. Only the scheduler needs the aggregate key count.
+-    logits_width = (pl.min(num_kv_tokens, MAX_REQUEST_KEYS) + 255) // 256 * 256
++    logits_width = (pl.min(num_kv_tokens, 131072) + 255) // 256 * 256
+     logits = pl.create_tensor([tokens, logits_width], dtype=pl.BF16)
+     # Only C1A shares a query block across groups. C2A retains the Q-only launch and kernel.
+     blocks = pl.max(1, (tokens + 15) // 16)
+@@ -390,7 +390,7 @@
+     with pl.spmd(workers, name_hint="prefill_dense_select", deps=[scored]) as selected:
+         _selected_output = deep_select(logits, klen, ks, output, INDEX_TOPK, num_tokens, 1)
+     # Include the partial block at the causal boundary.
+-    row_keys = pl.min(num_kv_tokens, MAX_REQUEST_KEYS)
++    row_keys = pl.min(num_kv_tokens, 131072)
+     block_count = pl.max(1, (row_keys + CANDIDATE_BLOCK_SIZE - 1) // CANDIDATE_BLOCK_SIZE)
+     block_width = (block_count + 511) // 512 * 512
+     block_scores = pl.create_tensor([num_tokens, block_width], dtype=pl.BF16)
+--- a/models/deepseek_v4_1_flash/kernels/mhc.cpp
++++ b/models/deepseek_v4_1_flash/kernels/mhc.cpp
+@@ -261,7 +261,7 @@
+ // agree on which tiles to project. A typical request contributes one contiguous
+ // suffix. Disjoint runs in one tile, duplicates and holes retain gather semantics.
+ struct ReplayPlan {
+-    static constexpr uint32_t kMaxRows = 8192;  // PREFILL_MAX_TOKENS, 1 KiB per core.
++    static constexpr uint32_t kMaxRows = 16384;  // PREFILL_MAX_TOKENS, 1 KiB per core.
+     static constexpr uint32_t kScattered = BLOCK_M + 1;
+     struct Span {
+         uint16_t destination;
+--- a/models/deepseek_v4_1_flash/kernels/megamoe.cpp
++++ b/models/deepseek_v4_1_flash/kernels/megamoe.cpp
+@@ -727,7 +727,7 @@
+ constexpr uint8_t kMetadataPrefixesReady = 1, kMetadataComplete = 2;
+ constexpr uint32_t kNumMaxExperts = 1024, kNumMaxLocalExperts = 512;
+ constexpr uint32_t kMaxNumRanks = 8;
+-constexpr uint32_t kMaxTokensPerRank = 8192;
++constexpr uint32_t kMaxTokensPerRank = 16384;
+ // A full 256-request decode verifies four rows per request. Keep this
+ // bound common to Cube scheduling, vector dispatch and the combine mask.
+ constexpr uint32_t kLowLatencyTokenLimit = 1024;

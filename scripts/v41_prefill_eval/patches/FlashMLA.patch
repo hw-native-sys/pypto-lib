@@ -1,0 +1,13 @@
+diff --git a/csrc/ascend_kernels/prefill/sparse/kernel_body.h b/csrc/ascend_kernels/prefill/sparse/kernel_body.h
+index a560596..87e410f 100644
+--- a/csrc/ascend_kernels/prefill/sparse/kernel_body.h
++++ b/csrc/ascend_kernels/prefill/sparse/kernel_body.h
+@@ -1384,7 +1384,7 @@ __aicore__ void Kernel<CONFIG>::sparse_attn_fwd_kernel_devfunc(const Params para
+             if (partial_kv_block_idx % (INDEX_BLOCK_SIZE / B_TOPK) != 0)
+                 return;
+
+-            asc_dcci_entire_ub();
++            dcci((__ubuf__ int64_t*)0, cache_line_t::ENTIRE_DATA_CACHE, dcci_dst_t::CACHELINE_UB);
+
+             uint32_t topk_length = IS_DECODE && is_extra_kv ? args.extra_topk_length : args.topk_length;
+             uint32_t valid_len = topk_length - partial_kv_block_idx * B_TOPK;
