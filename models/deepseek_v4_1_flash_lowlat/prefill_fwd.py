@@ -87,21 +87,22 @@ from .prefill_cp_allgather import (
 )
 from .prefill_indexer import prefill_rows_cp
 from .prefill_moe import local_active_rows
-from .prefill_utils import (
-    HIST_DYN,
-    MAIN_DYN,
-    PREFILL_MAX_TOKENS,
-    _quantize_latent,
-    make_prefill_plan,
-    pack_prefill_cache,
-    paged_slots,
+from .prefill_attention import HIST_DYN, MAIN_DYN, _quantize_latent
+from .prefill_hc import (
     prefill_hc_capture_indexed,
     prefill_hc_head_norm,
     prefill_hc_post,
     prefill_hc_pre,
+    prefill_mega_mhc,
+)
+from .prefill_utils import (
+    PREFILL_MAX_TOKENS,
+    make_prefill_plan,
+    pack_prefill_cache,
+    paged_slots,
     prefill_head_tail_rows,
     prefill_index_metadata,
-    prefill_mega_mhc,
+    prefill_page_tables,
     prefill_ring_heap,
     prefill_store_tail,
     prefill_window_pages,
@@ -111,7 +112,7 @@ from .qkv_proj_rope import _window_postprocess, golden_rope_interleave
 from .quant import _quantize_mxfp8_activation, unpack_fp8_nz
 from .rmsnorm import golden_rms_norm, rms_norm
 from .rope_tables import ROPE_ROWS_DYN, prepare_forward_rope_tables
-from .prefill_swa import prefill_swa
+from .prefill_swa import _fp4_keys, prefill_swa, rotate_tail
 from .prefill_c2a_full import c2a_full_workspace, prefill_c2a_full
 from .prefill_c1a_full import c1a_full_workspace, prefill_c1a_full, prefill_publish_decoder
 from .prefill_c1a_reindex import c1a_reindex_workspace, allocate_reindex_metadata, prefill_c1a_reindex
@@ -307,7 +308,7 @@ def prepare_prefill_inputs(
     max_seq_len=None,
     cache_state=None,
     window_block_table=None,
-    swa_valid_start=0,
+    swa_valid_start=None,
     history_tail=None,
     dspark=False,
     tp_size=TP_SIZE,
@@ -316,7 +317,11 @@ def prepare_prefill_inputs(
     engram_primes=None,
     engram_offsets=None,
 ):
-    """Plan one prompt chunk. Local fields use a leading TP axis and cache tensors retain their storage."""
+    """Plan one chunk, retaining the previous plan's storage and window coverage.
+
+    For external caches without coverage metadata, swa_valid_start declares
+    the first readable position in the contiguous prefix ending at start_pos.
+    """
     if embedding_ids is None and prompt_ids is None:
         prompt_ids, embedding_weight = embedding_weight, None
     if prompt_ids is not None and embedding_ids is not None:
@@ -354,33 +359,18 @@ def prepare_prefill_inputs(
             raise ValueError("Pass one rank's retained caches to the host planner")
         pages = cache_state["compressed_cache_pool"].shape[0] // 5
         window_pages = cache_state["window_cache_pool"].shape[0] // N_LAYERS
-    if window_block_table is None and cache_state is not None:
-        window_block_table = cache_state.get("target_window_table")
-    if window_block_table is None:
-        window_block_table = torch.arange(window_pages, dtype=torch.int32)[None]
-    if (
-        window_block_table.ndim != 2
-        or window_block_table.shape[0] != 1
-        or window_block_table.dtype != torch.int32
-    ):
-        raise ValueError("Expected one INT32 window page table")
-    if cache_state is None:
-        window_pages = window_block_table.shape[-1]
-    prefix = torch.arange(pages, dtype=torch.int32)[None]
-    draft_pages = (
-        window_pages if cache_state is None or not dspark else cache_state["draft_window_cache"].shape[1]
-    )
-    values = dict(
-        target_window_table=window_block_table,
-        target_c2a_table=prefix,
-        target_c1a_table=prefix,
-        c2a_index_block_table=prefix,
-        c1a_index_block_table=prefix,
-        state_block_table=torch.zeros(1, 1, dtype=torch.int32),
-    )
+    if window_block_table is not None:
+        if window_block_table.ndim != 2 or window_block_table.dtype != torch.int32:
+            raise ValueError("Expected an INT32 window page table")
+        if cache_state is None:
+            window_pages = window_block_table.shape[-1]
+    draft_pages = None
     if dspark:
-        values["draft_table"] = torch.arange(draft_pages, dtype=torch.int32).reshape(1, 1, -1).repeat(3, 1, 1)
-    for name, (shape, dtype) in _cache_layout(pages, window_pages, draft_pages if dspark else None).items():
+        draft_pages = window_pages if cache_state is None else cache_state["draft_window_cache"].shape[1]
+    values = prefill_page_tables(
+        pages, window_pages, draft_pages, cache_state=cache_state, window_block_table=window_block_table
+    )
+    for name, (shape, dtype) in _cache_layout(pages, window_pages, draft_pages).items():
         values[name] = _new_cache(name, shape, dtype) if cache_state is None else cache_state[name]
     validate_prefill_caches(values, max_seq_len=limit, dspark=dspark, tp_size=tp_size)
     if embedding_weight is not None:
@@ -406,7 +396,27 @@ def prepare_prefill_inputs(
     local = prefill_rows_cp(capacity, tp_size)
     total = local * tp_size
     draft_rows = min((local + 15) // 16 * 16, WINDOW)
-    hist = max(1, min(start, WINDOW - 1))
+
+    def covered_start(field, published):
+        """Extend the new suffix only across contiguous retained rows."""
+        if cache_state is None:
+            return published
+        if "window_valid_end" not in cache_state:
+            return valid_from if swa_valid_start is not None and published == start else published
+        first = cache_state.get(field, published)
+        if first <= published <= cache_state["window_valid_end"]:
+            return max(first, valid_from)
+        return published
+
+    encoder_start = covered_start("encoder_window_valid_start", start)
+    decoder_start = covered_start("window_valid_start", end - replay)
+    values["encoder_window_valid_start"] = max(encoder_start, end - WINDOW)
+    values["window_valid_start"] = max(encoder_start, decoder_start, end - WINDOW)
+    if dspark:
+        draft_start = covered_start("draft_window_valid_start", end - replay)
+        values["draft_window_valid_start"] = max(draft_start, end - WINDOW)
+    values["window_valid_end"] = end
+    hist = max(1, min(end - replay, WINDOW - 1))
     values.update(
         counts=torch.zeros(2 + tp_size, dtype=torch.int32),
         embedding_ids=torch.full((total,), -1, dtype=torch.int32),
@@ -432,30 +442,33 @@ def prepare_prefill_inputs(
     for stage, n in enumerate((count, replay)):
         positions = torch.arange(end - n, end, dtype=torch.int32)
         requests = torch.zeros_like(positions)
-        lower = end - n if stage and replay != count else valid_from
+        lower = decoder_start if stage else encoder_start
         slots, window, _ = window_metadata(
-            positions, requests, window_block_table, rolling=True, swa_valid_starts=torch.tensor([lower])
+            positions,
+            requests,
+            values["target_window_table"],
+            rolling=True,
+            swa_valid_starts=torch.tensor([lower]),
         )
         slots = prefill_store_tail(slots, [n])
         ratio = 2 - stage
+        prefix = values["target_c1a_table" if stage else "target_c2a_table"]
         planned, history_slots, main = make_prefill_plan(
-            window, [n], [end - n], max(hist, min(end - n, 127)), prefix, ratio, end, pages * (128 // ratio)
+            window, [n], [end - n], hist, prefix, ratio, end, pages * (BLOCK_SIZE // ratio)
         )
-        if stage and replay != count:
-            missing = max(hist, min(end - n, 127)) - hist
-            planned = torch.where(planned >= 0, planned - missing, planned)
         values["position_ids"][stage, :n] = positions
         values["window_slots"][stage, :n] = slots
         values["window_indices"][stage, :n] = planned
-        values["history_slots"][stage] = history_slots[:hist]
+        values["history_slots"][stage] = history_slots
         values["main_slots"][stage] = main
         if not stage:
-            for key, divisor in (("c2a_compressed_slots", 2), ("c1a_compressed_slots", 1)):
+            for family, divisor in (("c2a", 2), ("c1a", 1)):
                 target = torch.full((capacity,), -1, dtype=torch.int64)
-                target[:n] = paged_slots(positions, requests, prefix, 128 // divisor, divisor, True)
-                values[key] = target
+                table = values[f"target_{family}_table"]
+                target[:n] = paged_slots(positions, requests, table, BLOCK_SIZE // divisor, divisor, True)
+                values[f"{family}_compressed_slots"] = target
         else:
-            draft_table = torch.arange(draft_pages, dtype=torch.int32)[None]
+            draft_table = values["draft_table"][0] if dspark else values["target_window_table"]
             draft = prefill_store_tail(paged_slots(positions, requests, draft_table, rolling=True), [n])
             values["draft_context_slots"][:n] = draft
         ranges = torch.stack(prefill_index_metadata([n], [end - n], ratio, n))
@@ -2965,6 +2978,9 @@ def l3_prefill_fwd_dspark(
         )
 
 
+SMOKE_PROJECTION_WEIGHT = 1 / 128
+
+
 def _smoke_weight(name, shape, dtype):
     """Use a nonzero embedding and an NZ vocabulary column with a unique greedy winner."""
     if name == "lm_head_weight":
@@ -2989,8 +3005,71 @@ def _smoke_weight(name, shape, dtype):
         "c2a_compressor_wkv",
         "index_wk",
     ):
-        return lambda: torch.full(shape, 1 / 128, dtype=torch.float32).to(dtype)
+        return lambda: torch.full(shape, SMOKE_PROJECTION_WEIGHT, dtype=torch.float32).to(dtype)
     return SparseZero(shape, dtype) if name.startswith("routed_w") else 0
+
+
+def check_smoke_caches(tensors, *, dspark):
+    """Check every rank's published records and the untouched rows of each rolling window."""
+
+    # Constant positive embeddings and zero sublayer outputs leave equal HC streams.
+    # Unit-gain RMSNorm rounds each constant projection to BF16 ones before RoPE.
+    def rotated(positions, profile, width):
+        unit = torch.ones(len(positions), width, dtype=torch.bfloat16)
+        cos = tensors["freqs_cos"][0, profile, positions]
+        sin = tensors["freqs_sin"][0, profile, positions]
+        return rotate_tail(unit, cos, sin)
+
+    def check(name, actual, expected):
+        if not torch.equal(actual, expected.expand_as(actual)):
+            raise RuntimeError(f"Incorrect prefill smoke records in {name}")
+
+    def window(name, banks, positions, slots, profile):
+        live = slots >= 0
+        records = pack_prefill_cache(rotated(positions[live], profile, HEAD_DIM))
+        # Empty windows have zero payload bytes and unit BF16 scales.
+        expected = _new_cache(name, banks.shape[-2:], torch.uint8)
+        expected[slots[live]] = records
+        check(name, banks, expected)
+
+    positions = tensors["position_ids"][0].long()
+    slots = tensors["window_slots"][0]
+    target = tensors["window_cache_pool"].view(P, N_LAYERS, -1, WINDOW_CACHE_BYTES)
+    window("window_cache_pool", target[:, :2], positions[0], slots[0], 0)
+    window("window_cache_pool", target[:, 2:20], positions[0], slots[0], 1)
+    window("window_cache_pool", target[:, 20:], positions[1], slots[1], 1)
+    if dspark:
+        draft = tensors["draft_window_cache"].view(P, DSPARK_DRAFT_LAYERS, -1, WINDOW_CACHE_BYTES)
+        draft_positions = tensors["draft_positions"].flatten().long()
+        window("draft_window_cache", draft, draft_positions, tensors["draft_slots"][0], 0)
+
+    pages = tensors["compressed_cache_pool"].shape[1] // 5
+    for family, ratio in (("c2a", 2), ("c1a", 1)):
+        mapping = tensors[f"{family}_compressed_slots"][0]
+        live = mapping >= 0
+        if not live.any():
+            continue
+        # C2A publishes completed pairs with the even token's rotary position.
+        pos = positions[0, live] - (ratio - 1)
+        records = pack_prefill_cache(rotated(pos, 1, HEAD_DIM), ratio)
+        keys, scales = _fp4_keys(rotated(pos, 1, INDEX_DIM))
+        for name, expected in (
+            ("compressed_cache_pool", records),
+            ("index_cache_pool", keys),
+            ("index_cache_scale_pool", scales),
+        ):
+            pool = tensors[name].view(torch.uint8)
+            if ratio == 2:
+                banks = pool[:, : 3 * pages].view(P, C2A_SOURCE_COUNT, -1, expected.shape[-1])
+            else:
+                banks = pool[:, 3 * pages :].view(P, 1, -1, expected.shape[-1])
+            check(f"{family} {name}", banks.index_select(2, mapping[live]), expected)
+
+    # The state ring holds raw KV and gate projections before pair pooling.
+    tail = positions[0, positions[0] >= 0][-STATE_CAPACITY:]
+    state = torch.zeros(STATE_CAPACITY, STATE_WIDTH)
+    state[tail % STATE_CAPACITY, :HEAD_DIM] = D * SMOKE_PROJECTION_WEIGHT
+    check("state_cache_pool", tensors["state_cache_pool"], state)
 
 
 def build_tensor_specs(args=None, *, dspark=False, retain_caches=True, max_seq_len=None, inputs=None):
@@ -3116,7 +3195,10 @@ def main():
     devices = [int(i) for i in args.device.split(",")]
     if len(devices) != P or len(set(devices)) != P or min(devices) < 0:
         parser.error("Specify one distinct nonnegative device ID per rank")
-    specs = build_tensor_specs(args, dspark=args.dspark)
+    try:
+        specs = build_tensor_specs(args, dspark=args.dspark)
+    except ValueError as error:
+        parser.error(str(error))
     config = dict(
         backend_type=args.platform,
         execution_mode=False,
@@ -3143,6 +3225,7 @@ def main():
         raise SystemExit(result.error or 1)
     if not args.compile_only:
         outputs = result.tensors
+        check_smoke_caches(outputs, dspark=args.dspark)
         if not (outputs["sampled_ids"] == 1).all():
             raise RuntimeError("Prefill smoke case missed the expected greedy token")
         for key in ("hidden_states", "logits"):

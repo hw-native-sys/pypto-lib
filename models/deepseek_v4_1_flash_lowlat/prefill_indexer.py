@@ -10,48 +10,30 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 import numpy as np
 import pypto.language as pl
 import torch
-from pypto.runtime import pto_isa_include_dir
-
-from models.deepseek_v4_1_flash.kernel_source import materialize_kernel_source as _materialize
 
 from .config import FLASH, TP_SIZE
 from .gemm import golden_mxfp8_linear_grouped_sum
 from .qkv_proj_rope import golden_rope_interleave
+from .prefill_utils import (
+    FLASH_KERNELS_DIR,
+    INCLUDES as LI_INCLUDES,
+    TP_KERNELS_DIR,
+    materialize_kernel_source,
+    pack_fp4_cache,
+)
 from .quant import (
-    FP4_VALUES,
     decode_e8m0,
-    pack_fp4_e2m1,
     quantize_mxfp8_upward_e8m0,
     unpack_fp4_e2m1,
     unpack_fp8_nz,
     unpack_mx_b_scale,
 )
 from .rmsnorm import golden_rms_norm
-
-FLASH_KERNELS_DIR = Path(__file__).resolve().parent.parent / "deepseek_v4_1_flash" / "kernels"
-TP_KERNELS_DIR = Path(__file__).resolve().parent / "kernels"
-CANN = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest"))
-LI_INCLUDES = (
-    pto_isa_include_dir(),
-    FLASH_KERNELS_DIR,
-    TP_KERNELS_DIR,
-    CANN / "asc",
-    CANN / "asc/include/basic_api",
-    CANN / "asc/include",
-    CANN / "include",
-)
-
-
-def materialize_kernel_source(text: str, *dependencies: Path) -> Path:
-    """Disable device assertion strings before including any PTO headers."""
-    guard = "#if defined(__CCE_AICORE__) && !defined(NDEBUG)\n#define NDEBUG\n#endif\n"
-    return _materialize(guard + text, *dependencies)
 
 
 def projection_source(stage: str, tp: int) -> Path:
@@ -949,21 +931,6 @@ def unpack_bf16_nz(weight: torch.Tensor) -> torch.Tensor:
     *leading, k, n = weight.shape
     blocked = weight.reshape(*leading, n // 16, k // 16, 16, 16)
     return blocked.movedim(-4, -2).contiguous().reshape(weight.shape)
-
-
-def pack_fp4_cache(values, scale, *, round_to_even=True):
-    """Pack E2M1 with the source layer's tie rule and signed zero."""
-    grouped = values.float().unflatten(-1, (scale.shape[-1], -1))
-    normalized = (grouped / scale.float().unsqueeze(-1)).flatten(-2)
-    levels = FP4_VALUES[:8].to(values.device)
-    boundaries = (levels[1:] + levels[:-1]) / 2
-    magnitude = normalized.abs()
-    lower = torch.bucketize(magnitude, boundaries)
-    if round_to_even:
-        tie_up = (magnitude == boundaries[lower.clamp_max(6)]) & ((lower & 1) != 0)
-        lower = lower + tie_up
-    indices = lower.to(torch.uint8) | (normalized.signbit().byte() << 3)
-    return pack_fp4_e2m1(indices)
 
 
 def golden_index_query_and_weights(x, qr, wq_b, wq_b_scale, weights_proj, cos, sin):

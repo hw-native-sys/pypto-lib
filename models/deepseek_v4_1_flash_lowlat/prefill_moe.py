@@ -39,11 +39,18 @@ from .config import (
 )
 from .hc import golden_hc_mixes, golden_hc_norm
 from .moe_tp import golden_moe_partial, golden_routes
-from .prefill_cp_allgather import _acquire_after, _publish_ready, _wait_peers, prefill_cp_ready
+from .prefill_cp_allgather import (
+    _acquire_after,
+    _publish_ready,
+    _wait_peers,
+    prefill_cp_ready,
+    retire_prefill_signals,
+)
 from .prefill_utils import (
     FLASH_KERNELS_DIR,
     INCLUDES,
     PREFILL_MAX_TOKENS,
+    compare_prefill_rows,
     materialize_kernel_source,
     prefill_head_tail_rows,
 )
@@ -745,6 +752,8 @@ def l2_prefill_moe(
         rank,
         1,
     )
+    retire_prefill_signals(output, arrived, 0, rank, TP_SIZE, True)
+    retire_prefill_signals(output, scatter_arrived, 0, rank, TP_SIZE, True)
 
 
 @pl.jit.host
@@ -960,8 +969,16 @@ def build_tensor_specs(num_tokens: int = TOKENS):
     return operator_specs(l3_prefill_moe, initial)
 
 
+def compare_moe_output(actual, expected, *, inputs, **kwargs):
+    from golden import ratio_reldiff
+
+    rows = prefill_head_tail_rows([int(inputs["num_tokens"][0])], TP_SIZE)
+    compare = ratio_reldiff(diff_thd=3e-3, pct_thd=0.02)
+    return compare_prefill_rows(actual, expected, map(len, rows), compare, inputs=inputs, **kwargs)
+
+
 def main():
-    from golden import ratio_allclose, ratio_reldiff, run
+    from golden import ratio_allclose, run
 
     parser = argparse.ArgumentParser(description=__doc__, parents=[_shape_parser])
     parser.add_argument("-p", "--platform", choices=("a5",), default="a5")
@@ -983,7 +1000,7 @@ def main():
         "next_post_mix": compare_mix,
         "next_residual_mix": compare_mix,
         "next_residual": ratio_allclose(atol=5e-4, rtol=8e-3),
-        "output": ratio_reldiff(diff_thd=3e-3, pct_thd=0.02),
+        "output": compare_moe_output,
     }
     result = run(
         fn=l3_prefill_moe,

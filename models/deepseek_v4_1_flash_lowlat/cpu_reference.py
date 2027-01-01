@@ -21,11 +21,26 @@ import torch.nn.functional as F
 
 from .comm_mesh import golden_comm, golden_mesh, mesh_case_inputs
 from .config import (
-    C1A_STORAGE_ROWS, C2A_STORAGE_ROWS, D, DRAFT_T, FLASH, ROUTED_INTER_TILE, ROUTED_NZ, ROUTED_W13_N_TILE,
-    ROUTED_W2_N_TILE, T, T_PAD, TP_SIZE,
+    C1A_STORAGE_ROWS,
+    C2A_STORAGE_ROWS,
+    D,
+    DRAFT_T,
+    FLASH,
+    ROUTED_INTER_TILE,
+    ROUTED_NZ,
+    ROUTED_W13_N_TILE,
+    ROUTED_W2_N_TILE,
+    T,
+    T_PAD,
+    TP_SIZE,
 )
 from .decode_metadata import (
-    ROWS, SAMPLED_IDS_PAD, STATE_PROPOSAL_START, STATE_TOKEN_WIDTH, _accepted_token, _commit_prefix,
+    ROWS,
+    SAMPLED_IDS_PAD,
+    STATE_PROPOSAL_START,
+    STATE_TOKEN_WIDTH,
+    _accepted_token,
+    _commit_prefix,
 )
 from .engram import KV_OUT, golden_engram_projection
 from .hc import golden_hc_post
@@ -33,8 +48,16 @@ from .input_pack import prepare_compressed_lens
 from .moe_tp import golden_moe_partial, golden_routes
 from .o_proj_tp import golden_o_partial
 from .quant import (
-    FP4_VALUES, interleave_w13, pack_fp4_panels, pack_fp4_w13_lanes, pack_fp8_nz, pack_mx_b_scale,
-    pack_mx_b_scale_banks, pack_routed_nz, unpack_fp4_panels, unpack_fp4_w13_lanes,
+    FP4_VALUES,
+    interleave_w13,
+    pack_fp4_panels,
+    pack_fp4_w13_lanes,
+    pack_fp8_nz,
+    pack_mx_b_scale,
+    pack_mx_b_scale_banks,
+    pack_routed_nz,
+    unpack_fp4_panels,
+    unpack_fp4_w13_lanes,
 )
 from .tp_embedding import embedding_case_ids, golden_embedding
 from .validation import operator_specs
@@ -92,7 +115,9 @@ def check_collectives(tp):
         hc_sum[hc_rows:] = 0
         value = hc_sum.float()[:, None] * post[:, :, None]
         for k in range(FLASH.hc_mult):
-            value = torch.addcmul(value.double(), residual[:, k:k + 1].double(), comb[:, k, :, None].double()).float()
+            value = torch.addcmul(
+                value.double(), residual[:, k : k + 1].double(), comb[:, k, :, None].double()
+            ).float()
         residual = value
         torch.testing.assert_close(states[:, step], residual.expand(tp, -1, -1, -1), rtol=0, atol=0)
 
@@ -121,7 +146,9 @@ def check_projection():
     wa = weight((groups, dim * heads // groups, lora))
     wb = weight((groups * lora, D))
     real, imag = attended[..., -64:].float().unflatten(-1, (-1, 2)).unbind(-1)
-    tail = torch.stack((real * cos[:, None] + imag * sin[:, None], imag * cos[:, None] - real * sin[:, None]), -1)
+    tail = torch.stack(
+        (real * cos[:, None] + imag * sin[:, None], imag * cos[:, None] - real * sin[:, None]), -1
+    )
     rotated = torch.cat((attended[..., :-64], tail.flatten(-2).bfloat16()), -1).reshape(T, groups, -1)
     latent = torch.einsum("tgi,gio->tgo", activation(rotated), dense(wa)).bfloat16()
     features = activation(latent.flatten(1))
@@ -167,7 +194,9 @@ def check_w13_lanes():
                 cols = slice(panel * 64, (panel + 1) * 64)
                 pair = torch.cat((gate[..., rows, cols], up[..., rows, cols]), dim=-1)
                 expected = pair[..., ::2] | (pair[..., 1::2] << 4)
-                torch.testing.assert_close(lanes[..., panel, lane, block * 128:(block + 1) * 128, :], expected)
+                torch.testing.assert_close(
+                    lanes[..., panel, lane, block * 128 : (block + 1) * 128, :], expected
+                )
     for actual, codes in zip(unpack_fp4_w13_lanes(lanes), (gate, up)):
         torch.testing.assert_close(actual.view(torch.int32), FP4_VALUES[codes.long()].view(torch.int32))
 
@@ -199,9 +228,10 @@ def check_moe():
         torch.testing.assert_close(weights, coeff)
         residual = torch.randn(rows, 4, D)
         post, comb = torch.rand(rows, 4), torch.rand(rows, 4, 4)
-        for tp in ((8,) if ROUTED_NZ else (2, 4, 8)):
-            routed_out = torch.stack([expert_output([(w[e], s[e]) for w, s in routed], tp)
-                                      for e in range(experts)], 2)
+        for tp in (8,) if ROUTED_NZ else (2, 4, 8):
+            routed_out = torch.stack(
+                [expert_output([(w[e], s[e]) for w, s in routed], tp) for e in range(experts)], 2
+            )
             local = expert_output(shared, tp)[:, :rows].clone()
             for expert in dict.fromkeys(idx.flatten().tolist()):
                 token, route = (idx == expert).nonzero(as_tuple=True)
@@ -210,6 +240,7 @@ def check_moe():
             ref_hc = torch.einsum("tsi,tso->toi", residual, comb) + expected[:, None] * post[:, :, None]
             partials = []
             for rank in range(tp):
+
                 def shard(banks):
                     data = []
                     for proj, (value, scale) in enumerate(banks):
@@ -232,13 +263,21 @@ def check_moe():
                         down = pack_fp4_panels(w2, 256)
                         if ROUTED_NZ:
                             gate_up, down = pack_routed_nz(gate_up, down)
-                        return (gate_up, pack_mx_b_scale_banks(interleave_w13(s1, s3)), down, pack_mx_b_scale_banks(s2))
+                        return (
+                            gate_up,
+                            pack_mx_b_scale_banks(interleave_w13(s1, s3)),
+                            down,
+                            pack_mx_b_scale_banks(s2),
+                        )
                     return data
+
                 # Both expert paths consume the independently checked routing coefficients.
                 partials.append(golden_moe_partial(x[:rows], idx, coeff, shard(routed), shard(shared)))
             actual = golden_mesh(partials).float()
             torch.testing.assert_close(actual, expected.bfloat16().float(), rtol=0.008, atol=0.0002)
-            torch.testing.assert_close(golden_hc_post(actual, residual, post, comb), ref_hc, rtol=0.008, atol=0.007)
+            torch.testing.assert_close(
+                golden_hc_post(actual, residual, post, comb), ref_hc, rtol=0.008, atol=0.007
+            )
 
 
 def test_tp8_routed_nz():
@@ -263,7 +302,9 @@ def test_engram_projection():
     generator = torch.Generator().manual_seed(41)
     k = 128
     activation = torch.randint(-4, 5, (2, 6, k), generator=generator).float()
-    weight = torch.randint(-4, 5, (2, k, KV_OUT), dtype=torch.int8, generator=generator).to(torch.float8_e4m3fn)
+    weight = torch.randint(-4, 5, (2, k, KV_OUT), dtype=torch.int8, generator=generator).to(
+        torch.float8_e4m3fn
+    )
     codes = torch.randint(124, 131, (2, k // 32, KV_OUT), dtype=torch.uint8, generator=generator)
     scales = (codes.float() - 127).exp2().repeat_interleave(32, dim=1)
     expected = (activation @ (weight.float() * scales)).bfloat16()
@@ -305,7 +346,7 @@ def test_long_context_specs():
         assert (meta[:, state.STATE_ANCHOR] == start_pos).all()
         assert (meta[:, state.STATE_COMMITTED] == start_pos).all()
         assert (meta[:, state.STATE_LIMIT] == limit).all()
-        assert (meta[:, state.STATE_ENGRAM_HISTORY_START:state.STATE_META_WIDTH] == -1).all()
+        assert (meta[:, state.STATE_ENGRAM_HISTORY_START : state.STATE_META_WIDTH] == -1).all()
         assert state.STATE_META_WIDTH <= state.STATE_PROPOSAL_START
         assert "engram_ids" not in specs and "sampling_positions" not in specs
         for name, shape, dtype in (
@@ -318,14 +359,25 @@ def test_long_context_specs():
             assert list(spec.shape) == shape and spec.dtype == dtype and spec.resident == "stacked"
         for name in ("freqs_cos", "freqs_sin", "draft_cos", "draft_sin"):
             assert specs[name].shape[-2] == limit
-        for name in ("target_window_table", "draft_table", "target_c2a_table", "target_c1a_table",
-                     "c1a_index_block_table", "c2a_index_block_table"):
+        for name in (
+            "target_window_table",
+            "draft_table",
+            "target_c2a_table",
+            "target_c1a_table",
+            "c1a_index_block_table",
+            "c2a_index_block_table",
+        ):
             pages = window_pages if name in ("target_window_table", "draft_table") else prefix_pages
             table = specs[name].init_value
             assert specs[name].shape[-1] == pages
-            expected = torch.arange(decode.DECODE_BATCH * pages, dtype=table.dtype).reshape(decode.DECODE_BATCH, pages)
+            expected = torch.arange(decode.DECODE_BATCH * pages, dtype=table.dtype).reshape(
+                decode.DECODE_BATCH, pages
+            )
             torch.testing.assert_close(table, expected.expand_as(table))
-        assert specs["window_cache_pool"].shape[1] == decode.FLASH.num_hidden_layers * decode.DECODE_BATCH * window_pages
+        assert (
+            specs["window_cache_pool"].shape[1]
+            == decode.FLASH.num_hidden_layers * decode.DECODE_BATCH * window_pages
+        )
         assert specs["draft_window_cache"].shape[2] == decode.DECODE_BATCH * window_pages
         for name in ("compressed_cache_pool", "index_cache_pool", "index_cache_scale_pool"):
             assert specs[name].shape[1] == decode.COMPRESSED_SOURCE_UNITS * decode.DECODE_BATCH * prefix_pages
@@ -365,7 +417,9 @@ def test_gate_routing_ir():
         pytest.skip("torch_codegen lacks tile.mrgsort_format2; gate.py runs the compiled A5 case")
     functions = {}
     exec(code, functions)
-    tensors = {spec.name: spec.create_tensor() for spec in operator_specs(gate_select_test, gate_test_inputs())}
+    tensors = {
+        spec.name: spec.create_tensor() for spec in operator_specs(gate_select_test, gate_test_inputs())
+    }
     expected = {name: value.clone() for name, value in tensors.items()}
     golden_gate_select(expected)
     functions["gate_select_test"](*(tensors[name] for name in gate_select_test.param_names))
@@ -425,7 +479,7 @@ def test_engram_nonzero_update():
     # Dense projection of the first lookup channel, in global vocabulary and column order.
     lookup = torch.tensor([[1.0, 1.5], [-4.0, -3.0]])[:, owners]
     kv = (lookup[..., None] @ columns[None, :]).bfloat16().float()
-    keys, value = kv[..., :HC_MULT * D].unflatten(-1, (HC_MULT, D)), kv[..., None, HC_MULT * D:]
+    keys, value = kv[..., : HC_MULT * D].unflatten(-1, (HC_MULT, D)), kv[..., None, HC_MULT * D :]
     dot = (F.rms_norm(x, (D,), eps=1e-6) * gain * F.rms_norm(keys, (D,), eps=1e-6)).sum(-1) / D**0.5
     gate = torch.sigmoid(dot.sign() * dot.abs().sqrt())
     expected = (x + gate[..., None] * value).bfloat16().float()
@@ -448,7 +502,14 @@ def _accept_case(
         slot = pl.read(slots, [0])
         active = pl.read(width, [0])
         accepted, anchor, can_draft, pending = _commit_prefix(
-            decisions, tokens, meta, 0, slot, active, 7, latency_replay,
+            decisions,
+            tokens,
+            meta,
+            0,
+            slot,
+            active,
+            7,
+            latency_replay,
         )
         for offset in pl.range(ROWS):
             value = _accepted_token(decisions, tokens, slots, 0, offset, accepted, latency_replay)
@@ -469,8 +530,21 @@ def _check_acceptance(run, replay):
     width = ROWS - 1
     proposals = [101 + i for i in range(width)]
     for pos in (16384, 131072):
-        for case in ("initial", "reject", "first_eos", "matched_eos", "rejected_eos", "correction_eos", "bonus_eos",
-                     "full", "short", "replay_boundary", "replay_boundary_eos", "stale", "limit"):
+        for case in (
+            "initial",
+            "reject",
+            "first_eos",
+            "matched_eos",
+            "rejected_eos",
+            "correction_eos",
+            "bonus_eos",
+            "full",
+            "short",
+            "replay_boundary",
+            "replay_boundary_eos",
+            "stale",
+            "limit",
+        ):
             drafts = proposals.copy()
             target = [*drafts, 900]
             count = width
@@ -521,7 +595,7 @@ def _check_acceptance(run, replay):
                 continue
 
             if replay:
-                prefix = drafts[:min(count, 5)]
+                prefix = drafts[: min(count, 5)]
                 emitted = [*prefix, target[len(prefix)]]
             else:
                 emitted = []
@@ -560,6 +634,7 @@ def test_decode_acceptance():
 
 def _check_greedy_stream(run, replay):
     """Replay recurrent rows against an independent serial target after a rejected draft EOS."""
+
     def target(token):
         return (token * 73 + 19) % 100000 + 50
 
@@ -612,8 +687,13 @@ def test_target_token_source():
     ids = decisions[:, :, 0].clone().unsqueeze(1)
     counts = torch.full((2, 1), 2, dtype=torch.int32)
     pending = torch.ones(2, 1, dtype=torch.int64)
-    outputs = dict(active_widths=torch.full_like(counts, ROWS), target_sampled_ids=decisions,
-                   accepted_ids=ids, accepted_counts=counts, last_sampled=pending)
+    outputs = dict(
+        active_widths=torch.full_like(counts, ROWS),
+        target_sampled_ids=decisions,
+        accepted_ids=ids,
+        accepted_counts=counts,
+        last_sampled=pending,
+    )
     verify_accepted_tokens(outputs)
     counts.fill_(3)
     pending.fill_(77)
@@ -644,14 +724,21 @@ def test_decode_publication():
     meta[..., state.STATE_ANCHOR] = 3
     meta[..., state.STATE_COMMITTED] = 3
     meta[..., state.STATE_DRAFT_COUNT] = width
-    probs = meta[..., state.STATE_PROPOSAL_START:].view(torch.float32).unflatten(-1, (width, VOCAB))
+    probs = meta[..., state.STATE_PROPOSAL_START :].view(torch.float32).unflatten(-1, (width, VOCAB))
     probs.fill_(1 / VOCAB)
     expected = [0, 106083, 113050, 56688, 92283, 90643, 12914, 39036]
-    tokens = torch.tensor(expected[:width + 1]).repeat(2, 1, 1)
+    tokens = torch.tensor(expected[: width + 1]).repeat(2, 1, 1)
     committed = torch.ones(2, 1, dtype=torch.int32)
-    outputs = dict(state_meta=meta, state_tokens=tokens, draft_ids=tokens[..., 1:].clone(),
-                   accepted_counts=committed.clone(), confidences=torch.full((2, 1, width), 0.5),
-                   last_sampled=tokens[..., 0], committed=committed, accepted_ids=tokens.int())
+    outputs = dict(
+        state_meta=meta,
+        state_tokens=tokens,
+        draft_ids=tokens[..., 1:].clone(),
+        accepted_counts=committed.clone(),
+        confidences=torch.full((2, 1, width), 0.5),
+        last_sampled=tokens[..., 0],
+        committed=committed,
+        accepted_ids=tokens.int(),
+    )
     verify_decode_state_outputs(outputs)
     # A wrong token can be replicated consistently across ranks and saved state.
     tokens[..., 1] = 0
@@ -702,8 +789,18 @@ def test_decode_terminal_publication():
 
     start = 18965
     specs = {s.name: s for s in build_tensor_specs(start_pos=start, greedy=False)}
-    names = ("state_meta", "state_tokens", "accepted_counts", "accepted_ids", "active_widths",
-             "target_sampled_ids", "last_sampled", "committed", "draft_ids", "confidences")
+    names = (
+        "state_meta",
+        "state_tokens",
+        "accepted_counts",
+        "accepted_ids",
+        "active_widths",
+        "target_sampled_ids",
+        "last_sampled",
+        "committed",
+        "draft_ids",
+        "confidences",
+    )
     outputs = {name: specs[name].create_tensor() for name in names}
     meta = outputs["state_meta"]
     meta[..., state.STATE_VALID] = 0
@@ -720,9 +817,132 @@ def test_decode_terminal_publication():
     with pytest.raises(ValueError, match="committed"):
         verify_decode_state_outputs(outputs, start_pos=start)
     outputs["committed"].zero_()
-    meta[..., state.STATE_PROPOSAL_START:] = 0
+    meta[..., state.STATE_PROPOSAL_START :] = 0
     with pytest.raises(AssertionError):
         verify_decode_state_outputs(outputs, start_pos=start)
+
+
+def test_engram_history_matches_decode():
+    from . import engram
+    from .prefill_fwd import compute_prefill_engram_ids
+
+    values = engram.hash_inputs()
+    values["hash_ids"] = torch.empty((TP_SIZE, 2, engram.T_PAD, engram.N_HASH_COLS), dtype=torch.int32)
+    engram.golden_hash(values)
+    expected = values["hash_ids"].view(TP_SIZE, 2, engram.T_PAD, -1)[0]
+    slot = int(values["slots"][0])
+    ids = compute_prefill_engram_ids(
+        values["tokens"][slot, : values["widths"][0]],
+        values["history"][slot],
+        values["token_map"],
+        values["multipliers"],
+        values["primes"],
+        values["offsets"],
+        capacity=engram.T_PAD,
+    )
+    assert torch.equal(ids.view_as(expected), expected)
+
+
+def test_prefill_output_padding():
+    """Reject a lost live row or a single write to an inactive rank."""
+    from .prefill_moe import compare_moe_output
+    from .prefill_swa import compare_attention_output
+
+    counts = torch.zeros(TP_SIZE, 1, dtype=torch.int32)
+    counts[0] = 1
+    inputs = dict(num_tokens=counts[0], local_tokens=counts)
+    context = dict(inputs=inputs, actual_outputs={}, expected_outputs={}, rtol=0, atol=0)
+    for compare, capacity in ((compare_moe_output, 64), (compare_attention_output, 256)):
+        expected = torch.zeros(TP_SIZE, capacity // TP_SIZE, D, dtype=torch.bfloat16)
+        expected[0, 0] = 1
+        actual = expected.clone()
+        assert compare(actual, expected, **context)[0]
+        actual[0, 0] = 0
+        assert not compare(actual, expected, **context)[0]
+        actual.copy_(expected)
+        actual[-1, -1, 0] = 1
+        assert not compare(actual, expected, **context)[0]
+
+
+def test_engram_dense():
+    for tp in (2, 8):
+        _check_engram_dense(tp)
+
+
+def _check_engram_dense(tp):
+    from .prefill_fwd import golden_prefill_engram
+
+    rng = torch.Generator().manual_seed(71)
+
+    def integer(shape):
+        return torch.randint(-4, 5, shape, generator=rng)
+
+    width = 128
+    codes = torch.randint(124, 130, (tp, 16, 8), generator=rng, dtype=torch.uint8)
+    data = integer((tp, 16, 256)).to(torch.float8_e4m3fn)
+    ids = torch.arange(72).reshape(3, 24) % (tp * 16)
+    w = integer((6144, 5 * width)).to(torch.float8_e4m3fn)
+    scales = torch.randint(119, 124, (192, 5 * width), generator=rng, dtype=torch.uint8)
+    gain = torch.randn(4, width, generator=rng)
+    x = torch.randn(3, 4, width, generator=rng).bfloat16()
+    packed = [pack_mx_b_scale(s) for s in scales.chunk(tp, 1)]
+    actual = golden_prefill_engram(x, ids, data.view(torch.uint8), codes, w.chunk(tp, 1), packed, gain)
+    values = data.float() * torch.exp2(codes.float() - 127).repeat_interleave(32, -1)
+    gathered = values.flatten(0, 1)[ids].flatten(1)
+    dense = w.float() * torch.exp2(scales.float() - 127).repeat_interleave(32, 0)
+    projected = (activation(gathered) @ dense).bfloat16().float().view(3, 5, width)
+
+    def norm(value):
+        return value * torch.rsqrt(value.square().mean(-1, keepdim=True) + 1e-6)
+
+    dot = (norm(x.float()) * norm(projected[:, :4]) * gain).sum(-1, keepdim=True) / width**0.5
+    gate = torch.sigmoid(dot.abs().clamp_min(1e-6).sqrt().copysign(dot))
+    expected = (x.float() + gate * projected[:, 4:]).bfloat16()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_draft_bytes():
+    from .prefill_fwd import golden_publish_draft_kv
+    from .qkv_proj_rope import golden_window_publish
+    from .rmsnorm import golden_rms_norm
+    from .rope_tables import prepare_forward_rope_tables
+
+    rng = torch.Generator().manual_seed(79)
+
+    def weight(k, n):
+        raw = torch.randint(-3, 4, (k, n), generator=rng).to(torch.float8_e4m3fn)
+        codes = torch.randint(120, 124, (k // 32, n), generator=rng, dtype=torch.uint8)
+        dense = raw.float() * torch.exp2(codes.float() - 127).repeat_interleave(32, 0)
+        return pack_fp8_nz(raw), pack_mx_b_scale(codes), dense
+
+    hidden = torch.randn(7, 384, generator=rng).bfloat16()
+    main, scales, dense = weight(384, 128)
+    gamma = torch.randn(128, generator=rng).bfloat16()
+    kv, ks, weights = map(torch.stack, zip(*(weight(128, 512) for _ in range(3))))
+    norm = torch.randn(3, 512, generator=rng).bfloat16()
+    positions = torch.arange(125, 132)
+    slots = torch.tensor([-1, 126, 127, 128, 129, 130, -1])
+    cos, sin = prepare_forward_rope_tables(132)
+    cache = torch.full((3, 2, 128, 1, 544), 165, dtype=torch.uint8)
+    expected = cache.clone()
+    golden_publish_draft_kv(
+        hidden, main, scales, gamma, kv, ks, norm, cos[0], sin[0], positions, slots, cache
+    )
+    x = golden_rms_norm((activation(hidden) @ dense).bfloat16(), gamma)
+    for i in range(3):
+        target = expected[i].view(1, -1, 1, 544)
+        golden_window_publish(
+            dict(
+                source=(activation(x) @ weights[i]).bfloat16(),
+                gamma=norm[i],
+                cos=cos[0, positions],
+                sin=sin[0, positions],
+                slots=slots,
+                cache=target,
+            )
+        )
+    assert torch.equal(cache, expected)
+    assert (cache[:, 0, 127] != 165).any()
 
 
 def test_window_publish_bytes():
@@ -736,8 +956,9 @@ def test_window_publish_bytes():
     slots[0] = BLOCK_SIZE - 1
     cache = torch.full((1, BLOCK_SIZE, 1, WINDOW_CACHE_BYTES), 165, dtype=torch.uint8)
     cos = torch.ones(T_PAD, FLASH.qk_rope_head_dim // 2)
-    golden_window_publish(dict(source=source, gamma=torch.ones_like(source[0]), cos=cos, sin=cos * 0,
-                               slots=slots, cache=cache))
+    golden_window_publish(
+        dict(source=source, gamma=torch.ones_like(source[0]), cos=cos, sin=cos * 0, slots=slots, cache=cache)
+    )
     row = cache[0, -1, 0]
     payload = (source[0].float() * 256).to(torch.float8_e4m3fn).view(torch.uint8)
     scales = torch.full((width // 32,), 1 / 256, dtype=torch.bfloat16).view(torch.uint8)
@@ -753,6 +974,11 @@ if __name__ == "__main__":
     print("TP2/TP4/TP8 four mesh and four fused HC epochs and vocabulary embedding passed", flush=True)
     test_engram_projection()
     print("TP2/TP4/TP8 Engram BF16 projections matched both dense weight banks exactly", flush=True)
+    test_engram_history_matches_decode()
+    test_prefill_output_padding()
+    test_engram_dense()
+    test_draft_bytes()
+    print("Prefill Engram projections and all three packed draft banks passed", flush=True)
     check_projection()
     print("TP2/TP4/TP8 grouped output projection matched dense MXFP8 rank projections", flush=True)
     check_fp4_panels()

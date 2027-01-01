@@ -1,4 +1,14 @@
-# DeepSeek V4.1 Flash batch-one decode
+<!--
+Copyright (c) PyPTO Contributors.
+This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+CANN Open Software License Agreement Version 2.0 (the "License").
+Please refer to the License for details. You may not use this file except in compliance with the License.
+THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+See LICENSE in the root of the software repository for the full text of the License.
+-->
+
+# DeepSeek V4.1 Flash single-request prefill and decode
 
 One Ascend A5 tensor-parallel group serves one request. A step verifies the anchor and up to K proposals, accepts a prefix, runs the three-layer DSpark drafter and commits K Markov proposals. K defaults to five. The default group has eight ranks. Groups of two and four use the same entry.
 
@@ -26,8 +36,26 @@ See [kernel coverage and compiler limits](kernel_support.md) for the PyPTO and C
 ## Development priorities
 
 - **Performance target**: Minimize end-to-end batch-one decode latency on eight Ascend A5 ranks at 16K and 128K context lengths under the `host_build_graph` runtime.
-- **Deferred performance work**: Multi-request batching and prefill are outside this directory's scope; TP2 and TP4 share the same graph for smaller-topology validation.
+- **Deferred performance work**: Multi-request batching is outside this directory's scope. TP2 and TP4 share the same graph for smaller-topology validation.
 - **Compatibility requirements**: Preserve TP2, TP4, and TP8 execution with native MXFP4 routed MoE weights (`FP4E2M1X2` + `FP8E8M0`), MXFP8 shared MoE and attention projections, and full 40-layer target plus 3-layer DSpark drafter numerics.
+
+## Chunked prefill and decode handoff
+
+`prefill_fwd.py` serves one prompt on TP2, TP4 or TP8. Call
+`prepare_prefill_inputs` for each chunk, passing the previous plan as
+`cache_state` and the committed prefix length as `start_pos`. Set
+`max_seq_len` to cover the prompt and subsequent decode steps. Keep the same
+decode-compatible cache pools and page tables across chunks. Each compressed
+cache and its index share a page mapping. The three draft banks also share
+one mapping.
+
+Use `--dspark` to publish the draft window alongside the target caches.
+After the last chunk finishes, call `prefill_utils.init_decode_handoff_state`
+with the full prompt, its sampled next token and `cache_state=plan`. Handoff
+requires the complete sliding window preceding the anchor in both the
+target and the draft. A short replay can leave a gap in that window.
+If you manage complete identity-mapped pools separately, supply both
+`window_pages` and `prefix_pages` to declare that coverage explicitly.
 
 ## Engram setup and state
 
@@ -50,7 +78,7 @@ When creating, restoring or reusing a slot, initialize `state_meta[..., 7:10]` w
 
 The decode entry requests `host_build_graph` by default across TP2, TP4 and TP8. The embedding, HC, projection, MoE and mesh stages use PyPTO. Target sparse attention, index scoring and selection call the A5 kernels under `kernels/`.
 
-On the six- or eight-token TP8 NZ target with 384 routed experts, 30 reuse layers start with `mega_mesh_reuse_attn_tp8`. These are the five reuse layers in each C2A group (layers 3–7, 9–13 and 15–19) and all 15 C1A reuse layers. This mixed kernel reduces the preceding MoE partial, updates the residual, computes the HC coefficients and runs attention through O-B. The residual entering layers 37, 38 and 39 is captured for DSpark immediately after this kernel. The following `mega_mesh_moe_tp8` consumes the attention partial and HC coefficients.
+On the six- or eight-token TP8 NZ target with 384 routed experts, 30 reuse layers start with `mega_mesh_reuse_attn_tp8`. These are the five reuse layers in each C2A group (layers 3-7, 9-13 and 15-19) and all 15 C1A reuse layers. This mixed kernel reduces the preceding MoE partial, updates the residual, computes the HC coefficients and runs attention through O-B. The residual entering layers 37, 38 and 39 is captured for DSpark immediately after this kernel. The following `mega_mesh_moe_tp8` consumes the attention partial and HC coefficients.
 
 On other C1A and C2A reuse paths, `mega_qkv` assigns the 20 Q-A and eight KV projection tiles to one worker group. After Q-A normalization, `query_publish` computes Q-B and publishes the window cache in the same mixed launch. Target layers that compute indices or use sliding-window attention keep independent Q-A and KV projections. The drafter also uses separate projections except on the TP8 NZ path with five or seven tokens and 128 draft experts, which fuses attention and MoE into two launches per layer.
 
@@ -106,9 +134,16 @@ python3 models/deepseek_v4_1_flash_lowlat/cpu_reference.py
 python3 -m pytest models/deepseek_v4_1_flash_lowlat/cpu_reference.py
 ```
 
+Run `prefill_fwd.py` with `-p a5 --tp 2`, `--tp 4` or `--tp 8`. Set
+`--capacity` for the compiled chunk size and `--query-lens` for the live
+token count. The standalone prefill entries are `prefill_swa.py`,
+`prefill_c2a_full.py`, `prefill_c2a_reuse.py`, `prefill_c1a_full.py`,
+`prefill_c1a_reindex.py`, `prefill_c1a_reuse.py`, `prefill_moe.py` and
+`prefill_layer.py`. All support `--compile-only`.
+
 The distributed A5 operator entries are `comm_mesh.py`, `tp_embedding.py`, `o_proj_tp.py`, `moe_tp.py`, `engram.py` and `lm_head.py`. Each accepts `-p a5`, `--tp`, `-d` and `--compile-only`. The single-card `gate.py` entry checks target Top6 and draft Top3 selection and normalized weights against a Torch reference. It also checks compacted expert order, count and coefficients. The LM head entry checks target and draft logits and the padded exchange. The single-card `qkv_proj_rope.py` entry checks the packed window payload and scales byte for byte.
 
-To compile the experimental seven-proposal TP8 path, pass `--tp 8 --routed-layout nz --spec-tokens 7`. The default `--spec-tokens 5` keeps six target rows, five draft rows and one sparse attention pass. K=7 uses eight target rows and seven draft rows. For a full eight-row batch in the fused reuse kernel, all 32 clusters process one compressed partition each. Clusters 16–23 also handle the window for the same token, reusing the query in L1. They decode compressed KV during query normalization and stage the window during Q-B. The mixed barrier after Q-B makes both KV tiles available to Cube. Separate score buffers in UB and probability buffers in L1 let Cube compute window scores while the vector cores run softmax on the compressed partition. Cube writes the eight live heads of each partition directly to the merge buffer. The vector cores write the softmax statistics before the merge barrier. Other TP8 sparse attention launches cover the extra eight partitions with a second pass on the first eight clusters. The mesh, expert buffers and sampling state are sized at compile time. Create fresh recurrent state when switching widths. A checkpoint trained with a five-token draft block can have a different acceptance rate at K=7.
+To compile the experimental seven-proposal TP8 path, pass `--tp 8 --routed-layout nz --spec-tokens 7`. The default `--spec-tokens 5` keeps six target rows, five draft rows and one sparse attention pass. K=7 uses eight target rows and seven draft rows. For a full eight-row batch in the fused reuse kernel, all 32 clusters process one compressed partition each. Clusters 16-23 also handle the window for the same token, reusing the query in L1. They decode compressed KV during query normalization and stage the window during Q-B. The mixed barrier after Q-B makes both KV tiles available to Cube. Separate score buffers in UB and probability buffers in L1 let Cube compute window scores while the vector cores run softmax on the compressed partition. Cube writes the eight live heads of each partition directly to the merge buffer. The vector cores write the softmax statistics before the merge barrier. Other TP8 sparse attention launches cover the extra eight partitions with a second pass on the first eight clusters. The mesh, expert buffers and sampling state are sized at compile time. Create fresh recurrent state when switching widths. A checkpoint trained with a five-token draft block can have a different acceptance rate at K=7.
 
 The full graph accepts `--weight-bank-size {1,40}` and `--draft-weight-bank-size {1,3}`. The default smoke fixture ties weights within each stack (1 target bank and 1 draft bank). For per-layer checkpoint weights, use `--weight-bank-size 40 --draft-weight-bank-size 3`. The default decode run reads back the recurrent state and checks the committed anchor, accepted IDs, draft tokens, confidences and proposal distributions across ranks.
 

@@ -53,7 +53,8 @@ from .prefill_swa import (
     run_attention,
     ulysses_attention,
 )
-from .prefill_utils import merge_prefill_indices, prefill_ring_heap
+from .prefill_attention import merge_prefill_indices
+from .prefill_utils import prefill_ring_heap
 
 MAIN = LIMIT
 REINDEX_TILE = 1024

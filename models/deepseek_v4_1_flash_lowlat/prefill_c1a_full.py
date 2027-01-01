@@ -61,14 +61,12 @@ from .prefill_swa import (
     run_attention,
     ulysses_attention,
 )
-from .prefill_utils import (
+from .prefill_attention import (
     merge_prefill_indices,
-    pack_prefill_cache,
     prefill_c1a_compressor_lowlat,
-    prefill_ring_heap,
     prepare_prefill_main_lowlat,
-    unpack_prefill_cache,
 )
+from .prefill_utils import pack_prefill_cache, prefill_ring_heap, unpack_prefill_cache
 from .quant import decode_e8m0, unpack_fp4_e2m1
 from .rmsnorm import golden_rms_norm
 

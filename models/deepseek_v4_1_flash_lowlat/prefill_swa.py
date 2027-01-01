@@ -41,22 +41,26 @@ from .prefill_cp_allgather import (
     prefill_ulysses_q_all2all,
     retire_prefill_signals,
 )
-from .prefill_indexer import pack_fp4_cache, prefill_rows_cp
+from .prefill_indexer import prefill_rows_cp
+from .prefill_attention import (
+    prefill_mla,
+    prefill_q_norm,
+    prefill_qa_kv_proj,
+    prefill_tp_o_proj,
+    prefill_tp_qb_proj,
+    prefill_window_kv_lowlat,
+)
 from .prefill_utils import (
     PREFILL_MAX_TOKENS,
+    compare_prefill_rows,
     make_prefill_plan,
+    pack_fp4_cache,
     pack_prefill_cache,
     paged_slots,
     prefill_head_tail_rows,
     prefill_index_metadata,
-    prefill_mla,
-    prefill_q_norm,
-    prefill_qa_kv_proj,
     prefill_ring_heap,
     prefill_store_tail,
-    prefill_tp_o_proj,
-    prefill_tp_qb_proj,
-    prefill_window_kv_lowlat,
     prefill_window_pages,
     unpack_prefill_cache,
     window_metadata,
@@ -94,13 +98,15 @@ _shape_parser.add_argument("--start-pos", type=int, default=0)
 _shape = _shape_parser.parse_known_args()[0]
 TOKENS = _shape.tokens if _shape.capacity is None else _shape.capacity
 START = _shape.start_pos
-if not 1 <= TOKENS <= PREFILL_MAX_TOKENS or not 0 <= START <= FLASH.max_position_embeddings - TOKENS:
-    _shape_parser.error("Expected a positive chunk within the model's capacity and position limit")
+if not 1 <= TOKENS <= PREFILL_MAX_TOKENS:
+    _shape_parser.error("Expected a positive chunk within the model's capacity")
+if not 0 <= START < FLASH.max_position_embeddings:
+    _shape_parser.error("Start position outside the model's position range")
 R = prefill_rows_cp(TOKENS, P)
 C = P * R
 S = (R + 15) // 16 * 16
 A = (R + 255) // 256 * 256
-LIMIT = START + TOKENS
+LIMIT = min(START + TOKENS, FLASH.max_position_embeddings)
 PAGES = (LIMIT + 127) // 128
 W_PAGES = prefill_window_pages([TOKENS], [START])
 WORK_ROWS = HISTORY + TOKENS + LIMIT
@@ -689,12 +695,8 @@ def _fp4_keys(values):
     return data, (exponent + 127).byte()
 
 
-def _fixture(args, ratio, mode):
+def _fixture(args, ratio, mode, active):
     """Prepare one rolling prefix and the caller-owned resident buffers for reuse or reindex."""
-    count = getattr(args, "num_tokens", None)
-    active = TOKENS if count is None else count
-    if not 0 <= active <= TOKENS:
-        raise ValueError("num-tokens must fit the compiled capacity")
     rng = torch.Generator().manual_seed(getattr(args, "seed", 71))
     rows = prefill_head_tail_rows([active], P)
     restore = torch.full((TOKENS,), -1, dtype=torch.int32)
@@ -824,9 +826,14 @@ def build_attention_specs(args, entry, *, ratio, mode):
     """Bind the L3 tensor-array ABI, keeping compile-only weights lazy."""
     from functools import cache, partial
 
+    count = getattr(args, "num_tokens", None)
+    active = TOKENS if count is None else count
+    if not 0 <= active <= TOKENS or START + active > FLASH.max_position_embeddings:
+        raise ValueError("Active tokens must fit the compiled capacity and model position range")
+
     @cache
     def inputs():
-        return _fixture(args, ratio, mode)
+        return _fixture(args, ratio, mode, active)
 
     types = {
         pl.BF16: torch.bfloat16,
@@ -877,6 +884,12 @@ def prefill_swa_ring_heap(specs, args):
     return prefill_ring_heap(attention_peak_bytes(R, C))
 
 
+def compare_attention_output(actual, expected, *, inputs, **kwargs):
+    counts = inputs["local_tokens"][:, 0].tolist()
+    compare = ratio_allclose(atol=1e-2, rtol=1.0 / 128)
+    return compare_prefill_rows(actual, expected, counts, compare, inputs=inputs, **kwargs)
+
+
 def run_attention(entry, build, golden, heap, *, mode):
     parser = argparse.ArgumentParser(description=entry._func.__name__, parents=[_shape_parser])
     parser.add_argument("-p", "--platform", choices=["a5"], default="a5")
@@ -890,14 +903,15 @@ def run_attention(entry, build, golden, heap, *, mode):
     devices = [int(n) for n in args.device.split(",")]
     if len(devices) != P or len(set(devices)) != P or min(devices) < 0:
         parser.error("Specify one distinct nonnegative device ID per TP rank")
-    if not 0 <= args.num_tokens <= TOKENS:
-        parser.error("num-tokens must fit tokens")
-    specs = build(args, entry) if mode == "swa" else build(args, entry, mode=mode)
+    try:
+        specs = build(args, entry) if mode == "swa" else build(args, entry, mode=mode)
+    except ValueError as error:
+        parser.error(str(error))
     if args.check_cpu:
         check_cpu(specs, golden)
         if not args.compile_only:
             return
-    comparisons = {"output": ratio_allclose(atol=1e-2, rtol=1.0 / 128)}
+    comparisons = {"output": compare_attention_output}
     if mode == "full":
         comparisons["index_scales"] = exact_fp8_bytes
     result = run(

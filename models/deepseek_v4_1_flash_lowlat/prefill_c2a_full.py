@@ -56,12 +56,12 @@ from .prefill_swa import (
     run_attention,
     ulysses_attention,
 )
-from .prefill_utils import (
+from .prefill_attention import (
     merge_prefill_indices,
     prefill_c2a_compressor_lowlat,
-    prefill_ring_heap,
     prepare_prefill_main_lowlat,
 )
+from .prefill_utils import prefill_ring_heap
 from .rmsnorm import golden_rms_norm
 
 PAGE_ROWS = 64
