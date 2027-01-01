@@ -235,10 +235,6 @@ def prefill_c2a_full(
     main_rows, index_total_k, max_row_keys = c2a_workspace_rows(main_slots, index_cache, index_block_table)
     zero_bf16_padding(kv_hidden, kv_token_count)
     if kv_token_count > 0:
-        # Small projections share the Cube cores with the index projection.
-        worker_limit = pl.cast(32, pl.INDEX)
-        if kv_token_count <= 1024:
-            worker_limit = pl.cast(16, pl.INDEX)
         padded_rows = (capacity + 255) // 256 * 256
         projected = pl.create_tensor([padded_rows, Q_LORA + HEAD_DIM], dtype=pl.BF16)
         qa_kv_proj(
@@ -251,6 +247,10 @@ def prefill_c2a_full(
             window_cache, history_slots, history_rows, projected, wkv_norm, kv_rope_cos, kv_rope_sin,
             kv_write_slots, kv_token_count, kv_work, Q_LORA, pl.cast(pl.system.available_aiv_count(), pl.INDEX),
             rope_positions=rope_positions,
+        )
+        # Prepare both query projections while the compressor uses the Cube cores.
+        _latent, qb_payload, qb_scales = prefill_q_norm(
+            projected, wq_norm, 0, kv_token_count, write_latent=False,
         )
         latent, pair_count, compressed = prefill_c2a_compressor(
             kv_hidden, w_compressor_kv, w_compressor_gate, w_compressor_norm,
@@ -267,9 +267,6 @@ def prefill_c2a_full(
         index_kv, index_kv_sf = load_prefill_kv_native(
             main_slots, index_cache, index_total_k, sparse=False,
             index_scales=index_scales,
-        )
-        _latent, qb_payload, qb_scales = prefill_q_norm(
-            projected, wq_norm, 0, kv_token_count, write_latent=False,
         )
         score_ready, _logits_done = prefill_c2a_index_chunk(
             qb_payload, qb_scales, kv_hidden, kv_rope_cos, kv_rope_sin,
