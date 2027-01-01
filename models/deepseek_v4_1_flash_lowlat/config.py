@@ -254,7 +254,9 @@ _parser.add_argument("--draft-weight-bank-size", type=int, choices=(1, DSPARK_DR
 _parser.add_argument("--greedy", action="store_true")
 _parser.add_argument("--compact-greedy-proposals", action="store_true")
 _parser.add_argument("--routed-layout", choices=("native", "nz"), default="native")
-_parser.add_argument("--fuse-qb-topk", action="store_true", help="Run Q-B and full attention TopK in one mixed kernel")
+_parser.add_argument(
+    "--fuse-qb-topk", action="store_true", help="Run Q-B and full attention TopK in one mixed kernel"
+)
 _parser.add_argument("--spec-tokens", type=int, choices=(5, 7))
 _parser.add_argument("--lowlat-fixed-five", action="store_true")
 _options = _parser.parse_known_args()[0]
@@ -273,6 +275,10 @@ BLOCK_SIZE = 128
 C2A_STORAGE_ROWS = 64
 C1A_STORAGE_ROWS = 128
 COMPRESSED_POOL_UNIT_ROWS = 64
+C2A_SOURCE_COUNT = 3
+KV_SOURCE_COUNT = 4
+COMPRESSED_SOURCE_UNITS = 5
+INDEX_SOURCE_COUNT = 8
 DSPARK_TARGET_LAYER_IDS = (37, 38, 39)
 DSPARK_LAST_TARGET_LAYER = DSPARK_TARGET_LAYER_IDS[-1]
 DSPARK_QUERY_WIDTH = DSPARK_SPEC_TOKENS
@@ -301,6 +307,12 @@ ORI_BLOCKS_DYN = pl.dynamic("ORI_BLOCKS_DYN")
 CMP_BLOCKS_DYN = pl.dynamic("CMP_BLOCKS_DYN")
 INDEX_BLOCKS_DYN = pl.dynamic("INDEX_BLOCKS_DYN")
 INDEX_POOL_BLOCKS_DYN = pl.dynamic("INDEX_POOL_BLOCKS_DYN")
+FWD_ORI_BLOCKS_DYN = pl.dynamic("FWD_ORI_BLOCKS_DYN")
+FWD_CMP_BLOCKS_DYN = pl.dynamic("FWD_CMP_BLOCKS_DYN")
+FWD_INDEX_BLOCKS_DYN = pl.dynamic("FWD_INDEX_BLOCKS_DYN")
+FWD_STATE_BLOCKS_DYN = pl.dynamic("FWD_STATE_BLOCKS_DYN")
+FWD_C2A_TABLE_DYN = pl.dynamic("FWD_C2A_TABLE_DYN")
+FWD_C1A_TABLE_DYN = pl.dynamic("FWD_C1A_TABLE_DYN")
 
 
 # Deployment dimensions.
@@ -326,7 +338,13 @@ if not DSPARK_NUM_EXPERTS_PER_TOK <= DRAFT_EXPERTS <= DSPARK_N_ROUTED_EXPERTS:
     _parser.error("--draft-routed-experts must be in [3, 128]")
 
 D = FLASH.hidden_size
-MX_GROUP = 32
+HEAD_DIM = FLASH.head_dim
+Q_LORA = FLASH.q_lora_rank
+O_LORA = FLASH.o_lora_rank
+O_GROUP_IN = FLASH.num_attention_heads * HEAD_DIM // FLASH.o_groups
+HC_DIM = FLASH.hc_dim
+MIX_HC = FLASH.mix_hc
+MX_GROUP = FLASH.weight_block_size[0]
 T = DECODE_MAX_TOKENS
 T_PAD = (T + 15) // 16 * 16
 DRAFT_T = DSPARK_QUERY_WIDTH
