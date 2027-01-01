@@ -1,7 +1,6 @@
 # DeepSeek V4.1 Flash single-request decode performance
 
-This driver measures the 16K and 128K cases with real weights on eight Ascend A5 devices.
-It can also replay an explicit 256K Serving snapshot for performance only.
+This driver measures two cases with real weights on eight Ascend A5 devices.
 One TP8 group decodes one request at a time. The `host_build_graph` runtime
 keeps model weights resident while each case restores an independent serving
 snapshot. TP ranks shard the selected experts along their intermediate
@@ -9,9 +8,9 @@ channels and share one token stream.
 
 | Prompt tokens | TP | Batch | Drafts K | Verification rows | Tokens per steady step | Warmup | Timed steps |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 16,384 | 8 | 1 | 7 | 8 | 6 (`latest`) / 5 (`fixed`) | 10 | 100 |
-| 131,072 | 8 | 1 | 7 | 8 | 6 (`latest`) / 5 (`fixed`) | 10 | 100 |
-| 262,144 (optional `--contexts`) | 8 | 1 | 7 | 8 | 6 (`latest`) / 5 (`fixed`) | 10 | 100 |
+| 16,384 | 8 | 1 | 7 | 8 | 6 (`latest`/feeef fixed) / 5 (legacy fixed) | 10 | 100 |
+| 131,072 | 8 | 1 | 7 | 8 | 6 (`latest`/feeef fixed) / 5 (legacy fixed) | 10 | 100 |
+| 262,144 (optional `--contexts`) | 8 | 1 | 7 | 8 | 6 (`latest`/feeef fixed) / 5 (legacy fixed) | 10 | 100 |
 
 Both cases run 40 target layers and three DSpark layers with separate
 per-layer weight banks, real gate routing and full Engram. The first warmup
@@ -149,13 +148,6 @@ the prompt tokens, producer, manifest and all KV payloads against the
 and again before performance replay. Local snapshots in the work directory
 are ignored. Missing or changed inputs stop the run.
 
-For a 256K performance case, pass one explicit full Serving snapshot with
-`--contexts 262144 --snapshot-dir /absolute/path/to/full_256k_r1`. The
-snapshot must be a complete `v41_dspark_snapshot_v1` TP8 capture with
-`requests_per_rank=1`, `engram_mode=device-full` and the selected checkpoint.
-This path is performance-only. Natural-language accuracy is intentionally
-rejected for 256K.
-
 No input flags are needed. To read an exact copy of the prompt bank, pass
 `--dataset-dir` with its absolute directory to `prepare` and `perf` or
 `run`. This option keeps the same locked KV paths. If you specify
@@ -186,8 +178,8 @@ python -m scripts.v41_lowlat_eval.pack --checkpoint "$CHECKPOINT" --weights-dir 
 ```
 
 For a native comparison, pass `--routed-layout native` to both `pack` and
-`prepare` and use a separate native directory. The frozen `fixed` mode
-only supports native weights and defaults to that layout. Legacy v1
+`prepare` and use a separate native directory. The feeef1fb fixed model
+uses the NZ pack when `--routed-layout nz` is selected. Legacy v1
 manifests without a layout field are native.
 
 New exports bind to the checkpoint metadata fingerprint. Legacy v1 packs may only identify their source by path. Run the sample verification above before using a legacy pack. Sample checks do not exhaustively validate every weight byte.
@@ -218,7 +210,7 @@ Rerun `prepare` to replace any plan created with the retired inputs.
 ## Measure
 
 ```bash
-# Optional: natural-language greedy accuracy replay for 16K/128K only
+# Optional: natural-language greedy accuracy replay (Step 4: latency_replay=False, >=64 tokens, decoded UTF-8 text)
 python "$LL" prepare-accuracy --workdir "$WORK"   # or pass --with-accuracy to `prepare`
 python "$LL" accuracy --workdir "$WORK" -d "$TASK_DEVICE" --min-tokens 64
 

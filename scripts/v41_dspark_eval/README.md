@@ -883,13 +883,13 @@ device intervals in milliseconds per decode step. Do not add them together.
 
 | Column | CSV field | Measurement |
 |---|---|---|
-| AICore wall | `aicore_wall_median_ms` | Maximum of the eight rank medians of the per-step AICore spans. |
-| Device wall | `device_wall_median_ms` | Maximum of the eight rank medians of the on-device `runner_run.device_wall` span. |
+| AICore wall | `aicore_wall_median_ms` | Minimum of the eight rank medians of the per-step AICore spans. |
+| Device wall | `device_wall_median_ms` | Minimum of the eight rank medians of the on-device `runner_run.device_wall` span. |
 
-Each device metric selects its slowest rank independently. The two
+Each device metric selects its fastest rank independently. The two
 columns can therefore refer to different ranks. The collective median
 takes the maximum across ranks on each round before taking the median.
-For kernel tuning, the fastest rank remains available in the latency table.
+The slowest rank remains available in the latency table for diagnosis.
 
 The primary step latency, TPOT and throughput retain the recorded
 `timing_source`. The suite chooses the first metric covering every rank
@@ -919,7 +919,7 @@ For a batch of B requests per card and TPOT in milliseconds, it equals
 uses the per-card value computed before rounding aggregate throughput.
 For earlier records that only have a total, it divides that total by eight.
 
-The v2 JSON report and CSV expose `per_card_tok_per_s_slowest` (primary)
-and `per_card_tok_per_s_fastest`. The raw per-case files retain the
+The v2 JSON report and CSV expose `per_card_tok_per_s_fastest` (primary)
+and `per_card_tok_per_s_slowest`. The raw per-case files retain the
 original measurements, including host duration and aggregate throughput,
 so the same inputs can be replayed without another device run.

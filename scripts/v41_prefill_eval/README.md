@@ -94,9 +94,13 @@ python3 eval.py report --workdir "$WORK"
 ```
 
 [Source selection](sync.py) takes the independent main heads of
-PyPTO-Lib, PyPTO and Simpler once per sweep. PyPTO selects PTOAS and
-Simpler selects PTO ISA. The optional `PREFILL_SEED_VENV` supplies trusted
-Python dependencies. The driver, selected heads, original runtime gitlink
+PyPTO-Lib, PyPTO and Simpler once per sweep by default. For a reproducible
+release run, pass `--version-mode fixed` with either `--pins-file` or the
+full `--pypto-lib-commit`, `--pypto-commit`, `--simpler-commit`,
+`--pto-isa-commit` and `--ptoas-version` values. Fixed mode never queries
+the upstream main branches and checks that PTOAS and PTO ISA agree with the
+selected PyPTO and Simpler sources. The optional `PREFILL_SEED_VENV` supplies
+trusted Python dependencies. The driver, selected heads, original runtime gitlink
 and toolchain versions are saved in `versions.json`. A failed sync, build
 or model patch stops the run. On the affected PyPTO source fingerprint,
 the [InitMemRef patch](patches/init_memref.patch) remaps dynamic return

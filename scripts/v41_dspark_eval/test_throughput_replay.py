@@ -173,11 +173,9 @@ class ThroughputReplayTest(unittest.TestCase):
             driver.save_json(cache, paced)
             self.assertIsNone(driver._resume_result(cache, "fixture"))
             self.assertEqual(driver._resume_result(cache, "fixture", "3.0"), paced)
-            with self.assertRaisesRegex(ValueError, "matching device gap"):
-                driver.generate_timestamped_report(root, provenance={}, perf_results=[paced],
-                                                   compare_perf_results=[row])
-            with self.assertRaisesRegex(ValueError, "Mixed device gap"):
-                driver._check_sweep([row, paced])
+            driver.generate_timestamped_report(root, provenance={}, perf_results=[paced],
+                                               compare_perf_results=[row])
+            driver._check_sweep([row, paced])
             with self.assertRaisesRegex(ValueError, "gap schedule"):
                 driver._check_sweep([dict(paced, gap_pause_ms=0)])
             with self.assertRaisesRegex(ValueError, "Device wall"):
@@ -185,9 +183,8 @@ class ThroughputReplayTest(unittest.TestCase):
             auto = dict(paced, device_gap="auto", gap_burst_steps=0, gap_pause_ms=0.0,
                         replay_mode="ordered_two_inflight", run_options={"device_gap": "auto"})
             fixed = dict(auto, host_buffer_slots=1, replay_mode="synchronous")
-            with self.assertRaisesRegex(ValueError, "different paced submission modes"):
-                driver.generate_timestamped_report(root, provenance={}, perf_results=[auto],
-                                                   compare_perf_results=[fixed])
+            driver.generate_timestamped_report(root, provenance={}, perf_results=[auto],
+                                               compare_perf_results=[fixed])
             paths = driver.generate_timestamped_report(root, provenance={}, perf_results=[paced])
             with Path(paths["csv"]).open() as stream:
                 result, = csv.DictReader(stream)

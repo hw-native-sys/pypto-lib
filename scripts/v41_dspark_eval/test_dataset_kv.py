@@ -98,6 +98,12 @@ class DatasetInputsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "other prompt"):
             high._cmd_dump(args)
 
+    def test_capture_allows_launcher_log_directory(self):
+        out = self.root / "capture-with-log"
+        (out / "logs").mkdir(parents=True)
+        kv.capture_inputs(self.directory, self.length, out, resumable=True)
+        self.assertTrue((out / ".dataset-capture.json").is_file())
+
     def test_verified_producer_and_exact_device_input(self):
         data = self.load(self.directory, 16384)
         active = {key: dict(requested=v, actual=v, status="ok") for key, v in versions.DEFAULT_PINS.items()}

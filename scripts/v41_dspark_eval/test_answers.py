@@ -10,6 +10,10 @@
 
 import unittest
 from unittest.mock import patch
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import json
 
 import torch
 
@@ -51,3 +55,18 @@ class AnswerSnapshotTest(unittest.TestCase):
         self.geom["dump_seq_lens"][-1] += 4
         with self.assertRaises(ValueError):
             self.verify()
+
+    def test_accuracy_binds_custom_snapshot_geometry(self):
+        with TemporaryDirectory() as directory:
+            snapshot = Path(directory)
+            (snapshot / "manifest.json").write_text(json.dumps({
+                "pool_geometry": {"prompt_tokens": 16384, "requests_per_rank": 1},
+                "dump_config": {"question_only": False, "lm_head_tp": 8, "engram_mode": "device-full"},
+            }))
+            args = SimpleNamespace(
+                command="accuracy", prompts_file=None, sample_question=None,
+                question_only=None, dataset_dir=None, snapshot_dir=[snapshot],
+            )
+            result = replay._accuracy_request_config(args, {"dump": {"prompt_tokens": 131072}}, snapshot)
+            self.assertEqual(result["prompt_tokens"], 16384)
+            self.assertNotIn("dataset_dir", result)

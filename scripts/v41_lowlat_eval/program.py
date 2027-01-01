@@ -49,10 +49,14 @@ def _check_route_slots(target, draft):
 
 
 def routed_layout(version_mode, requested):
-    """Keep the frozen model on its original panels and select the fused graph for tracking."""
+    """Select the routed weight layout for the requested source lock.
+
+    The feeef1fb fixed model uses the NZ pack as its low-latency weight
+    contract. Older fixed locks may still select native weights explicitly.
+    """
     layout = requested or ("nz" if version_mode == "latest" else "native")
-    if layout not in ("native", "nz") or (version_mode == "fixed" and layout != "native"):
-        raise ValueError("Fixed lowlat requires native routed weights")
+    if layout not in ("native", "nz"):
+        raise ValueError("Lowlat routed layout must be native or nz")
     return layout
 
 

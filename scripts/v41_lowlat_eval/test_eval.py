@@ -651,8 +651,7 @@ class DriverTest(unittest.TestCase):
         self.assertEqual(eval.program.routed_layout("fixed", None), "native")
         args = eval.parser().parse_args(["prepare", "--routed-layout", "native"])
         self.assertEqual(eval.program.routed_layout("latest", args.routed_layout), "native")
-        with self.assertRaisesRegex(ValueError, "Fixed"):
-            eval.program.routed_layout("fixed", "nz")
+        self.assertEqual(eval.program.routed_layout("fixed", "nz"), "nz")
 
     def test_tp8_overlap_requires_explicit_perf_request(self):
         parser = eval.parser()
@@ -708,19 +707,10 @@ class DriverTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 eval._snapshots(args, root, identity)
             args.contexts = (262144,)
-            with self.assertRaisesRegex(ValueError, "explicit full Serving"):
-                eval._snapshots(args, root, identity)
-            custom = root / "custom-256k"
-            custom.mkdir()
-            (custom / "manifest.json").write_text(json.dumps({
-                "format": "v41_dspark_snapshot_v1", "world_size": 8,
-                "pool_geometry": {"prompt_tokens": 262144, "requests_per_rank": 1},
-                "dump_config": {"checkpoint_identity": identity},
-            }))
-            args.snapshot_dir = [custom]
-            self.assertEqual(eval._snapshots(args, root, identity), [custom.resolve()])
+            with patch.object(dataset_kv, "verified_snapshot",
+                              side_effect=lambda d, c, n: (root / f"snap_{n}", {"prompt_tokens": n})):
+                self.assertEqual(eval._snapshots(args, root, identity), [root / "snap_262144"])
             args.contexts = (16384,)
-            args.snapshot_dir = None
             self.assertEqual(eval._snapshots(args, root, identity), paths[:1])
             args.snapshot_dir = [paths[1]]
             with self.assertRaises(ValueError):
@@ -729,33 +719,6 @@ class DriverTest(unittest.TestCase):
             with patch.object(dataset_kv, "verified_snapshot", side_effect=FileNotFoundError):
                 with self.assertRaises(FileNotFoundError):
                     eval._snapshots(args, root, identity)
-
-    def test_256k_custom_plan_skips_natural_accuracy_lock(self):
-        from scripts.v41_lowlat_eval.scenario import PLAN, scenario_fields
-
-        case = {
-            "prompt_tokens": 262144, "rank": 0, "request": 0,
-            "snapshot_validation": "custom_256k_performance",
-            "dataset_id": "d" * 64, "prompt_sha256": "p" * 64,
-            "snapshot_id": "s" * 32, "checkpoint_identity": "c" * 64,
-            "capture_pins": {"pypto": "a" * 40}, "serving_build": "b" * 40,
-            "model_source_identity": "m" * 64,
-        }
-        plan = dict(format=PLAN, **scenario_fields(), routed_layout="nz", engram_storage="device",
-                    warmup=10, rounds=100, dataset_id=dataset.default_directory().name,
-                    checkpoint_identity="c" * 64, cases=[case])
-        with patch.object(dataset_kv, "verified_snapshot", side_effect=AssertionError("lock lookup")):
-            eval._check_dataset_plan(plan)
-
-    def test_256k_accuracy_is_rejected(self):
-        from scripts.v41_lowlat_eval.scenario import PLAN, scenario_fields
-
-        with tempfile.TemporaryDirectory() as directory:
-            plan = dict(format=PLAN, **scenario_fields(), routed_layout="nz", engram_storage="device",
-                        warmup=10, rounds=100, cases=[{"prompt_tokens": 262144}])
-            (Path(directory) / "plan.json").write_text(json.dumps(plan))
-            with self.assertRaisesRegex(ValueError, "accuracy is not supported"):
-                eval.main(["accuracy", "--workdir", directory])
 
     def test_default_plan_has_no_legacy_fallback(self):
         records = dataset.snapshot_records()

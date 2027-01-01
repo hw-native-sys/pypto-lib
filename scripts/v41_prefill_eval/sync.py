@@ -25,6 +25,7 @@ import tempfile
 UPSTREAM = "https://github.com/hw-native-sys"
 TRACKED = ("pypto_lib", "pypto", "simpler")
 MAIN = "refs/heads/main"
+PIN_KEYS = ("pypto_lib", "pypto", "simpler", "pto_isa", "ptoas")
 INIT_MEMREF = "src/ir/transforms/init_memref.cpp"
 INIT_PATCH = Path(__file__).resolve().parent / "patches/init_memref.patch"
 INIT_ORIGINAL = "e3afc70b6218d8c65e7741f5ffe4c56d242279c63b16fa1e0dd29783d8c5b882"
@@ -111,6 +112,31 @@ def tools(pypto, simpler):
     return {"pto_isa": isa, "ptoas": ptoas[0].removeprefix("v")}
 
 
+def validate_pins(pins):
+    """Validate an explicit source lock before touching the cache."""
+    if not isinstance(pins, dict):
+        raise ValueError("Fixed prefill mode requires a JSON object of source pins")
+    unknown = set(pins) - set(PIN_KEYS)
+    if unknown:
+        raise ValueError("Unknown prefill source pin(s): " + ", ".join(sorted(unknown)))
+    missing = set(TRACKED) - set(pins)
+    if missing:
+        raise ValueError("Fixed prefill mode is missing: " + ", ".join(sorted(missing)))
+    result = {key: str(pins[key]).lower() for key in TRACKED}
+    for key, value in result.items():
+        if not re.fullmatch("[0-9a-f]{40}", value):
+            raise ValueError(f"{key}: provide a full 40-character Git SHA")
+    if "pto_isa" in pins:
+        result["pto_isa"] = str(pins["pto_isa"]).lower()
+        if not re.fullmatch("[0-9a-f]{40}", result["pto_isa"]):
+            raise ValueError("pto_isa: provide a full 40-character Git SHA")
+    if "ptoas" in pins:
+        result["ptoas"] = str(pins["ptoas"]).removeprefix("v")
+        if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", result["ptoas"]):
+            raise ValueError("Invalid PTOAS version")
+    return result
+
+
 def check_assembler(root, version):
     for name in ("ptoas", "ptoas.sh", "bin/ptoas"):
         exe = root / name
@@ -142,52 +168,81 @@ def environment(paths, assembler):
     )
 
 
-def sync(workdir, build=False):
+def sync(workdir, build=False, pins=None):
     root = workdir.resolve()
     root.mkdir(parents=True, exist_ok=True)
     with (root / "sync.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        with ThreadPoolExecutor(max_workers=len(TRACKED)) as pool:
-            pins = dict(zip(TRACKED, pool.map(main_head, TRACKED)))
+        explicit = None if pins is None else validate_pins(pins)
+        if explicit is None:
+            with ThreadPoolExecutor(max_workers=len(TRACKED)) as pool:
+                selected = dict(zip(TRACKED, pool.map(main_head, TRACKED)))
+        else:
+            selected = {key: explicit[key] for key in TRACKED}
         # PyPTO's native revision check resolves its own runtime/ directory.
         # A change to either main therefore selects a new build directory.
-        pair = root / "pypto" / f"{pins['pypto']}-{pins['simpler']}"
+        pair = root / "pypto" / f"{selected['pypto']}-{selected['simpler']}"
         paths = {
-            "pypto_lib": checkout("pypto_lib", pins["pypto_lib"], root / "pypto-lib" / pins["pypto_lib"]),
-            "pypto": checkout("pypto", pins["pypto"], pair),
-            "simpler": checkout("simpler", pins["simpler"], pair / "runtime"),
+            "pypto_lib": checkout("pypto_lib", selected["pypto_lib"], root / "pypto-lib" / selected["pypto_lib"]),
+            "pypto": checkout("pypto", selected["pypto"], pair),
+            "simpler": checkout("simpler", selected["simpler"], pair / "runtime"),
         }
-        if patch := compiler_patch(pair, pins["pypto"]):
-            pins["init_memref_patch"] = patch
-        pins.update(tools(pair, paths["simpler"]))
-        paths["pto_isa"] = checkout("pto_isa", pins["pto_isa"], paths["simpler"] / "build/pto-isa")
-        assembler = Path(os.getenv("PTOAS_ROOT") or f"/usr/local/ptoas/{pins['ptoas']}").resolve()
+        if patch := compiler_patch(pair, selected["pypto"]):
+            selected["init_memref_patch"] = patch
+        derived = tools(pair, paths["simpler"])
+        for key in ("pto_isa", "ptoas"):
+            if explicit is not None and key in explicit and explicit[key] != derived[key]:
+                raise ValueError(f"Fixed {key} pin disagrees with the selected PyPTO/Simpler checkout")
+        selected.update(derived)
+        paths["pto_isa"] = checkout("pto_isa", selected["pto_isa"], paths["simpler"] / "build/pto-isa")
+        assembler = Path(os.getenv("PTOAS_ROOT") or f"/usr/local/ptoas/{selected['ptoas']}").resolve()
         if build:
-            check_assembler(assembler, pins["ptoas"])
+            check_assembler(assembler, selected["ptoas"])
             subprocess.run(
                 ["bash", Path(__file__).with_name("build-toolchain.sh"), pair],
                 env={**os.environ, "PTOAS_ROOT": str(assembler), "GIT_TERMINAL_PROMPT": "0"}, check=True,
             )
             for name, path in paths.items():
-                verify(path, pins[name], patch if name == "pypto" else None)
+                verify(path, selected[name], patch if name == "pypto" else None)
 
         with tempfile.TemporaryDirectory(dir=root) as temp:
-            selected = Path(temp) / "latest.json"
+            lock_file = Path(temp) / "latest.json"
             shell = Path(temp) / "resolved.sh"
-            selected.write_text(json.dumps(pins, sort_keys=True, indent=2) + "\n")
+            lock_file.write_text(json.dumps(selected, sort_keys=True, indent=2) + "\n")
             shell.write_text(environment(paths, assembler))
             shell.replace(root / shell.name)
-            selected.replace(root / selected.name)
-        return pins
+            lock_file.replace(root / "latest.json")
+        return selected
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workdir", type=Path, required=True, help="Private prefill source and build cache")
     parser.add_argument("--build", action="store_true", help="Build and verify A5 binaries on CPU")
+    parser.add_argument("--pins-file", type=Path, help="JSON file containing fixed source pins")
+    parser.add_argument("--version-mode", choices=("latest", "fixed"), default=None)
+    parser.add_argument("--pypto-lib-commit", dest="pypto_lib_commit")
+    parser.add_argument("--pypto-commit", dest="pypto_commit")
+    parser.add_argument("--simpler-commit", dest="simpler_commit")
+    parser.add_argument("--pto-isa-commit", dest="pto_isa_commit")
+    parser.add_argument("--ptoas-version", dest="ptoas_version")
     args = parser.parse_args()
     os.umask(0o077)
-    print(json.dumps(sync(args.workdir, args.build), sort_keys=True))
+    pins = None
+    if args.pins_file:
+        pins = json.loads(args.pins_file.read_text())
+        pins = pins.get("pins", pins)
+    for key in ("pypto_lib", "pypto", "simpler", "pto_isa", "ptoas"):
+        attr = key + ("_commit" if key != "ptoas" else "_version")
+        value = getattr(args, attr)
+        if value is not None:
+            pins = dict(pins or {})
+            pins[key] = value
+    if args.version_mode == "latest" and pins:
+        parser.error("Use --version-mode fixed with explicit source pins")
+    if args.version_mode == "fixed" and not pins:
+        parser.error("Fixed mode requires --pins-file or explicit source pins")
+    print(json.dumps(sync(args.workdir, args.build, pins), sort_keys=True))
 
 
 if __name__ == "__main__":

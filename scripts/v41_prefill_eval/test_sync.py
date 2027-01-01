@@ -82,6 +82,19 @@ class SyncTests(unittest.TestCase):
         self.assertNotEqual(self.exports()["PYPTO_ROOT"], env["PYPTO_ROOT"])
         self.assertEqual(sync.git("rev-parse", "HEAD", cwd=env["SIMPLER_ROOT"]), expected["simpler"])
 
+    def test_fixed_lock_never_queries_main(self):
+        fixed = {**self.heads, "pto_isa": self.pin, "ptoas": "1.2"}
+        with patch.object(sync, "main_head", side_effect=AssertionError("fixed mode queried main")):
+            self.assertEqual(sync.sync(self.cache, pins=fixed), fixed)
+        self.assertEqual(json.loads((self.cache / "latest.json").read_text()), fixed)
+
+    def test_fixed_lock_rejects_toolchain_disagreement(self):
+        fixed = {**self.heads, "pto_isa": "0" * 40, "ptoas": "1.2"}
+        with patch.object(sync, "main_head", side_effect=AssertionError("fixed mode queried main")):
+            with self.assertRaisesRegex(ValueError, "pto_isa pin disagrees"):
+                sync.sync(self.cache, pins=fixed)
+        self.assertFalse((self.cache / "latest.json").exists())
+
     def test_invalid_or_dirty_sources_do_not_publish(self):
         sync.sync(self.cache)
         before = (self.cache / "latest.json").read_text()

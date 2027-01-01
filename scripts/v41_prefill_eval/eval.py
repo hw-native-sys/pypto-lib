@@ -86,12 +86,12 @@ def check(work):
         raise RuntimeError("This deployment requires task-submit")
 
 
-def prepare(work, cache, dataset_dir=None):
+def prepare(work, cache, dataset_dir=None, source_pins=None):
     """Resolve all upstream heads once. Never reuse a prior run or a stale source selection."""
     work.mkdir(parents=True, exist_ok=True)
     if any(work.iterdir()):
         raise ValueError(f"Expected a fresh work directory: {work}")
-    pins = sync.sync(cache, build=True)
+    pins = sync.sync(cache, build=True, pins=source_pins)
     shutil.copy2(cache / "resolved.sh", work)
     activate(work)
     lib = path("PREFILL_PTO_LIB")
@@ -103,6 +103,7 @@ def prepare(work, cache, dataset_dir=None):
         deepinfer=DEEPINFER,
         pypto_runtime_pin=git(path("PYPTO_ROOT"), "rev-parse", "HEAD:runtime"),
         manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest(),
+        version_mode="fixed" if source_pins is not None else "latest",
     )
     if provision(work, lib, pins["pypto_lib"], path("PREFILL_CHECKPOINT")):
         pins["writer_16k_driver"] = pins["driver"]
@@ -156,11 +157,34 @@ def report(work):
     print(body)
 
 
+def source_pins(args):
+    """Return explicit pins, or None to preserve latest-branch tracking."""
+    pins = None
+    if args.pins_file:
+        raw = json.loads(args.pins_file.read_text(encoding="utf-8"))
+        raw = raw.get("pins", raw)
+        if not isinstance(raw, dict):
+            raise ValueError("--pins-file must contain a JSON object")
+        pins = {key: raw[key] for key in sync.PIN_KEYS if key in raw}
+    for key in sync.PIN_KEYS:
+        attr = key + ("_commit" if key != "ptoas" else "_version")
+        value = getattr(args, attr)
+        if value is not None:
+            pins = dict(pins or {})
+            pins[key] = value
+    if args.version_mode == "latest" and pins:
+        raise ValueError("Use --version-mode fixed with explicit source pins")
+    if args.version_mode == "fixed" and not pins:
+        raise ValueError("Fixed mode requires --pins-file or explicit source pins")
+    return None if not pins else sync.validate_pins(pins)
+
+
 def execute(args):
     work = args.workdir.resolve()
     action = args.action
+    locked_pins = source_pins(args) if action in ("run", "prepare") else None
     if action in ("run", "prepare"):
-        prepare(work, args.sources, args.dataset_dir)
+        prepare(work, args.sources, args.dataset_dir, locked_pins)
     else:
         activate(work)
         check(work)
@@ -230,6 +254,13 @@ def main():
     )
     parser.add_argument("--workdir", type=Path)
     parser.add_argument("--sources", type=Path, help="Private source/build cache for prepare and run")
+    parser.add_argument("--pins-file", type=Path, help="JSON file containing fixed source pins")
+    parser.add_argument("--version-mode", choices=("latest", "fixed"), default=None)
+    parser.add_argument("--pypto-lib-commit", dest="pypto_lib_commit")
+    parser.add_argument("--pypto-commit", dest="pypto_commit")
+    parser.add_argument("--simpler-commit", dest="simpler_commit")
+    parser.add_argument("--pto-isa-commit", dest="pto_isa_commit")
+    parser.add_argument("--ptoas-version", dest="ptoas_version")
     parser.add_argument("--tokens", type=int, nargs="+", choices=ORDER)
     parser.add_argument(
         "--dataset-dir",

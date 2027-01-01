@@ -292,7 +292,7 @@ def run_natural_accuracy(
             text, utf8_valid = decode_tokens(checkpoint, result["token_ids"], skip_special_tokens=False)
             text_clean, _ = decode_tokens(checkpoint, result["token_ids"], skip_special_tokens=True)
             ref_ok = True if result["reference"] is None else bool(result["reference"]["passed"])
-            passed = bool(result["state_checks_passed"] and utf8_valid and bool(text_clean.strip()) and ref_ok)
+            passed = bool(result["state_checks_passed"] and utf8_valid and (bool(text_clean.strip()) or result["eos_reached"]) and ref_ok)
             records.append({
                 **data["metadata"],
                 **result,

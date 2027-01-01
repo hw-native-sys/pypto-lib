@@ -217,7 +217,7 @@ def main():
     parser.set_defaults(command="prepare", lowlat=True)
     versions.add_mode_arg(parser)
     parser.add_argument("--workdir", type=Path, default=Path("build_output/v41_lowlat_eval"))
-    parser.add_argument("--routed-layout", choices=("nz", "native"), help="Default nz in latest, native in fixed")
+    parser.add_argument("--routed-layout", choices=("nz", "native"), help="Routed weight pack, default nz in latest and native in fixed")
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--weights-dir", type=Path, required=True)
     parser.add_argument("--verify-only", action="store_true",

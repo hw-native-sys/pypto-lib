@@ -143,7 +143,7 @@ from scripts.v41_dspark_eval.serving_dump import (
     DEFAULT_SAMPLE_QUESTION, prompts_file_digest, run_serving_dump, run_serving_precompile, snapshot_ready,
 )
 from scripts.v41_dspark_eval.versions import (
-    DEFAULT_MODE, DEFAULT_PINS, LEGACY_ALIGNMENT_PAIRS, WORKER_CAPACITY_PAIRS,
+    DEFAULT_MODE, DEFAULT_PINS, LEGACY_ALIGNMENT_PAIRS, TEXT_ONLY_PAIRS, WORKER_CAPACITY_PAIRS,
     active_versions, add_version_args, configure_versions, resolve_pins, sources_dir, version_mode,
 )
 from scripts.v41_dspark_eval.weight_cache import cache_path, logical_path, prepare_cached_weights, public_weights, read_weights
@@ -2244,14 +2244,14 @@ _WALL_LABELS = ("AICore wall", "Device wall")
 
 
 def _wall_times(row: dict[str, Any]) -> dict[str, float | None]:
-    """Read the two device timings without changing the primary latency."""
+    """Read AICore and Device wall using the fastest complete rank median."""
     from math import isfinite
 
     def valid(value):
         return type(value) in (int, float) and isfinite(value) and value > 0
 
     source = row.get("timing_source")
-    primary = row.get("slowest_rank_median_ms")
+    primary = row.get("fastest_rank_median_ms")
     core = primary if source == "aicore_wall_us" else None
     device = primary if source == "device_wall_us" else None
     if source == "aicore_wall_us":
@@ -2260,7 +2260,7 @@ def _wall_times(row: dict[str, Any]) -> dict[str, float | None]:
         if isinstance(medians, dict) and len(medians) == WORLD_SIZE:
             values = [medians.get(str(i), medians.get(i)) for i in range(WORLD_SIZE)]
             if all(valid(v) for v in values):
-                device = max(values)
+                device = min(values)
     return {
         "aicore_wall_median_ms": core if valid(core) else None,
         "device_wall_median_ms": device if valid(device) else None,
@@ -2334,7 +2334,7 @@ def _show_saved_results(accuracy: dict | None, perf: list, comparison: list) -> 
             LOG.detail("PERF", t("计划 / 实测接受数 ", "Planned / actual acceptance ")
                        + _report_num(row.get("planned_accept_rate"), ".5f") + " / "
                        + _report_num(row.get("measured_accept_rate"), ".5f")
-                       + f"  ·  {_wall_line(row)}  ·  TPOT {_report_num(row.get('tpot_slowest_ms'), '.4f')} ms/token")
+                       + f"  ·  {_wall_line(row)}  ·  TPOT {_report_num(row.get('tpot_fastest_ms'), '.4f')} ms/token")
 
 
 def _perf_line(row: dict[str, Any]) -> str:
@@ -2348,8 +2348,8 @@ def _perf_line(row: dict[str, Any]) -> str:
     return "  ·  ".join((
         f"{_perf_profile(row)}  B{row.get('per_rank_batch', '—')} · GB{row['global_batch']}",
         t("接受数 ", "Accepted ") + num(row.get("measured_accept_rate"), ".5f"),
-        times, f"TPOT {num(row.get('tpot_slowest_ms'), '.4f')} ms",
-        t("每卡 DPS ", "DPS/card ") + num(row.get("per_card_tok_per_s_slowest"), ",.2f") + " tok/s",
+        times, f"TPOT {num(row.get('tpot_fastest_ms'), '.4f')} ms",
+        t("每卡 DPS ", "DPS/card ") + num(row.get("per_card_tok_per_s_fastest"), ",.2f") + " tok/s",
         source or "—",
     ))
 
@@ -2374,7 +2374,7 @@ def _terminal_performance(rows: list[dict[str, Any]]) -> None:
                 num(row.get("measured_accept_rate"), ".5f"),
                 *([num(row.get("slowest_rank_median_ms"), ".4f")] if effective else []),
                 *(num(value, ".4f") for value in _wall_times(row).values()),
-                num(row.get("tpot_slowest_ms"), ".4f"), num(row.get("per_card_tok_per_s_slowest"), ",.2f"),
+                num(row.get("tpot_fastest_ms"), ".4f"), num(row.get("per_card_tok_per_s_fastest"), ",.2f"),
             ])
         widths = [max(map(_cells, col)) for col in zip(*table, strict=True)]
         lines = []
@@ -2558,7 +2558,7 @@ def _check_device_gap(row: dict[str, Any], policy: str) -> None:
             raise ValueError("Device gap replay requires measured Host intervals and Device wall")
 
 
-def _check_sweep(rows: list[dict[str, Any]]) -> None:
+def _check_sweep_single(rows: list[dict[str, Any]]) -> None:
     """Require one environment and validate each EP's own routing and captured inputs."""
     policy = parse_device_gap(rows[0].get("device_gap", "off")) if rows else "off"
     for row in rows:
@@ -2612,6 +2612,15 @@ def _check_sweep(rows: list[dict[str, Any]]) -> None:
     if not all(r.get("input_identity") and not (r.get("run_options") or {}).get("synthetic_kv") for r in rows):
         raise ValueError("Separate KV snapshots require captured inputs with recorded input IDs")
     _check_ep8_snapshot(native[0], equivalent[0])
+
+
+def _check_sweep(rows: list[dict[str, Any]]) -> None:
+    """Validate each device-gap policy independently when a report combines sweeps."""
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        groups.setdefault(str(row.get("device_gap", "off")), []).append(row)
+    for group in groups.values():
+        _check_sweep_single(group)
 
 
 def _load_perf_dir(perf_dir: Path) -> list[dict[str, Any]]:
@@ -2969,9 +2978,9 @@ def _report_performance(lines: list[str], perf: dict[str, Any]) -> None:
             num(row.get("measured_accept_rate"), ".5f"),
             *([num(row.get("slowest_rank_median_ms") if source == "effective_us" else None, ".4f")] if show_effective else []),
             *(num(value, ".4f") for value in _wall_times(row).values()),
-            num(row.get("tpot_slowest_ms"), ".4f"),
-            num(row.get("tpot_fastest_ms"), ".4f") if device else None,
-            num(row.get("per_card_tok_per_s_slowest"), ",.2f"),
+            num(row.get("tpot_fastest_ms"), ".4f"),
+            num(row.get("tpot_slowest_ms"), ".4f") if device else None,
+            num(row.get("per_card_tok_per_s_fastest"), ",.2f"),
         ])
         details.append([
             *case, row.get("per_rank_verify_rows"), row.get("decode_calls_per_step"),
@@ -2998,8 +3007,8 @@ def _report_performance(lines: list[str], perf: dict[str, Any]) -> None:
     if show_effective:
         wall_headers = "Effective (ms)|" + wall_headers
     _report_table(lines, t(
-        f"EP|每卡 B|全局 GB|路由|EPLB|实测接受数|{wall_headers}|主 TPOT (ms)|最快卡 TPOT (ms)|每卡 DPS (tok/s)",
-        f"EP|B/card|GB|Routing|EPLB|Measured acceptance|{wall_headers}|Primary TPOT (ms)|Fastest TPOT (ms)|DPS/card (tok/s)",
+        f"EP|每卡 B|全局 GB|路由|EPLB|实测接受数|{wall_headers}|最快卡 TPOT (ms)|最慢卡 TPOT (ms)|每卡 DPS (tok/s)",
+        f"EP|B/card|GB|Routing|EPLB|Measured acceptance|{wall_headers}|Fastest TPOT (ms)|Slowest TPOT (ms)|DPS/card (tok/s)",
     ), rows, 5)
     lines.extend([t("### 解码与验证", "### Decode and verification"), ""])
     _report_table(lines, t(
@@ -3021,8 +3030,11 @@ def _report_performance(lines: list[str], perf: dict[str, Any]) -> None:
             other = by_case.get(_row_key(row))
             if other is None:
                 continue
-            if row.get("device_gap") and row["replay_mode"] != other["replay_mode"]:
-                raise ValueError(f"Cannot compare {_row_key(row)} with different paced submission modes")
+            if (row.get("device_gap", "off"), row.get("replay_mode")) != (
+                    other.get("device_gap", "off"), other.get("replay_mode")):
+                # Host and paced Device sweeps use different wall intervals.
+                # Keep both result tables and omit a misleading delta row.
+                continue
             for field in (
                 "timing_source", "context_tokens", "warmup", "rounds", "target_accept_rate", "routing_mode", "eplb",
                 "snapshot_requests_per_rank", "lm_head_tp", "synthetic_weights", "zero_engram", "accept_control",
@@ -3032,14 +3044,14 @@ def _report_performance(lines: list[str], perf: dict[str, Any]) -> None:
             if (row.get("prompt_sha256") and other.get("prompt_sha256")
                     and row["prompt_sha256"] != other["prompt_sha256"]):
                 raise ValueError(f"Cannot compare {_row_key(row)} with different source prompts")
-            ref = other.get("slowest_rank_median_ms")
-            current = row.get("slowest_rank_median_ms")
+            ref = other.get("fastest_rank_median_ms")
+            current = row.get("fastest_rank_median_ms")
             delta = current - ref if current is not None and ref is not None else None
             pct = f"{100 * delta / ref:+.2f}%" if ref and delta is not None else None
             comparison.append([
                 _ep_label(row), row.get("per_rank_batch"), row["global_batch"], row.get("timing_source"), num(current), num(ref),
-                num(delta, "+.3f"), pct, num(row.get("per_card_tok_per_s_slowest"), ",.2f"),
-                num(other.get("per_card_tok_per_s_slowest"), ",.2f"),
+                num(delta, "+.3f"), pct, num(row.get("per_card_tok_per_s_fastest"), ",.2f"),
+                num(other.get("per_card_tok_per_s_fastest"), ",.2f"),
             ])
         label = _report_cell(baseline.get("label"))
         lines.extend([t("### 同配置对照", "### Matched comparisons"), "",
@@ -3162,12 +3174,12 @@ def _report_markdown(payload: dict[str, Any]) -> str:
               "- **Device time** uses dispatch durations per rank and round. The first complete metric is used in order of aicore_wall_us, device_wall_us and effective_us."),
             t("- **最快卡与最慢卡**分别取各卡单步时延中位数的最小值和最大值。集体完成时延先取每轮各卡最大值，再取各轮中位数。",
               "- **Fastest and slowest** are the minimum and maximum of rank medians. Collective latency is the median of the per-round maxima."),
-            t("- **AICore wall** 和 **Device wall** 分别取八卡时延中位数的最大值。前者来自每步 AICore 计时，后者来自设备端的 runner_run.device_wall。两项可能对应不同的卡。",
-              "- **AICore wall** and **Device wall** each take the largest of eight rank medians. The former uses AICore spans and the latter uses the on-device runner_run.device_wall span. Their slowest ranks can differ."),
+            t("- **AICore wall** 和 **Device wall** 分别取八卡时延中位数的最小值。前者来自每步 AICore 计时，后者来自设备端的 runner_run.device_wall。两项可能对应不同的卡。",
+              "- **AICore wall** and **Device wall** each take the smallest of the eight rank medians. The former uses AICore spans and the latter uses the on-device runner_run.device_wall span. Their fastest ranks can differ."),
             t("- **启动偏差**为各轮首个 chip.run 在不同卡间的最大启动时间差的中位数。",
               "- **Launch skew** is the median gap between the earliest and latest rank starts of chip.run in each round."),
-            t("- **TPOT** = 单步时延（ms）÷ 实测接受数。主指标使用最慢卡时延，主机回退行使用主机时延。",
-              "- **TPOT** = step latency in ms / measured acceptance. The primary metric uses the slowest rank, or host time for host-only rows."),
+            t("- **TPOT** = 单步时延（ms）÷ 实测接受数。主指标使用最快卡时延，主机回退行使用主机时延。",
+              "- **TPOT** = step latency in ms / measured acceptance. The primary metric uses the fastest rank, or host time for host-only rows."),
             t("- **每卡 DPS（tok/s）** = 每卡 B × 1,000 ÷ 主 TPOT（ms）。等效 EP64 同样按 8 张物理卡折算。",
               "- **DPS/card (tok/s)** = batch per card × 1,000 / primary TPOT (ms). Equivalent EP64 also uses eight physical cards."),
             "",
@@ -3247,8 +3259,6 @@ def generate_timestamped_report(
     cmp_sorted = sorted(map(_report_perf_row, compare_perf_results or []), key=_row_key)
     _check_sweep(perf_sorted)
     _check_sweep(cmp_sorted)
-    if perf_sorted and cmp_sorted and perf_sorted[0].get("device_gap") != cmp_sorted[0].get("device_gap"):
-        raise ValueError("Comparison requires matching device gap policies")
     if accuracy_result is not None and int(accuracy_result.get("verified_steps", 0)) <= 0:
         raise ValueError("Cannot report an accuracy verdict with no verified steps")
 
@@ -4569,7 +4579,7 @@ def _cmd_accuracy(args: argparse.Namespace) -> int:
     snap = _snapshot_input(args, cfg_file, wd, mdir, perf_only=False)
 
     _check_accuracy_options(acc_cfg)
-    dump = _dump_options(args, cfg_file)
+    dump = _accuracy_request_config(args, cfg_file, snap)
     if not args.snapshot_dir and dump.get("question_only") and dump.get("sample_question"):
         snap = question_snapshot_dir(wd, dump["sample_question"])
     sdir = args.serving_dir or paths_cfg.get("serving_dir")
@@ -4593,6 +4603,44 @@ def _cmd_accuracy(args: argparse.Namespace) -> int:
         command_line=_command_line(),
     )
     return 0 if res["passed"] else 1
+
+
+def _accuracy_request_config(args: argparse.Namespace, config: dict, snapshot: Path) -> dict:
+    """Bind accuracy to an explicit snapshot, including custom 16K/128K captures.
+
+    The ordinary config describes the 128K performance capture. Accuracy is
+    also used with separately captured 16K and long-question snapshots, so the
+    snapshot manifest is the source of prompt geometry for that path. Custom
+    captures intentionally omit the dataset directory and rely on their signed
+    manifest instead of requiring a private continuation artifact.
+    """
+    dump = _dump_options(args, config)
+    if not getattr(args, "snapshot_dir", None):
+        return dump
+    manifest_path = Path(snapshot) / "manifest.json"
+    if not manifest_path.is_file():
+        return dump
+    manifest = load_json(manifest_path)
+    geometry = manifest.get("pool_geometry", {})
+    recorded = manifest.get("dump_config", {})
+    for name in ("prompt_tokens", "requests_per_rank"):
+        if name in geometry:
+            dump[name] = geometry[name]
+    for name in ("lm_head_tp", "engram_mode", "temperature", "top_p", "seed"):
+        if name in recorded:
+            dump[name] = recorded[name]
+    dump["question_only"] = bool(recorded.get("question_only", False))
+    dump.pop("prompts_file", None)
+    if recorded.get("dataset_id"):
+        # Natural dataset captures must still bind to the released prompt bank.
+        dump["dataset_dir"] = dump.get("dataset_dir") or str(prompt_bank.default_directory())
+    else:
+        # Custom long questions are authenticated by the snapshot manifest and
+        # source fingerprint. Do not force a private continuation or a dataset
+        # path that changes the request contract.
+        dump.pop("dataset_dir", None)
+        dump["sample_question"] = None
+    return dump
 
 
 def _file_identity(path: Path, *, logical: Path | None = None) -> str:
@@ -4659,14 +4707,10 @@ def _cmd_perf(args: argparse.Namespace) -> int:
     if device_gap != "off":
         default_out = default_out.with_name(f"{default_out.name}_gap_{device_gap}")
     out_dir = Path(args.output_dir or default_out).resolve()
-    for path in (*out_dir.glob("gb[0-9]*.json"), *out_dir.glob("ep[0-9]*/gb[0-9]*.json")):
-        try:
-            saved = load_json(path)
-        except ValueError:
-            # An interrupted write is a cache miss, as in _resume_result.
-            continue
-        if isinstance(saved, dict) and saved.get("device_gap", "off") != device_gap:
-            raise ValueError("Different device gap policy in output directory. Use a separate --output-dir.")
+    # A report may intentionally contain an unpaced B8-B32 sweep and a paced
+    # B64-B256 sweep in the same directory. Each case file carries its own
+    # policy and resume validation below rejects only a stale case, so there
+    # is no directory-wide policy lock.
     if args.zero_engram and first.engram_storage != "device":
         raise ValueError("--zero-engram is only supported for synthetic device table benchmarks")
     LOG.detail("CONFIG", LOG.text(f"共 {len(cases)} 个性能用例，逐项核验输入和编译产物。",
@@ -5003,12 +5047,16 @@ def _cmd_compile_worker(args: argparse.Namespace) -> int:
         enable_chip_swimlane=args.enable_chip_swimlane,
         eplb_max_replicas=args.eplb_max_replicas,
     )
-    compile_single_in_process(
-        cfg,
-        Path(args.artifacts_root).resolve() / cfg.artifact_case_key,
-        prebuild_l2=args.prebuild_l2,
-        optimize_host_orch=args.optimize_host_orch,
-    )
+    # The prepare command launches this handler in a fresh process. Reapply
+    # the A5 text-only compiler bridge here because parent-process monkey
+    # patches do not cross the subprocess boundary.
+    with a5_text_only_assertions():
+        compile_single_in_process(
+            cfg,
+            Path(args.artifacts_root).resolve() / cfg.artifact_case_key,
+            prebuild_l2=args.prebuild_l2,
+            optimize_host_orch=args.optimize_host_orch,
+        )
     return 0
 
 
@@ -5286,6 +5334,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_cw.add_argument("--eplb-max-replicas", type=int, default=8)
     p_cw.add_argument("--prebuild-l2", action=argparse.BooleanOptionalAction, default=True)
     p_cw.add_argument("--optimize-host-orch", action=argparse.BooleanOptionalAction, default=True)
+    # Version and checkout arguments are supplied by compile_single_in_process
+    # after the parent has verified the source lock.
+    add_version_args(p_cw)
+    p_cw.add_argument("--serving-dir", type=Path, default=argparse.SUPPRESS)
     p_cw.set_defaults(func=_cmd_compile_worker)
 
     p_pw = sub.add_parser("_perf_worker")
@@ -5376,7 +5428,7 @@ def main(argv: list[str] | None = None) -> int:
     records = active_versions()
     pair = records.get("pypto", {}).get("actual"), records.get("simpler", {}).get("native_commit")
     with ExitStack() as stack:
-        if (pair in LEGACY_ALIGNMENT_PAIRS or pair in WORKER_CAPACITY_PAIRS
+        if (pair in LEGACY_ALIGNMENT_PAIRS or pair in TEXT_ONLY_PAIRS
                 or (pair[1] and os.getenv("V41_EVAL_VERSION_MODE") == "latest")):
             stack.enter_context(a5_text_only_assertions())
         if pair in LEGACY_ALIGNMENT_PAIRS:

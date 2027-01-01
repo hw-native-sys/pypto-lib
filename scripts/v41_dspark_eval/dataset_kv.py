@@ -78,7 +78,11 @@ def capture_inputs(directory, length, output, *, resumable, requests_per_rank=1)
     out.mkdir(mode=0o700, parents=True, exist_ok=True)
     marker = out / ".dataset-capture.json"
     stamp = dict(binding(data), prompt_tokens=length)
-    if any(out.iterdir()):
+    # The launcher creates ``logs/`` before the capture reaches this helper.
+    # Treat that diagnostic directory as out-of-band so a genuinely fresh
+    # capture is not rejected merely because its first log was opened.
+    payload = [entry for entry in out.iterdir() if entry.name != "logs"]
+    if payload:
         if (not resumable or (out / "manifest.json").exists() or not marker.is_file()
                 or marker.is_symlink() or json.loads(marker.read_bytes()) != stamp):
             raise ValueError("Use a fresh directory or resume the same incomplete dataset capture")
