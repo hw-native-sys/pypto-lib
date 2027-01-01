@@ -248,6 +248,25 @@ def test_prior_plan_restart_and_continuation(fwd):
     assert continued["c2a_compressed_slots"][:2].tolist() == [-1, 64]
 
 
+def test_restart_resets_target_and_draft_windows(fwd):
+    from models.deepseek_v4_1_flash_lowlat.prefill_utils import init_decode_handoff_state
+
+    prior = fwd.prepare_prefill_inputs(torch.arange(128), capacity=128, dspark=True)
+    tokens = torch.arange(128, 256)
+    args = dict(capacity=128, start_pos=0, cache_state=prior, dspark=True)
+    short = fwd.prepare_prefill_inputs(tokens, replay_lens=17, **args)
+    assert short["window_valid_start"] == short["draft_window_valid_start"] == 111
+    assert (short["history_slots"] == -1).all()
+    with pytest.raises(ValueError, match="complete target and draft"):
+        init_decode_handoff_state(tokens, 123, cache_state=short)
+
+    full = fwd.prepare_prefill_inputs(tokens, replay_lens=128, **args)
+    assert full["window_valid_start"] == full["draft_window_valid_start"] == 0
+    assert full["window_valid_end"] == 128
+    assert (full["history_slots"] == -1).all()
+    init_decode_handoff_state(tokens, 123, cache_state=full)
+
+
 def test_retained_window_coverage(fwd):
     from models.deepseek_v4_1_flash_lowlat.prefill_utils import init_decode_handoff_state
 
@@ -257,11 +276,11 @@ def test_retained_window_coverage(fwd):
     plan = fwd.prepare_prefill_inputs(tokens[496:], start_pos=496, cache_state=retained, **args)
     assert plan["window_valid_start"] == 385
     init_decode_handoff_state(tokens, 123, cache_state=plan)
-    overlap = fwd.prepare_prefill_inputs(tokens, replay_lens=17, cache_state=retained, **args)
-    assert overlap["window_valid_start"] == 385
-    assert (overlap["history_slots"][0] == -1).all()
-    assert torch.equal(overlap["history_slots"][1], plan["history_slots"][1])
-    init_decode_handoff_state(tokens, 123, cache_state=overlap)
+    restart = fwd.prepare_prefill_inputs(tokens, start_pos=0, replay_lens=17, cache_state=retained, **args)
+    assert restart["window_valid_start"] == restart["draft_window_valid_start"] == 496
+    assert (restart["history_slots"] == -1).all()
+    with pytest.raises(ValueError, match="complete target and draft"):
+        init_decode_handoff_state(tokens, 123, cache_state=restart)
 
     partial = fwd.prepare_prefill_inputs(tokens[:496], replay_lens=110, **args)
     gap = fwd.prepare_prefill_inputs(tokens[496:], start_pos=496, cache_state=partial, **args)

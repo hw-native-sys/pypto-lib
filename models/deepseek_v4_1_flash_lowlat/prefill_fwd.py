@@ -314,9 +314,9 @@ def prepare_prefill_inputs(
     engram_primes=None,
     engram_offsets=None,
 ):
-    """Plan one chunk, retaining the previous plan's storage and window coverage.
+    """Plan a new prompt at position zero or continue at the prior plan's committed end.
 
-    Reuse a prior plan at its committed end or restart at position zero.
+    A restart reuses cache storage and page mappings but resets prompt history.
     For external caches without coverage metadata, swa_valid_start declares
     the first readable position in the contiguous prefix ending at start_pos.
     """
@@ -401,7 +401,7 @@ def prepare_prefill_inputs(
 
     def covered_start(field, published):
         """Extend the new suffix only across contiguous retained rows."""
-        if cache_state is None:
+        if cache_state is None or start == 0:
             return published
         if "window_valid_end" not in cache_state:
             return valid_from if swa_valid_start is not None and published == start else published
