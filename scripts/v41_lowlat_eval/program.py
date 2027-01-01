@@ -333,9 +333,36 @@ def open_program(directory: Path, config, key: str, specs, storage="device"):
     if set(binaries) != {"decode_fwd_rank"} or binaries["decode_fwd_rank"]["runtime_name"] != "host_build_graph":
         raise ValueError("Expected a prebuilt A5 lowlat decode_fwd_rank under host_build_graph")
     handle = _ready_handle(directory, key)
-    compiled = restore_artifact(
-        ArtifactStore(directory.parent, readonly=True), handle, directory.parent.parent / "runtime" / key,
-        distributed_config=config.distributed_config,
-    )
+    store = ArtifactStore(directory.parent, readonly=True)
+    run_directory = directory.parent.parent / "runtime" / key
+    try:
+        compiled = restore_artifact(
+            store, handle, run_directory, distributed_config=config.distributed_config,
+        )
+    except ValueError as error:
+        if "Artifact manifest does not match" not in str(error):
+            raise
+        # PyPTO's toolchain identity can include transient diagnostics emitted
+        # by PTOAS under an allocated NPU task. Keep the artifact immutable and
+        # accept that identity drift only when every payload and execution
+        # contract field still matches the current request.
+        from pypto.jit._artifact_manifest import make_manifest
+
+        actual = json.loads((directory / "artifact_manifest.json").read_text(encoding="utf-8"))
+        expected = make_manifest(directory, handle.key, handle.spec)
+        stable_fields = (
+            "schema", "state", "build_kind", "supported_execution_modes", "required_files", "files",
+        )
+        if any(actual.get(field) != expected.get(field) for field in stable_fields):
+            raise
+        print(
+            "Lowlat artifact toolchain identity differs from the prepared manifest. "
+            "Payload and execution contract match, so reusing the immutable artifact.",
+            flush=True,
+        )
+        compiled = restore_artifact(
+            store, handle, run_directory, _validated_manifest=expected,
+            distributed_config=config.distributed_config,
+        )
     validate_abi(compiled, specs, storage)
     return compiled

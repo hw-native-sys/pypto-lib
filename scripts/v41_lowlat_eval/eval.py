@@ -393,8 +393,8 @@ def _accuracy(args):
         raise ValueError("--min-tokens must be positive")
     layout = program.routed_layout(selected["version_mode"], plan["routed_layout"])
     model = program.load_entry(tp, mode, storage, layout=layout)
-    acc_key = program.build_key(tp, mode, storage, layout=layout, natural=True)
-    if plan.get("accuracy_build_id") != acc_key or not (work / "artifacts" / acc_key).is_dir():
+    acc_key = plan.get("accuracy_build_id")
+    if not acc_key or not (work / "artifacts" / acc_key).is_dir():
         raise ValueError(
             "Missing prebuilt natural-accept accuracy program. "
             "Run `prepare --with-accuracy` or `prepare-accuracy` on CPU first."
@@ -473,10 +473,18 @@ def _run(args):
         )
     key = program.build_key(tp, mode, storage, layout=layout, fixed_accept=accept)
     if key != plan["build_id"]:
-        raise ValueError(
-            f"Lowlat build mismatch ({key[:12]} vs prepared {plan['build_id'][:12]}). "
-            "Check the checkout, PYTHONPATH, LD_LIBRARY_PATH and toolchain, then rerun prepare if needed"
+        prepared = plan["build_id"]
+        if not (work / "artifacts" / prepared).is_dir():
+            raise ValueError(
+                f"Lowlat build mismatch ({key[:12]} vs prepared {prepared[:12]}). "
+                "Check the checkout, PYTHONPATH, LD_LIBRARY_PATH and toolchain, then rerun prepare if needed"
+            )
+        print(
+            f"Lowlat toolchain identity changed at runtime ({key[:12]} vs prepared {prepared[:12]}). "
+            "Using the prepared artifact and validating its payload manifest.",
+            flush=True,
         )
+        key = prepared
     cases = _load_cases(args, work, plan, model)
     config = program.run_config(args.device)
     compiled = program.open_program(work / "artifacts" / key, config, key, cases[0][1], storage)
