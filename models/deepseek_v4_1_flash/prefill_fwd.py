@@ -32,11 +32,14 @@ _shape_parser.add_argument("--cp", type=int, choices=C.SUPPORTED_CP_SIZES,
                            default=2 if __name__ == "__main__" else C.CP_SIZE)
 _shape_parser.add_argument("--capacity", type=int, default=128)
 _shape_parser.add_argument("--max-requests", type=int, default=16)
-_shape_parser.add_argument("--balanced-routing", action="store_true")
+_routing = _shape_parser.add_mutually_exclusive_group()
+_routing.add_argument("--balanced-routing", action="store_true")
+_routing.add_argument("--vision-routing", action="store_true")
 _shape_parser.add_argument("--dp", type=int)
 _shape_options = _shape_parser.parse_known_args()[0]
 C.EP_SIZE = _shape_options.ep
 BALANCED_PREFILL_ROUTING = _shape_options.balanced_routing
+VISION_PREFILL_ROUTING = _shape_options.vision_routing
 CAPACITY = _shape_options.capacity
 PREFILL_REQUEST_CAPACITY = _shape_options.max_requests
 PREFILL_LOGIT_ROWS = (PREFILL_REQUEST_CAPACITY + 15) // 16 * 16
@@ -90,6 +93,7 @@ from utils import paged_slots, window_metadata
 from lm_head import clear_lm_head_signals, lm_head_after
 from sample import SAMPLING_EPS, sample
 from mega_moe import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS, workspace_layout
+from gate import prefill_layer_bias
 from prefill_moe import N_LOCAL_EXPERTS as LOCAL_EXPERTS
 from prefill_moe import local_active_rows, prefill_moe, stage_moe_rows
 from compressor import STATE_WIDTH
@@ -193,7 +197,10 @@ SMOKE_RING_HEAP_BYTES = max(4 * 1024**3, LOCAL_CAPACITY * 1024**2)
 DRAFT_CACHE_SENTINEL = 71
 
 
-STAGE_BIAS_SIZE = MOE_TOKENS * N_EXPERTS if BALANCED_PREFILL_ROUTING else N_EXPERTS
+# Each resident layer consumes either encoder rows or replay rows, never both.
+if VISION_PREFILL_ROUTING and (CP_SIZE != 1 or WEIGHT_BANK_SIZE != N_LAYERS):
+    raise ValueError("Vision routing requires CP1 and resident weights for every layer")
+STAGE_BIAS_SIZE = MOE_TOKENS * N_EXPERTS if BALANCED_PREFILL_ROUTING or VISION_PREFILL_ROUTING else N_EXPERTS
 LAYER_BIAS_SIZE = 2 * STAGE_BIAS_SIZE if BALANCED_PREFILL_ROUTING else STAGE_BIAS_SIZE
 FWD_BIAS_SIZE = WEIGHT_BANK_SIZE * LAYER_BIAS_SIZE
 
@@ -1025,11 +1032,9 @@ def prefill_fwd(
         layer_index_weights: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ] = index_weights_proj[index_source]
         gate_offset = weight_layer * N_EXPERTS
         layer_gate_weight: pl.Tensor[[N_EXPERTS, D], pl.BF16] = gate_weight[gate_offset : gate_offset + N_EXPERTS]
-        bias_offset = gate_offset
-        if BALANCED_PREFILL_ROUTING:
-            # The fixture packs bias in each stage's CP-local token order.
-            bias_offset = (2 * weight_layer + stage) * STAGE_BIAS_SIZE
-        layer_gate_bias = pl.slice(correction_bias, [STAGE_BIAS_SIZE], [bias_offset])
+        layer_gate_bias = prefill_layer_bias(
+            correction_bias, weight_layer, stage, STAGE_BIAS_SIZE, BALANCED_PREFILL_ROUTING,
+        )
         expert_offset = weight_layer * LOCAL_EXPERTS
         layer_routed_w1: pl.Tensor[[LOCAL_EXPERTS, MX_W1_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8] = routed_w1[expert_offset : expert_offset + LOCAL_EXPERTS]
         expert_up_scale_offset = weight_layer * (LOCAL_EXPERTS * (D // MX_GROUP))
@@ -2501,9 +2506,15 @@ def build_tensor_specs(args=None, *, dspark=False, retain_caches=None, max_seq_l
             elif name == "correction_bias":
                 if BALANCED_PREFILL_ROUTING:
                     value = _balanced_prefill_bias(rank_values)
-                    shape = list(value.shape)
+                elif VISION_PREFILL_ROUTING:
+                    # Vary the selected experts by layer and token in the packed CP1 layout.
+                    rows = torch.arange(WEIGHT_BANK_SIZE * MOE_TOKENS, device=_FIXTURE_DEVICE)
+                    experts = torch.arange(N_EXPERTS, device=_FIXTURE_DEVICE)
+                    bias = _route_bias(N_EXPERTS).to(_FIXTURE_DEVICE)
+                    value = bias[(experts - rows[:, None]) % N_EXPERTS].reshape(1, FWD_BIAS_SIZE).repeat(RANKS, 1)
                 else:
                     value = _route_bias(N_EXPERTS).repeat(RANKS, WEIGHT_BANK_SIZE)
+                shape = list(value.shape)
         elif name in outputs:
             shape, dtype = outputs[name]
             value = None
@@ -2819,7 +2830,9 @@ if __name__ == "__main__":
     parser.add_argument("--capacity", type=int, default=CAPACITY)
     parser.add_argument("--max-requests", type=int, default=PREFILL_REQUEST_CAPACITY)
     parser.add_argument("--max-seq-len", type=int, help="reserved history length per request, shared by all chunks")
-    parser.add_argument("--balanced-routing", action="store_true", help="use packed synthetic per-token routes")
+    routing = parser.add_mutually_exclusive_group()
+    routing.add_argument("--balanced-routing", action="store_true", help="use packed synthetic per-token routes")
+    routing.add_argument("--vision-routing", action="store_true", help="use CP1 per-layer, per-row vision bias")
     parser.add_argument("-d", "--device", default=",".join(str(rank) for rank in range(RANKS)))
     add_engram_arguments(parser)
     parser.add_argument("--compile-only", action="store_true")
