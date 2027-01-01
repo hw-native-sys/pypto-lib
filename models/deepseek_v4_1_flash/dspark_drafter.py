@@ -32,8 +32,8 @@ from mega_moe import (
 )
 from input_pack import pack_x_hc
 from decode_moe import (
-    BALANCED_ROUTING, NATIVE_EPLB_DECODE, REQUESTED_DRAFT_LOGICAL_EXPERTS, decode_ffn_kernel,
-    initialize_balanced_routes, resolve_logical_experts,
+    BALANCED_ROUTING, FFN_NO_REPLICA_TABLE, NATIVE_EPLB_DECODE, REQUESTED_DRAFT_LOGICAL_EXPERTS,
+    decode_ffn_kernel, initialize_balanced_routes, resolve_logical_experts,
     route_decode_megamoe, route_decode_megamoe_eplb, validate_eplb_tables,
 )
 
@@ -427,8 +427,9 @@ def dspark_query(
         pack_rows = pl.tensor.dim(padded_ids, 0)
         pack_x_hc(padded_ids, embedding_weight, x_hc, pack_rows, hidden_tile=PACK_X_HC_TILE)
 
+    fused_ffn = FUSE_DRAFT_FFN and pl.system.available_cluster_count() == 32
     force_topk = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
-    if BALANCED_ROUTING and not use_eplb:
+    if BALANCED_ROUTING and not use_eplb and not fused_ffn:
         initialize_balanced_routes(force_topk, DRAFT_TOKEN, rank, N_LOCAL_EXPERTS, TOPK)
     attention_output = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
     attn_norm = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
@@ -503,13 +504,16 @@ def dspark_query(
         # The draft produces K rows per request. Keep HC and the gate
         # on the live prefix and let the expert kernel clear the output tail.
         with pl.graph("draft_megamoe", calendar_hash=0):
-            if use_eplb and FUSE_DRAFT_FFN and pl.system.available_cluster_count() == 32:
+            if fused_ffn:
                 hc_size = (DRAFT_TOKEN + 63) // 64 * 64 * 8 * (MIX_HC + 2)
                 gate_size = MOE_TOKENS * MEGA_GATE_MAX_SPLITS * ((N_EXPERTS + 15) // 16 * 16)
                 scratch_size = pl.max(hc_size, gate_size) + 2 * MOE_TOKENS * TOPK
                 scratch = pl.create_tensor([scratch_size], dtype=pl.FP32)
                 gate_bias = pl.reshape(layer_correction_bias, [1, N_EXPERTS])
-                offset = pl.cast(weight_layer * N_EXPERTS, pl.INT32)
+                if use_eplb:
+                    offset = pl.cast(weight_layer * N_EXPERTS, pl.INT32)
+                else:
+                    offset = pl.cast(FFN_NO_REPLICA_TABLE, pl.INT32)
                 route_seed = pl.cast(rank * 7 + layer * 11, pl.INT32)
                 live = attention_output[:DRAFT_TOKEN, :]
                 active = pl.cast(DRAFT_TOKEN, pl.INT32)

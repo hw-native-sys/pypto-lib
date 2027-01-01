@@ -112,7 +112,7 @@ if N_LOCAL_EXPERTS <= 0 or not config.FLASH.num_experts_per_tok <= _test_experts
 
 
 from config import FLASH as M, DSPARK_NUM_EXPERTS_PER_TOK, EP_SIZE, MOE_TOKENS, MOE_RECV_MAX, T_DYN
-from gate import GATE_NATIVE_DECODE_ROWS, GATE_NATIVE_SUPPORTED, MEGA_GATE_MAX_SPLITS, mega_gate, mega_gate_eplb
+from gate import GATE_NATIVE_SUPPORTED, MEGA_GATE_MAX_SPLITS, mega_gate, mega_gate_eplb
 from kernel_source import materialize_kernel_source
 from mega_moe import (
     MEGAMOE_INCLUDES, MEGAMOE_SOURCE,
@@ -135,12 +135,12 @@ MOE_INTER = M.moe_intermediate_size
 MX_GROUP = M.weight_block_size[0]
 
 
+# No physical replicas. The fused FFN must never read the placeholder tables.
+FFN_NO_REPLICA_TABLE = -1
 BALANCED_ROUTING = "--balanced-routing" in sys.argv
-# The balanced gate uses the decode projection's accumulation order and
-# a vector quotient for up to eight peers. Keep the general map otherwise.
-EPLB_NATIVE_ROWS = min(GATE_NATIVE_DECODE_ROWS, 1024) if BALANCED_ROUTING else 512
+# The balanced gate uses a vector quotient for up to eight peers.
 NATIVE_EPLB_DECODE = (
-    GATE_NATIVE_SUPPORTED and EPLB_MAX_REPLICAS <= 8 and MOE_TOKENS <= EPLB_NATIVE_ROWS
+    GATE_NATIVE_SUPPORTED and EPLB_MAX_REPLICAS <= 8 and MOE_TOKENS <= 1024
     and (not BALANCED_ROUTING or EP_SIZE <= 8)
 )
 
@@ -163,7 +163,7 @@ def _decode_ffn_abi(
     next_residual: pl.Out[pl.Tensor], next_pre: pl.Out[pl.Tensor],
     next_post: pl.Out[pl.Tensor], next_mix: pl.Out[pl.Tensor],
     output: pl.Out[pl.Tensor], scratch: pl.Out[pl.Tensor],
-    payload_offset: pl.Scalar[pl.INT64], scale_offset: pl.Scalar[pl.INT64], moe_input: pl.Scalar[pl.INT64],
+    payload_offset: pl.Scalar[pl.INT64], scale_offset: pl.Scalar[pl.INT64], moe_window_tag: pl.Scalar[pl.INT64],
     active: pl.Scalar[pl.INT32], table_offset: pl.Scalar[pl.INT32], seed: pl.Scalar[pl.INT32],
     rank: pl.Scalar[pl.INT32], peers: pl.Scalar[pl.INT32], balanced_slots: pl.Scalar[pl.INT32],
 ):
@@ -171,11 +171,12 @@ def _decode_ffn_abi(
 
 
 def decode_ffn_kernel(
-    name: str, rows: int, experts: int, local: int, topk: int, *, fixed_rows: int,
+    name: str, rows: int, experts: int, local: int, topk: int, *, fixed_rows: int, native_w13: bool = False,
 ):
-    """Specialize the shared HC, EPLB gate and expert kernel for one decode slab."""
+    """Specialize the shared HC, routing and expert kernel for one decode slab."""
     source = materialize_kernel_source(
         '#define MEGA_MHC_GATE\n#define MEGA_MHC_FFN\n'
+        + ("#define FFN_NATIVE_W13\n" if native_w13 else "")
         + (f"#define MHC_FIXED_ROWS {fixed_rows}\n" if fixed_rows else "")
         + '#define deep_gemm v41_mhc_gemm\n'
         f'constexpr unsigned kFfnRows = {rows}, kFfnExperts = {experts}, kFfnTopK = {topk};\n'
