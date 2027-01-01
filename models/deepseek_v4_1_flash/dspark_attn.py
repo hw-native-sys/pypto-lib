@@ -10,6 +10,8 @@
 """DSpark context KV projection, cache publication and sliding-window attention."""
 
 import inspect
+import os
+from pathlib import Path
 
 import pypto.language as pl
 import torch
@@ -98,6 +100,34 @@ def dspark_proj_tiling(rows: int) -> tuple[int, int, int, int]:
 
 DECODE_PROJ_M, DECODE_PROJ_MAD_N, DECODE_PROJ_N_PAD, DECODE_PROJ_SCALE_K = dspark_proj_tiling(CONTEXT_DECODE_ROWS)
 DECODE_PROJ_SINGLE_M = CONTEXT_DECODE_ROWS <= DECODE_PROJ_M
+
+
+_PRO_RMSNORM_DIR = os.environ.get("PYPTO_DSPARK_RMSNORM_PRO_DIR")
+_USE_PRO_RMSNORM = bool(_PRO_RMSNORM_DIR)
+if _USE_PRO_RMSNORM:
+    _pro_headers = Path(_PRO_RMSNORM_DIR).resolve()
+    _pro_source = _pro_headers / "dspark_rmsnorm_pro_generated.h"
+    if not _pro_source.is_file():
+        raise FileNotFoundError(f"Build the PTO Pro RMSNorm with dspark_rmsnorm_pro.py --emit: {_pro_source}")
+    _cann_root = Path(os.environ["ASCEND_HOME_PATH"])
+    _cann_asc = _cann_root / "asc"
+    _pro_includes = (
+        _pro_headers, _cann_asc, _cann_asc / "include", _cann_asc / "include/basic_api",
+        _cann_asc / "include/comm_api/aicore", _cann_root / "include",
+    )
+    _cann_pro = _cann_root / "python/site-packages/pypto_pro/include"
+    if _cann_pro.is_dir():
+        _pro_includes += (_cann_pro,)
+    _pro_adapter = Path(__file__).with_name("kernels") / "dspark_rmsnorm_pro.cpp"
+
+    @pl.jit.extern(core_type="aiv", source=_pro_adapter, include_dirs=_pro_includes)
+    def _dspark_rmsnorm_pro(
+        source: pl.Tensor,
+        weight: pl.Tensor,
+        output: pl.Out[pl.Tensor],
+        rows: pl.Scalar[pl.INT32],
+    ) -> None:
+        ...
 
 
 @pl.jit.inline
@@ -777,7 +807,13 @@ def decode_dspark_kv(
             DECODE_PROJ_M, DECODE_PROJ_MAD_N, DECODE_PROJ_N_PAD, DECODE_PROJ_SCALE_K, DECODE_PROJ_SINGLE_M,
         )
         main_x = pl.create_tensor([context_tokens, D], dtype=pl.BF16)
-        rms_norm(projected, main_norm_weight, main_x, context_tokens, width=D, zero_tail=False)
+        if _USE_PRO_RMSNORM:
+            workers = pl.min(context_tokens, pl.system.available_aiv_count())
+            live_rows = pl.cast(context_tokens, pl.INT32)
+            with pl.spmd(workers, name_hint="dspark_rmsnorm_pro"):
+                _dspark_rmsnorm_pro(projected, main_norm_weight, main_x, live_rows)
+        else:
+            rms_norm(projected, main_norm_weight, main_x, context_tokens, width=D, zero_tail=False)
         payload, scales, _ = qkv_quant(main_x, context_tokens, row_tile=CONTEXT_DECODE_M_TILE)
 
         merged_wkv = pl.reshape(wkv, [D, weight_bank_size * HEAD_DIM])
