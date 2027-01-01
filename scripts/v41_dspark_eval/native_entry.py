@@ -140,14 +140,17 @@ def specialize(model: bytes, wrapper: bytes, host_names: frozenset[str], *, unif
             raise ValueError("Post-step snapshots are reserved for natural acceptance")
         _capture_state(chip, host)
     if uniform_counts:
-        # submit_step checks both vectors before dispatch. Only the uniform
-        # path can be taken and all ranks must join the same SPMD launch.
+        # submit_step checks both vectors before dispatch. Newer model files
+        # expose a uniform_active branch, while PyPTO-Lib feeef1fb keeps the
+        # original two-path host launch. The latter is already a single
+        # logical decode entry, so retain both branches and only add the
+        # replay control tensors.
         branch = host.body[-1]
-        if not isinstance(branch, ast.If) or ast.unparse(branch.test) != "uniform_active":
-            raise ValueError("Missing uniform DSpark launch")
-        first = next(i for i, line in enumerate(host.body)
-                     if isinstance(line, ast.Assign) and ast.unparse(line.targets[0]) == "uniform_active")
-        host.body[first:] = branch.body
+        uniform_launch = isinstance(branch, ast.If) and ast.unparse(branch.test) == "uniform_active"
+        if uniform_launch:
+            first = next(i for i, line in enumerate(host.body)
+                         if isinstance(line, ast.Assign) and ast.unparse(line.targets[0]) == "uniform_active")
+            host.body[first:] = branch.body
         chip.name += "_eval"
         host.name += "_eval"
         extra = []
@@ -163,13 +166,15 @@ def specialize(model: bytes, wrapper: bytes, host_names: frozenset[str], *, unif
             index = [p.arg for p in fun.args.args].index("markov_confidence_weight") + 1
             fun.args.args[index:index] = fields
         calls = [n for n in ast.walk(host) if isinstance(n, ast.Call) and ast.unparse(n.func) == "l2_decode_fwd_dspark"]
-        if len(calls) != 1:
+        if uniform_launch and len(calls) != 1:
             raise ValueError("Expected a single uniform DSpark launch")
-        launch = calls[0]
-        launch.func = ast.Name(chip.name, ast.Load())
-        if ast.unparse(launch.args[index]) != "target_fwd_moe_workspace":
-            raise ValueError("Unexpected DSpark workspace position")
-        launch.args[index:index] = [ast.parse(f"{name}[rank]", mode="eval").body for name in extra]
+        if not calls:
+            raise ValueError("Missing DSpark launch")
+        for launch in calls:
+            launch.func = ast.Name(chip.name, ast.Load())
+            if ast.unparse(launch.args[index]) != "target_fwd_moe_workspace":
+                raise ValueError("Unexpected DSpark workspace position")
+            launch.args[index:index] = [ast.parse(f"{name}[rank]", mode="eval").body for name in extra]
         _control(chip)
 
     parser = _function(template, "_parse_accept_control")

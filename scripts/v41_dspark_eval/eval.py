@@ -143,7 +143,7 @@ from scripts.v41_dspark_eval.serving_dump import (
     DEFAULT_SAMPLE_QUESTION, prompts_file_digest, run_serving_dump, run_serving_precompile, snapshot_ready,
 )
 from scripts.v41_dspark_eval.versions import (
-    DEFAULT_MODE, DEFAULT_PINS, LEGACY_ALIGNMENT_PAIRS, WORKER_CAPACITY_PAIRS,
+    DEFAULT_MODE, DEFAULT_PINS, LEGACY_ALIGNMENT_PAIRS, TEXT_ONLY_PAIRS, WORKER_CAPACITY_PAIRS,
     active_versions, add_version_args, configure_versions, resolve_pins, sources_dir, version_mode,
 )
 from scripts.v41_dspark_eval.weight_cache import cache_path, logical_path, prepare_cached_weights, public_weights, read_weights
@@ -5003,12 +5003,16 @@ def _cmd_compile_worker(args: argparse.Namespace) -> int:
         enable_chip_swimlane=args.enable_chip_swimlane,
         eplb_max_replicas=args.eplb_max_replicas,
     )
-    compile_single_in_process(
-        cfg,
-        Path(args.artifacts_root).resolve() / cfg.artifact_case_key,
-        prebuild_l2=args.prebuild_l2,
-        optimize_host_orch=args.optimize_host_orch,
-    )
+    # The prepare command launches this handler in a fresh process. Reapply
+    # the A5 text-only compiler bridge here because parent-process monkey
+    # patches do not cross the subprocess boundary.
+    with a5_text_only_assertions():
+        compile_single_in_process(
+            cfg,
+            Path(args.artifacts_root).resolve() / cfg.artifact_case_key,
+            prebuild_l2=args.prebuild_l2,
+            optimize_host_orch=args.optimize_host_orch,
+        )
     return 0
 
 
@@ -5286,6 +5290,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_cw.add_argument("--eplb-max-replicas", type=int, default=8)
     p_cw.add_argument("--prebuild-l2", action=argparse.BooleanOptionalAction, default=True)
     p_cw.add_argument("--optimize-host-orch", action=argparse.BooleanOptionalAction, default=True)
+    # Version and checkout arguments are supplied by compile_single_in_process
+    # after the parent has verified the source lock.
+    add_version_args(p_cw)
+    p_cw.add_argument("--serving-dir", type=Path, default=argparse.SUPPRESS)
     p_cw.set_defaults(func=_cmd_compile_worker)
 
     p_pw = sub.add_parser("_perf_worker")
@@ -5376,7 +5384,7 @@ def main(argv: list[str] | None = None) -> int:
     records = active_versions()
     pair = records.get("pypto", {}).get("actual"), records.get("simpler", {}).get("native_commit")
     with ExitStack() as stack:
-        if (pair in LEGACY_ALIGNMENT_PAIRS or pair in WORKER_CAPACITY_PAIRS
+        if (pair in LEGACY_ALIGNMENT_PAIRS or pair in TEXT_ONLY_PAIRS
                 or (pair[1] and os.getenv("V41_EVAL_VERSION_MODE") == "latest")):
             stack.enter_context(a5_text_only_assertions())
         if pair in LEGACY_ALIGNMENT_PAIRS:

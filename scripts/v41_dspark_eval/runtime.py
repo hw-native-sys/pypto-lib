@@ -22,6 +22,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import shlex
 from statistics import mean, median
 import subprocess
 import sys
@@ -847,31 +848,82 @@ def worker_capacity_at_init():
 def a5_text_only_assertions():
     """Keep assertion checks in the text-only A5 image on both compiler revisions."""
     from pypto.runtime import device_runner
-
     from scripts.v41_dspark_eval.data_io import repo_root
 
-    model_kernels = repo_root() / "models/deepseek_v4_1_flash/kernels"
-    # Prefill includes lightning_indexer.cpp under a separate compile-time definition.
-    sources = ("sample_topk.cpp", "lightning_indexer.cpp", "prefill_lightning_indexer.cpp")
-    text_only = {(model_kernels / name).resolve() for name in sources}
     original_run = device_runner.KernelCompiler._run
+    original_compile = device_runner.KernelCompiler.compile_incore
+    original_single = device_runner._compile_single_kernel
+    patched_sources: dict[Path, str] = {}
+
+    # PyPTO-Lib feeef1fb's MegaMoE timeout diagnostics are valid for a full
+    # ELF load but place format strings in .rodata. A5's text-only loader has
+    # no data segment. Temporarily remove those unreachable timeout prints in
+    # the isolated compiler process and restore the checkout on exit.
+    megamoe = repo_root() / "models/deepseek_v4_1_flash/kernels/megamoe.cpp"
+    if ("9.3.0" in os.environ.get("ASCEND_HOME_PATH", "")
+            and os.environ.get("V41_EVAL_NO_SOURCE_PATCH") != "1" and megamoe.is_file()):
+        original = megamoe.read_text(encoding="utf-8")
+        patched = re.sub(
+            r'(__asc_(?:aicore|simt_vf)::printf\(\s*)"(?:[^"\\]|\\.)*"',
+            r"\1nullptr",
+            original,
+        )
+        patched = patched.replace(
+            "__asc_aicore::printf(nullptr",
+            "if constexpr (false) __asc_aicore::printf(nullptr",
+        ).replace(
+            "__asc_simt_vf::printf(nullptr",
+            "if constexpr (false) __asc_simt_vf::printf(nullptr",
+        )
+        if patched != original:
+            patched_sources[megamoe] = original
+            megamoe.write_text(patched, encoding="utf-8")
 
     def run(compiler, cmd, output, label, **kwargs):
         # PyPTO uses a private temporary directory per incore compilation.
         # Keep linker GC confined to the same source files as the header.
         header = output.parent / "v41_text_assert.h"
-        if compiler.platform == "a5" and label == "Incore" and Path(cmd[-1]).resolve() in text_only:
+        if compiler.platform == "a5" and label == "Incore":
+            # Older CANN 9.3.0 emits assert/diagnostic strings from generated
+            # AICore adapters as well as the three model-owned kernels below.
+            # Keep every A5 text-only image self-contained. The header only
+            # changes device-side assertions and the linker drops unused data.
             header.write_text(_TEXT_ONLY_ASSERT, encoding="utf-8")
-            cmd = [cmd[0], "-fdata-sections", "-ffunction-sections", "-include", str(header), *cmd[1:]]
+            # CANN 9.3.0's clang frontend can crash while optimizing the
+            # large DSpark metadata kernel. Keep the text-only/linker bridge
+            # and lower CCE compiles to O2. The metadata kernel is still
+            # unstable at O2 on this CANN release, so compile that one unit at
+            # O1 while leaving all other serving and standalone kernels at O2.
+            source_hint = f"{output} {' '.join(map(str, cmd))}"
+            opt = "-O1" if "dspark_metadata" in source_hint else "-O2"
+            cmd = [cmd[0], "-DNDEBUG", "-fdata-sections", "-ffunction-sections", "-include", str(header), *cmd[1:], opt]
         elif compiler.platform == "a5" and label == "Incore-link" and header.is_file():
             cmd = [cmd[0], "--gc-sections", *cmd[1:]]
         return original_run(compiler, cmd, output, label, **kwargs)
 
+    def compile_incore(compiler, source, *args, **kwargs):
+        try:
+            return original_compile(compiler, source, *args, **kwargs)
+        except ValueError as exc:
+            raise ValueError(f"{exc} [A5 source: {source}]") from exc
+
+    def compile_single(kernel, *args, **kwargs):
+        try:
+            return original_single(kernel, *args, **kwargs)
+        except ValueError as exc:
+            raise ValueError(f"{exc} [A5 source: {kernel.get('source', '<unknown>')}]") from exc
+
     try:
         device_runner.KernelCompiler._run = run
+        device_runner.KernelCompiler.compile_incore = compile_incore
+        device_runner._compile_single_kernel = compile_single
         yield
     finally:
         device_runner.KernelCompiler._run = original_run
+        device_runner.KernelCompiler.compile_incore = original_compile
+        device_runner._compile_single_kernel = original_single
+        for source, original in patched_sources.items():
+            source.write_text(original, encoding="utf-8")
 
 
 @contextmanager
@@ -1056,6 +1108,19 @@ def _adapt_engram_entry(source: bytes, model: bytes) -> bytes:
 def _entry_source(*, uniform_counts: bool = False, capture_state: bool = False) -> bytes:
     """Specialize the driver's draft output to its allocated capacity in tracking builds."""
     source = Path(__file__).with_name("entries.py").read_bytes()
+    from scripts.v41_dspark_eval.data_io import repo_root
+
+    model = repo_root() / "models/deepseek_v4_1_flash/decode_fwd_dspark.py"
+    model_source = model.read_bytes()
+    # PyPTO-Lib feeef1fb keeps the native DSpark graph and exposes the
+    # pre-EPLB l2/l3 entries, while PR2198's wrapper targets the newer
+    # _decode_fwd_dspark_body ABI. Reuse the existing AST adapter for this
+    # older model interface in both fixed and tracking version modes.
+    if b"def _decode_fwd_dspark_body(" not in model_source:
+        from scripts.v41_dspark_eval.native_entry import specialize
+
+        return specialize(model_source, source, HOST_STEP_INPUT_NAMES | HOST_STEP_OUTPUT_NAMES,
+                          uniform_counts=uniform_counts, capture_state=capture_state)
     if os.getenv("V41_EVAL_VERSION_MODE") != "latest":
         return source
     # _resolve_concrete_shapes always allocates the full compiled batch.
@@ -1065,25 +1130,28 @@ def _entry_source(*, uniform_counts: bool = False, capture_state: bool = False) 
     bind = b"    draft_head_hidden.bind_dynamic(1, DRAFT_B_DYN)\n"
     if source.count(dim) != 2 or source.count(bind) != 1:
         raise ValueError("Unexpected DSpark draft output signature")
-    from scripts.v41_dspark_eval.data_io import repo_root
-
     source = source.replace(dim, b"DECODE_BATCH, DRAFT_DSPARK_QUERY_WIDTH").replace(bind, b"")
-    model = repo_root() / "models/deepseek_v4_1_flash/decode_fwd_dspark.py"
-    model_source = model.read_bytes()
-    if b"def _decode_fwd_dspark_body(" not in model_source:
-        from scripts.v41_dspark_eval.native_entry import specialize
-
-        return specialize(model_source, source, HOST_STEP_INPUT_NAMES | HOST_STEP_OUTPUT_NAMES,
-                          uniform_counts=uniform_counts, capture_state=capture_state)
     source = _adapt_engram_entry(source, model_source)
     return _adapt_count_abi(source, model_source, uniform_counts=uniform_counts)
 
 
 def _compile_entries(artifact_dir: Path, *, uniform_counts: bool = False, capture_state: bool = False):
     if os.getenv("V41_EVAL_VERSION_MODE") != "latest":
-        from scripts.v41_dspark_eval import entries
+        source = _entry_source(uniform_counts=uniform_counts, capture_state=capture_state)
+        # Keep the historic import path for the unchanged model ABI. The
+        # adapted source must be loaded from the artifact directory so its
+        # AST-specialized signature is what PyPTO inspects.
+        if source == Path(__file__).with_name("entries.py").read_bytes():
+            from scripts.v41_dspark_eval import entries
 
-        return entries
+            return entries
+        path = artifact_dir / "capacity_entry.py"
+        path.write_bytes(source)
+        spec = importlib.util.spec_from_file_location("v41_capacity_entry", path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        return module
     # PyPTO inspects Python source during compilation. Keep the exact driver
     # entry with the artifact and bind its bytes into the build identity.
     path = artifact_dir / "capacity_entry.py"
@@ -1249,6 +1317,7 @@ def compile_single_in_process(
     optimize_host_orch: bool = True,
 ) -> None:
     """Compile one EvalCaseConfig in a clean subprocess (model shapes freeze at import time)."""
+    from scripts.v41_dspark_eval.versions import active_versions
     t0 = time.perf_counter()
     artifact_dir = Path(artifact_dir).resolve()
     artifact_dir.mkdir(parents=True, exist_ok=True)
@@ -1343,10 +1412,75 @@ def _session_shape(info) -> tuple[int, ...]:
     return (extent, *shape)
 
 
+def _workaround_cann93_dspark_metadata(compiled_dir: Path) -> None:
+    """Keep CANN 9.3.0 bisheng from crashing while optimizing metadata kernels.
+
+    The feeef1fb model emits a large ``dspark_metadata`` AIV kernel.  CANN
+    9.3.0's frontend exits with SIGSEGV at ``-O3`` for this one generated
+    function, while the same code compiles and links with optimization disabled
+    for the function.  The attribute is scoped to the generated function and
+    is applied only with the requested CANN 9.3.0 toolchain.
+    """
+    cann_root = os.environ.get("ASCEND_HOME_PATH", "")
+    if "9.3.0" not in cann_root:
+        return
+    marker = "static __aicore__ void dspark_metadata("
+    replacement = "static __aicore__ __attribute__((optnone)) void dspark_metadata("
+    for source in compiled_dir.rglob("dspark_metadata.cpp"):
+        text = source.read_text(encoding="utf-8")
+        if marker not in text or replacement in text:
+            continue
+        source.write_text(text.replace(marker, replacement, 1), encoding="utf-8")
+
+
+@contextmanager
+def _cann93_prebuild_compat():
+    """Use a discard-only linker script for the patched metadata kernel."""
+    if "9.3.0" not in os.environ.get("ASCEND_HOME_PATH", ""):
+        yield
+        return
+
+    import pypto.runtime.device_runner as device_runner
+
+    original_compiler = device_runner.KernelCompiler
+
+    class _CompatKernelCompiler(original_compiler):
+        def compile_incore(self, source_path, *args, **kwargs):
+            if not str(source_path).endswith("/dspark_metadata.cpp") or kwargs.get("text_only", False):
+                return super().compile_incore(source_path, *args, **kwargs)
+
+            original_token = self.sdk.incore_compile_cache_token
+
+            def compatible_token(core_type):
+                token = dict(original_token(core_type))
+                if core_type == "aiv":
+                    linker = dict(token["linker"])
+                    linker["flags"] = [*linker["flags"], "--gc-sections"]
+                    script = str(linker["script"]).rstrip()
+                    if script.endswith("}"):
+                        script = script[:-1] + " /DISCARD/ : { *(.data*) *(.bss*) *(.rodata*) *(.srodata*) } }"
+                    linker["script"] = script
+                    token["linker"] = linker
+                return token
+
+            self.sdk.incore_compile_cache_token = compatible_token
+            try:
+                return super().compile_incore(source_path, *args, **kwargs)
+            finally:
+                self.sdk.incore_compile_cache_token = original_token
+
+    device_runner.KernelCompiler = _CompatKernelCompiler
+    try:
+        yield
+    finally:
+        device_runner.KernelCompiler = original_compiler
+
+
 def _finish_compilation(cfg, artifact_dir, entry, compiled, build_identity, t0, *, prebuild_l2, optimize_host_orch):
     """Build the generated A5 program and publish it after checking the inputs."""
     actual_dir = artifact_dir / "compiled"
     _prepare_graph_calendars(actual_dir, cfg.compiled_per_rank_batch)
+    _workaround_cann93_dspark_metadata(actual_dir)
     if calendar_compat.prepare(actual_dir, cfg):
         if not _sync_distributed_meta_digest(actual_dir / "orchestration/host_orch.py"):
             raise ValueError("Missing distributed signature after Calendar migration")
@@ -1359,7 +1493,8 @@ def _finish_compilation(cfg, artifact_dir, entry, compiled, build_identity, t0, 
         ))
         from pypto.runtime._prebuilt import BuildKind, prepare_prebuilt
 
-        prepare_prebuilt(actual_dir, "a5", BuildKind.DISTRIBUTED)
+        with _cann93_prebuild_compat():
+            prepare_prebuilt(actual_dir, "a5", BuildKind.DISTRIBUTED)
         l2_prebuilt = True
         LOG.info("COMPILE", LOG.text(
             f"[2/3] 分布式程序预编译完成，用时 {fmt_duration(time.perf_counter() - t_l2)}。",
@@ -1460,6 +1595,7 @@ def compile_case_subprocess(
     optimize_host_orch: bool = True,
 ) -> Path:
     """Compile one EvalCaseConfig in a fresh subprocess and return its artifact directory."""
+    from scripts.v41_dspark_eval.versions import active_versions
     artifact_dir = Path(artifacts_root).resolve() / cfg.artifact_case_key
     options = {"prebuild_l2": prebuild_l2, "optimize_host_orch": optimize_host_orch}
     if (artifact_dir / "ready.txt").is_file() and not force:
@@ -1499,7 +1635,37 @@ def compile_case_subprocess(
         "--prebuild-l2" if prebuild_l2 else "--no-prebuild-l2",
         "--optimize-host-orch" if optimize_host_orch else "--no-optimize-host-orch",
     ]
+    # The isolated worker has no config path. Pass the already verified source
+    # selection explicitly so it cannot fall back to an editable checkout
+    # discovered through site-packages or the parent shell.
+    resolved = active_versions()
+    if resolved:
+        cmd.extend(["--version-mode", os.environ.get("V41_EVAL_VERSION_MODE", "fixed")])
+        for key, flag in (
+            ("pypto_lib", "--pypto-lib-commit"),
+            ("pypto", "--pypto-commit"),
+            ("simpler", "--simpler-commit"),
+            ("pypto_serving", "--pypto-serving-commit"),
+            ("pto_isa", "--pto-isa-commit"),
+        ):
+            value = resolved.get(key, {}).get("requested")
+            if value:
+                cmd.extend([flag, value])
+        ptoas = resolved.get("ptoas", {}).get("requested")
+        if ptoas:
+            cmd.extend(["--ptoas-version", ptoas])
+        for env_name, flag in (
+            ("V41_EVAL_LIB_ROOT", "--lib-dir"),
+            ("PYPTO_SRC", "--pypto-src"),
+            ("SIMPLER_ROOT", "--simpler-root"),
+            ("PYPTO_SERVING", "--serving-dir"),
+            ("PTOAS_ROOT", "--ptoas-root"),
+        ):
+            value = os.environ.get(env_name)
+            if value:
+                cmd.extend([flag, value])
     artifact_dir.mkdir(parents=True, exist_ok=True)
+    (artifact_dir / "compile_command.txt").write_text(shlex.join(cmd) + "\n", encoding="utf-8")
     log_path = artifact_dir / "compile.log"
     t0 = time.perf_counter()
     LOG.info("COMPILE", LOG.text(
@@ -1510,6 +1676,11 @@ def compile_case_subprocess(
 
     # Compiler diagnostics go to a file. Only the parent refreshes the terminal.
     env = {**os.environ, "PYPTO_BENCH": "0", "V41_EVAL_TTY": "0"}
+    # The worker receives an explicit source lock above. Do not let the
+    # parent's resolved-record environment override those command-line paths.
+    for name in ("V41_EVAL_PINS", "V41_EVAL_RESOLVED", "V41_EVAL_LIB_ROOT",
+                 "PYPTO_SRC", "SIMPLER_ROOT", "PYPTO_SERVING", "PTOAS_ROOT"):
+        env.pop(name, None)
     (artifact_dir / "ready.txt").unlink(missing_ok=True)
     with log_path.open("w", encoding="utf-8") as log_f:
         with subprocess.Popen(cmd, env=env, stdout=log_f, stderr=subprocess.STDOUT) as proc:
@@ -1837,6 +2008,14 @@ class StandaloneDSparkSession:
         self.host_buffers: dict[str, torch.Tensor] = {}
         for name in self.param_names:
             if name in HOST_STEP_INPUT_NAMES or name in HOST_STEP_OUTPUT_NAMES:
+                shape = self.concrete_shapes[name]
+                dtype = self.param_dtypes[name]
+                self.host_buffers[name] = torch.zeros(shape, dtype=dtype).share_memory_()
+        # feeef/cf614d7d's first DSpark decode entry keeps the initial slot
+        # state as dense HOST tensors.  Newer entries initialize the retained
+        # device state internally and therefore do not declare these params.
+        for name in ("init_slot_mask", "init_state_tokens", "init_state_meta"):
+            if name in self.param_names and name not in self.host_buffers:
                 shape = self.concrete_shapes[name]
                 dtype = self.param_dtypes[name]
                 self.host_buffers[name] = torch.zeros(shape, dtype=dtype).share_memory_()
@@ -2211,6 +2390,10 @@ class StandaloneDSparkSession:
         LOG.detail("KVCACHE", LOG.text("同步 DSpark 状态、MTP 提议和采样参数…", "Restoring DSpark state, MTP proposals and sampling controls…"))
         for name in DEVICE_STATE_NAMES:
             copy_cpu_to_stacked(dspark_state[name], self.device_buffers[name], self.worker)
+        if "init_slot_mask" in self.host_buffers:
+            self.host_buffers["init_slot_mask"].copy_(self.host_buffers["generations"])
+            self.host_buffers["init_state_tokens"].copy_(dspark_state["state_tokens"])
+            self.host_buffers["init_state_meta"].copy_(dspark_state["state_meta"])
         for name in (
             "slot_ids", "generations",
             "target_window_table", "target_c2a_table", "target_c1a_table",
@@ -2263,6 +2446,10 @@ class StandaloneDSparkSession:
         ))
         for name in DEVICE_STATE_NAMES:
             copy_cpu_to_stacked(getattr(plan, name), self.device_buffers[name], self.worker)
+        if "init_slot_mask" in self.host_buffers:
+            self.host_buffers["init_slot_mask"].copy_(self.host_buffers["generations"])
+            self.host_buffers["init_state_tokens"].copy_(getattr(plan, "state_tokens"))
+            self.host_buffers["init_state_meta"].copy_(getattr(plan, "state_meta"))
         for name in (
             "slot_ids", "generations",
             "target_window_table", "target_c2a_table", "target_c1a_table",

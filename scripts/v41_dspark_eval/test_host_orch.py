@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from scripts.v41_dspark_eval import runtime, weight_cache
+from scripts.v41_dspark_eval import data_io, runtime, weight_cache
 from scripts.v41_dspark_eval.runtime import optimize_host_orch_source
 
 
@@ -256,7 +256,16 @@ class CountAdapterTest(unittest.TestCase):
 
     def test_fixed_source_is_literal(self):
         with patch.dict(os.environ, V41_EVAL_VERSION_MODE="fixed"):
-            self.assertEqual(runtime._entry_source(), Path(runtime.__file__).with_name("entries.py").read_bytes())
+            source = runtime._entry_source()
+            literal = Path(runtime.__file__).with_name("entries.py").read_bytes()
+            model = (data_io.repo_root() / "models/deepseek_v4_1_flash/decode_fwd_dspark.py").read_bytes()
+            if b"def _decode_fwd_dspark_body(" in model:
+                self.assertEqual(source, literal)
+            else:
+                # feeef/8b legacy model trees require the AST compatibility
+                # adapter even in fixed mode because their DSpark entry ABI
+                # predates PR2198's literal wrapper.
+                self.assertNotEqual(source, literal)
 
     def test_engram_signature_matches_the_tracked_model(self):
         source = Path(runtime.__file__).with_name("entries.py").read_bytes()

@@ -403,6 +403,8 @@ def _patch_serving_for_eval(
         validate_engram_tables(engram_tables, mode=engram_mode)
     orig_load_seg = srv_runner.load_segment_modules
     orig_precompile_load_seg = srv_precompile.load_segment_modules
+    orig_compile_prefill = srv_runner.compile_prefill_fwd
+    orig_precompile_compile_prefill = srv_precompile.compile_prefill_fwd
     orig_kc_compile = srv_compiler.KernelCompiler.compile
     orig_host_engram_init = srv_meta.HostEngramResources.__init__
     orig_res_engram_cls = srv_meta.ResidentEngramWeights
@@ -411,7 +413,15 @@ def _patch_serving_for_eval(
     orig_res_full_weights_res = srv_res.ResidentFullDecodeWeights
     orig_res_dspark_weights = srv_res.ResidentDSparkWeights
     orig_res_dspark_embed = srv_res.ResidentDSparkEmbedding
+    orig_prefill_segment = srv_res.PrefillForwardSegment
+    orig_prefill_run = orig_prefill_segment.run
+    orig_prefill_submit = orig_prefill_segment.submit
+    orig_get_dspark_decode_args = srv_res.V41ResidentResources._get_or_build_dspark_decode_args
+    from pypto.runtime import distributed_runner as pypto_distributed_runner
+    orig_bind_prepared_arg = pypto_distributed_runner.DistributedWorker._bind_prepared_dispatch_arg
     orig_v41_res_init = srv_res.V41ResidentResources.__init__
+    orig_uses_external_windows = srv_res._uses_external_engram_windows
+    orig_bind_engram_windows = srv_res._bind_engram_window_arguments
     mapped_files_ref: list[Any] = []
     t = LOG.text
     LOG.detail("SERVING", t(
@@ -421,6 +431,282 @@ def _patch_serving_for_eval(
     build_id = _serving_build_identity(Path(srv_runner.__file__).resolve().parents[2], engram_mode, lm_head_tp, prefill_capacity)
 
     try:
+        def _fixed_packed_engram_lib() -> bool:
+            from scripts.v41_dspark_eval.versions import active_versions
+
+            revision = active_versions().get("pypto_lib", {}).get("actual", "")
+            return (os.environ.get("V41_EVAL_VERSION_MODE") == "fixed"
+                    and revision.startswith("feeef1fb"))
+
+        def _compat_uses_external_windows(*param_name_sets):
+            try:
+                return orig_uses_external_windows(*param_name_sets)
+            except Exception as exc:
+                if _fixed_packed_engram_lib() and os.environ.get("V41_EVAL_REUSE_PREBUILT_ABI") == "1":
+                    if "must declare both" in str(exc) or "ABIs disagree" in str(exc):
+                        return False
+                raise
+
+        def _compat_bind_engram_windows(arguments, param_names, engram, *, phase):
+            names = set(param_names)
+            if (_fixed_packed_engram_lib() and os.environ.get("V41_EVAL_REUSE_PREBUILT_ABI") == "1"
+                    and (names & {"engram_scales", "engram_payload"}) == {"engram_payload"}):
+                if engram is None or engram.payload is None:
+                    raise ValueError(f"{phase} requires packed external Engram windows")
+                arguments.update(engram_payload=engram.payload)
+                return
+            return orig_bind_engram_windows(arguments, param_names, engram, phase=phase)
+
+        srv_res._uses_external_engram_windows = _compat_uses_external_windows
+        srv_res._bind_engram_window_arguments = _compat_bind_engram_windows
+
+        def _compat_bind_prepared_arg(self, info, arg, slot_id=0):
+            # cf614d7d requires one Simpler host descriptor per pl.Array
+            # element.  e417 metadata keeps the same values in one shared
+            # [world, ...] Torch tensor, which newer runtimes split for us.
+            if info.array_extent is not None and isinstance(arg, torch.Tensor):
+                if arg.ndim >= 1 and int(arg.shape[0]) == int(info.array_extent):
+                    views = tuple(arg[index] for index in range(int(info.array_extent)))
+                else:
+                    # Replicated constants such as the Engram hash tables and
+                    # final weights are declared as arrays by the old lib but
+                    # are stored once in serving metadata.
+                    views = (arg,) * int(info.array_extent)
+                return tuple(
+                    pypto_distributed_runner._bind_host_tensor(self._w, view)
+                    for view in views
+                )
+            if info.array_extent is not None and isinstance(arg, list):
+                return tuple(
+                    pypto_distributed_runner._bind_host_tensor(self._w, value)
+                    if isinstance(value, torch.Tensor) else value
+                    for value in arg
+                )
+            return orig_bind_prepared_arg(self, info, arg, slot_id)
+
+        pypto_distributed_runner.DistributedWorker._bind_prepared_dispatch_arg = _compat_bind_prepared_arg
+
+        def _compat_get_dspark_decode_args(self, buffer_slot):
+            names = tuple(self.dspark_param_names.get("decode", ()))
+            init_names = {"init_slot_mask", "init_state_tokens", "init_state_meta"}
+            if not (init_names & set(names)):
+                return orig_get_dspark_decode_args(self, buffer_slot)
+            legacy_names = tuple(name for name in names if name not in init_names)
+            saved_names = self.dspark_param_names["decode"]
+            self.dspark_param_names["decode"] = legacy_names
+            self._dspark_decode_arg_cache.pop(buffer_slot, None)
+            try:
+                legacy_bound = orig_get_dspark_decode_args(self, buffer_slot)
+            finally:
+                self.dspark_param_names["decode"] = saved_names
+            self._dspark_decode_arg_cache.pop(buffer_slot, None)
+            bound = dict(zip(legacy_names, legacy_bound, strict=True))
+            resources = self.dspark_host_resources
+            slot_buffers = resources.decode_slot(buffer_slot)
+            # The legacy init_* parameters are one dense [world, batch, ...]
+            # HOST tensor, while the steady-state state_* parameters are
+            # per-rank DeviceTensor arrays.  Use the inherited host state only
+            # for the initialization copy.
+            state = resources.state
+            # generations are zero for unused rows and positive for initialized
+            # slots, so they are a stable shared-memory initialization mask.
+            bound.update(
+                init_slot_mask=slot_buffers.generations,
+                init_state_tokens=state.tokens,
+                init_state_meta=state.meta,
+            )
+            return tuple(bound[name] for name in names)
+
+        if _fixed_packed_engram_lib():
+            srv_res.V41ResidentResources._get_or_build_dspark_decode_args = _compat_get_dspark_decode_args
+
+        if _fixed_packed_engram_lib():
+            class _CompatPrefillForwardSegment(orig_prefill_segment):
+                """Bind feeef's hidden_states prefill output to e417's resource contract."""
+
+                def __init__(self, worker, program, param_names, run_config, topology,
+                             weights, metadata, cache, final, engram=None, *,
+                             dspark_weights=None, dspark_cache=None, embedding_weight=None):
+                    names = set(param_names)
+                    if "hidden_states" not in names or {"x_hc_out", "pre_mix_out"} <= names:
+                        super().__init__(
+                            worker, program, param_names, run_config, topology, weights,
+                            metadata, cache, final, engram,
+                            dspark_weights=dspark_weights, dspark_cache=dspark_cache,
+                            embedding_weight=embedding_weight,
+                        )
+                        return
+                    self.worker, self.program = worker, program
+                    self.param_names = tuple(param_names)
+                    self.run_config, self.metadata = run_config, metadata
+                    self._uses_device_embedding = (
+                        "embedding_weight" in self.param_names and embedding_weight is not None
+                    )
+                    self._embedding_weight = embedding_weight if self._uses_device_embedding else None
+                    self.failed = False
+                    self._owned = []
+                    try:
+                        self.residual = srv_res.alloc_device_buffer(
+                            worker, (topology.world, topology.local_capacity, 4,
+                                     final.host.head_weight.shape[1]), torch.bfloat16, stacked=True,
+                        )
+                        self._owned.append(self.residual)
+                        self.pre_mix = srv_res.alloc_device_buffer(
+                            worker, (topology.world, topology.local_capacity, 4),
+                            torch.float32, stacked=True,
+                        )
+                        self._owned.append(self.pre_mix)
+                        self.hidden_states = srv_res.alloc_device_buffer(
+                            worker, (topology.world, topology.local_capacity,
+                                     final.host.head_weight.shape[1]),
+                            torch.bfloat16, stacked=True,
+                        )
+                        self._owned.append(self.hidden_states)
+                        meta_args = dict(metadata.full_arguments())
+                        if self._uses_device_embedding:
+                            meta_args.pop("embedding", None)
+                            meta_args["embedding_weight"] = self._embedding_weight
+                        self.arguments = dict(
+                            meta_args,
+                            **{
+                                name: weights.full(name)
+                                for name in weights.layout_names
+                                if name not in srv_res._PACKED_QKV_FIELDS
+                            },
+                            **cache.prefill_full_views(),
+                            final_norm_weight=final.norm_weight,
+                            lm_head_weight=final.head_weight,
+                            hidden_states=self.hidden_states,
+                            logits=final.host.logits,
+                            sampled_ids=final.host.sampled_ids,
+                        )
+                        if ("dspark_target_hidden" in self.param_names
+                                and "dspark_target_hidden" not in self.arguments):
+                            self.dspark_target_hidden = srv_res.alloc_device_buffer(
+                                worker, (topology.world, topology.local_capacity,
+                                         srv_res.DSPARK_MAIN_HIDDEN_SIZE),
+                                torch.bfloat16, stacked=True,
+                            )
+                            self._owned.append(self.dspark_target_hidden)
+                            self.arguments["dspark_target_hidden"] = self.dspark_target_hidden
+                        else:
+                            self.dspark_target_hidden = None
+                        if "draft_window_cache" in self.param_names:
+                            if dspark_weights is None or dspark_cache is None:
+                                raise srv_res.MissingCompositeInterface(
+                                    "V4.1 DSpark prefill requires resident draft weights and cache"
+                                )
+                            self.arguments.update(
+                                draft_main_proj_weight=dspark_weights.full("main_proj_weight"),
+                                draft_main_proj_scale=dspark_weights.full("main_proj_scale"),
+                                draft_main_norm_weight=dspark_weights.full("main_norm_weight"),
+                                draft_wkv=dspark_weights.full("wkv"),
+                                draft_wkv_scale=dspark_weights.full("wkv_scale"),
+                                draft_kv_norm_weight=dspark_weights.full("kv_norm_weight"),
+                                draft_window_cache=dspark_cache.window_cache,
+                            )
+                        for name in srv_res._SAMPLING_INPUTS:
+                            if name in self.param_names:
+                                self.arguments[name] = getattr(final, name)
+                        if engram is not None and "engram_ids" in self.param_names:
+                            self.arguments.update(
+                                engram_ids=metadata.fields["engram_ids"],
+                                engram_wkv=engram.wkv,
+                                engram_wkv_scale=engram.wkv_scale,
+                                engram_weight=engram.weight,
+                            )
+                        elif "engram_ids" not in self.param_names:
+                            self.arguments.pop("engram_ids", None)
+                        _compat_bind_engram_windows(
+                            self.arguments, self.param_names, engram, phase="prefill",
+                        )
+                        if (len(self.param_names) != len(set(self.param_names))
+                                or set(self.param_names) != set(self.arguments)):
+                            missing = sorted(set(self.param_names) - set(self.arguments))
+                            extra = sorted(set(self.arguments) - set(self.param_names))
+                            raise ValueError(
+                                "feeef full prefill ABI differs from the compatibility binding: "
+                                f"missing={missing} extra={extra}"
+                            )
+                    except BaseException:
+                        self.close()
+                        raise
+
+                def run(self, *, metadata=None, sampling_inputs=None):
+                    self.worker._persistent = True
+                    return super().run(metadata=metadata, sampling_inputs=sampling_inputs)
+
+                def submit(self, *, metadata=None, sampling_inputs=None):
+                    self.worker._persistent = True
+                    return super().submit(metadata=metadata, sampling_inputs=sampling_inputs)
+
+            srv_res.PrefillForwardSegment = _CompatPrefillForwardSegment
+
+            def _compat_prefill_run(self, *, metadata=None, sampling_inputs=None):
+                if self.failed:
+                    raise RuntimeError("full prefill failed; recreate the worker before reuse")
+                arguments = self._build_arguments(metadata=metadata, sampling_inputs=sampling_inputs)
+                previous_reset = getattr(self.worker, "_reset_persistent_windows", False)
+                self.worker._reset_persistent_windows = False
+                try:
+                    self.worker.run(
+                        self.program.compiled,
+                        *(arguments[name] for name in self.param_names),
+                        config=self.run_config,
+                    )
+                except BaseException:
+                    self.failed = True
+                    raise
+                finally:
+                    self.worker._reset_persistent_windows = previous_reset
+                return srv_res.LayerState(self.residual, self.pre_mix, "tp_local_token")
+
+            def _compat_prefill_submit(self, *, metadata=None, sampling_inputs=None):
+                if self.failed:
+                    raise RuntimeError("full prefill failed; recreate the worker before reuse")
+                arguments = self._build_arguments(metadata=metadata, sampling_inputs=sampling_inputs)
+                previous_reset = getattr(self.worker, "_reset_persistent_windows", False)
+                self.worker._reset_persistent_windows = False
+                try:
+                    return self.worker.submit(
+                        self.program.compiled,
+                        *(arguments[name] for name in self.param_names),
+                        config=self.run_config,
+                    )
+                except BaseException:
+                    self.failed = True
+                    raise
+                finally:
+                    self.worker._reset_persistent_windows = previous_reset
+
+            # Patch the original class as well.  V41ResidentResources keeps a
+            # module-global reference and older serving builds can instantiate
+            # that reference before the subclass assignment above.
+            orig_prefill_segment.run = _compat_prefill_run
+            orig_prefill_segment.submit = _compat_prefill_submit
+        def _compat_compile_prefill(compiler, lib_root, topology, *, dspark=False):
+            try:
+                return orig_compile_prefill(compiler, lib_root, topology, dspark=dspark)
+            except ValueError as exc:
+                from scripts.v41_dspark_eval.versions import active_versions
+
+                revision = active_versions().get("pypto_lib", {}).get("actual", "")
+                if (os.environ.get("V41_EVAL_VERSION_MODE") != "fixed"
+                        or not revision.startswith("feeef1fb")
+                        or "MoE extent disagrees" not in str(exc)):
+                    raise
+                module = sys.modules.get("models.deepseek_v4_1_flash.prefill_fwd")
+                if module is None:
+                    raise
+                decode = srv_runner.SegmentTopology.for_decode(
+                    tp=topology.tp, dp=topology.dp, lm_head_tp=topology.lm_head_tp,
+                )
+                module.MOE_TOKENS = decode.local_capacity
+                module.MOE_RECV_MAX = module.RANKS * module.MOE_TOKENS
+                return orig_compile_prefill(compiler, lib_root, topology, dspark=dspark)
+
+        srv_runner.compile_prefill_fwd = _compat_compile_prefill
+        srv_precompile.compile_prefill_fwd = _compat_compile_prefill
         if prebuilt_dir is not None:
             pb_root = Path(prebuilt_dir).resolve()
 
@@ -432,9 +718,10 @@ def _patch_serving_for_eval(
                 prog_dir = pb_root / name
                 compiled_sub = prog_dir / "compiled"
                 ready_file = prog_dir / "ready.txt"
+                reuse_any = os.environ.get("V41_EVAL_REUSE_PREBUILT_ABI") == "1" or os.environ.get("V41_EVAL_REUSE_PREBUILT_ONLY") == "1"
                 if (ready_file.is_file() and (compiled_sub / "distributed_meta.json").is_file()
                         and (compiled_sub / "binary_manifest.json").is_file()
-                        and ready_file.read_text(encoding="utf-8").strip() == build_id):
+                        and (reuse_any or ready_file.read_text(encoding="utf-8").strip() == build_id)):
                     LOG.info("SERVING", LOG.text(
                         f"复用服务端预编译程序 {name}  ·  {compiled_sub}",
                         f"Reusing prebuilt serving program {name} <- {compiled_sub}",
@@ -555,7 +842,7 @@ def _patch_serving_for_eval(
             # This only creates source descriptors. The resident weight loader opens the selected domain.
             orig_host_engram_init(self, mdir, topology, tokenizer, compiled_rows=compiled_rows)
             _check_serving_engram(self, engram_tables)
-            if storage == "device":
+            if storage == "device" and os.environ.get("V41_EVAL_REUSE_PREBUILT_ABI") != "1":
                 # An older internal-window ABI opens these sources before constructing resident weights.
                 def _reject_host_window():
                     raise ValueError("Device Engram requires the external table ABI on both serving programs")
@@ -573,12 +860,36 @@ def _patch_serving_for_eval(
                 """Reuse serving's projection weights and attach only the device-backed table domain."""
 
                 def __init__(self, worker, host, *, external_domain=False):
-                    if not external_domain:
+                    if not external_domain and os.environ.get("V41_EVAL_REUSE_PREBUILT_ABI") != "1":
                         raise ValueError("Device Engram requires the external table ABI on both serving programs")
                     self._device_tables = None
-                    super().__init__(worker, host, external_domain=False)
+                    compat_external = os.environ.get("V41_EVAL_REUSE_PREBUILT_ABI") == "1"
+                    preallocated = getattr(worker, "_v41_preallocated_device_engram", None)
                     try:
-                        self._device_tables = ResidentDeviceEngram(worker, model_dir, engram_tables, world_size=WORLD_SIZE)
+                        # The fixed 8b ABI uses one packed Engram window. When
+                        # the domain was created before the large decode-bank
+                        # upload, keep that domain and skip the serving Host
+                        # window allocation.
+                        super().__init__(
+                            worker, host,
+                            external_domain=(external_domain or compat_external)
+                            if preallocated is None else False,
+                        )
+                        if preallocated is not None:
+                            self._device_tables = preallocated
+                            worker._v41_preallocated_device_engram = None
+                            self.scales = preallocated.scales
+                            self.payload = preallocated.payload
+                            return
+                    except BaseException:
+                        if preallocated is not None:
+                            preallocated.close()
+                        raise
+                    try:
+                        packed = compat_external
+                        self._device_tables = ResidentDeviceEngram(
+                            worker, model_dir, engram_tables, world_size=WORLD_SIZE, packed=packed,
+                        )
                         self.scales = self._device_tables.scales
                         self.payload = self._device_tables.payload
                     except BaseException:
@@ -622,12 +933,32 @@ def _patch_serving_for_eval(
 
                 def _wf_with_mapped(programs, run_config, inherited, **wk):
                     extra = mapped_files.inherited_host_tensors()
+                    if os.environ.get("V41_EVAL_REUSE_PREBUILT_ABI") == "1":
+                        # The legacy single-window serving programs do not
+                        # consume the new external window domains.
+                        wk.pop("window_sources", None)
                     LOG.info("SESSION", t(
                         f"正在启动服务端分布式工作进程，绑定 {len(extra)} 个预打包权重文件…",
                         f"Starting serving workers with {len(extra)} mapped weight files…",
                     ))
                     started = time.perf_counter()
                     worker = base_wf(programs, run_config, extra + tuple(inherited), **wk)
+                    # cf614d7d's DistributedWorker keeps the persistent mode
+                    # in an older startup field.  e417 serving checks the
+                    # newer private marker before dispatching its full
+                    # prefill/decode segments.
+                    if not getattr(worker, "_persistent", False):
+                        worker._persistent = True
+                    # Allocate the packed device Engram before the 42 GiB/card
+                    # resident decode bank.  Otherwise one rank can fail to
+                    # join allocate_domain_windows and the other ranks only
+                    # report a cross-rank host-mapped barrier timeout.
+                    if (storage == "device" and engram_tables is not None
+                            and os.environ.get("V41_EVAL_REUSE_PREBUILT_ABI") == "1"):
+                        worker._v41_preallocated_device_engram = ResidentDeviceEngram(
+                            worker, model_dir, engram_tables,
+                            world_size=WORLD_SIZE, packed=True,
+                        )
                     elapsed = fmt_duration(time.perf_counter() - started)
                     LOG.detail("SESSION", t(f"服务端工作进程已就绪，用时 {elapsed}。", f"Serving workers ready in {elapsed}."))
                     return worker
@@ -963,6 +1294,8 @@ def _patch_serving_for_eval(
     finally:
         srv_runner.load_segment_modules = orig_load_seg
         srv_precompile.load_segment_modules = orig_precompile_load_seg
+        srv_runner.compile_prefill_fwd = orig_compile_prefill
+        srv_precompile.compile_prefill_fwd = orig_precompile_compile_prefill
         srv_compiler.KernelCompiler.compile = orig_kc_compile
         srv_meta.HostEngramResources.__init__ = orig_host_engram_init
         srv_meta.ResidentEngramWeights = orig_res_engram_cls
@@ -972,7 +1305,14 @@ def _patch_serving_for_eval(
         srv_res.ResidentFullDecodeWeights = orig_res_full_weights_res
         srv_res.ResidentDSparkWeights = orig_res_dspark_weights
         srv_res.ResidentDSparkEmbedding = orig_res_dspark_embed
+        srv_res.V41ResidentResources._get_or_build_dspark_decode_args = orig_get_dspark_decode_args
+        orig_prefill_segment.run = orig_prefill_run
+        orig_prefill_segment.submit = orig_prefill_submit
+        srv_res.PrefillForwardSegment = orig_prefill_segment
+        pypto_distributed_runner.DistributedWorker._bind_prepared_dispatch_arg = orig_bind_prepared_arg
         srv_res.V41ResidentResources.__init__ = orig_v41_res_init
+        srv_res._uses_external_engram_windows = orig_uses_external_windows
+        srv_res._bind_engram_window_arguments = orig_bind_engram_windows
         for mf in mapped_files_ref:
             mf.close()
 

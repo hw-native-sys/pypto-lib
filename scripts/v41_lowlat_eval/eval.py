@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Measure one real TP8 request at 16K and 128K, with optional 256K performance replay."""
+"""Measure one real TP8 request at 16K and 128K, with seven drafts and five tokens per steady step."""
 
 from __future__ import annotations
 
@@ -150,63 +150,17 @@ def _sizes(args, defaults):
     return warmup, rounds
 
 
-def _custom_256k_snapshot(path: Path, identity: str) -> Path:
-    """Validate an explicit full Serving snapshot for performance replay."""
-    raw_path = Path(path).expanduser()
-    if not raw_path.is_absolute() or raw_path.is_symlink():
-        raise ValueError("256K --snapshot-dir must be an absolute regular directory")
-    path = raw_path.resolve()
-    if not path.is_dir():
-        raise ValueError("256K --snapshot-dir must be an absolute regular directory")
-    try:
-        manifest = json.loads((path / "manifest.json").read_bytes())
-        config = manifest["dump_config"]
-        geometry = manifest["pool_geometry"]
-    except (FileNotFoundError, KeyError, TypeError, json.JSONDecodeError) as exc:
-        raise ValueError("Invalid 256K Serving snapshot manifest") from exc
-    if not isinstance(manifest, dict) or not isinstance(config, dict) or not isinstance(geometry, dict):
-        raise ValueError("Invalid 256K Serving snapshot manifest")
-    if (manifest.get("format") != "v41_dspark_snapshot_v1" or manifest.get("world_size") != TP
-            or geometry.get("prompt_tokens") != 262144 or geometry.get("requests_per_rank") != 1
-            or config.get("checkpoint_identity") != identity):
-        raise ValueError("256K snapshot is not a TP8 capture for the selected checkpoint")
-    return path
-
-
-def _snapshot_prompt_tokens(path: Path) -> int | None:
-    try:
-        manifest = json.loads((Path(path) / "manifest.json").read_bytes())
-        return int(manifest["pool_geometry"]["prompt_tokens"])
-    except (FileNotFoundError, KeyError, TypeError, ValueError, json.JSONDecodeError):
-        return None
-
-
 def _snapshots(args, work, identity):
-    """Use locked captures for 16K/128K and an explicit full snapshot for 256K performance."""
+    """Never source KV from an existing work directory or an unreviewed capture."""
     from scripts.v41_dspark_eval.dataset_kv import verified_snapshot
 
     contexts = args.contexts or CONTEXTS
     if not set(contexts) <= set(SUPPORTED_CONTEXTS):
         raise ValueError("Use 16384, 131072 and/or 262144 for --contexts")
     directory = _dataset_directory(args.dataset_dir)
-    explicit = tuple(Path(path).expanduser() for path in (args.snapshot_dir or ()))
-    explicit_resolved = tuple(path.resolve() for path in explicit)
-    if explicit and len(explicit) != len(contexts):
-        raise ValueError("Provide one --snapshot-dir per selected context")
-    selected = []
-    for length in contexts:
-        if length == 262144:
-            if not explicit:
-                raise ValueError("256K performance requires an explicit full Serving --snapshot-dir")
-            candidates = [path for path in explicit if _snapshot_prompt_tokens(path) == length]
-            if len(candidates) != 1:
-                raise ValueError("Expected exactly one explicit 256K Serving snapshot")
-            selected.append(_custom_256k_snapshot(candidates[0], identity))
-            continue
-        expected = verified_snapshot(directory, identity, length)[0]
-        if explicit and expected not in explicit_resolved:
-            raise ValueError("Explicit 16K/128K snapshots must match the locked paths")
-        selected.append(expected)
+    selected = [verified_snapshot(directory, identity, length)[0] for length in contexts]
+    if args.snapshot_dir and (len(args.snapshot_dir) != len(selected) or set(args.snapshot_dir) != set(selected)):
+        raise ValueError("Explicit TP8 snapshots must match the locked paths for the selected contexts")
     return selected
 
 
@@ -255,10 +209,7 @@ def _prepare(args):
         metadata = case["metadata"]
         metadata.update(dataset_id=config["dataset_id"], prompt_sha256=config["prompt_sha256"],
                         capture_pins=config["capture_pins"], serving_build=config["serving_build"])
-        if metadata["prompt_tokens"] == 262144:
-            metadata["snapshot_validation"] = "custom_256k_performance"
-        else:
-            dataset.check_capture(metadata, metadata["prompt_tokens"], producer=True)
+        dataset.check_capture(metadata, metadata["prompt_tokens"], producer=True)
         if metadata["checkpoint_identity"] != identity:
             raise ValueError("Snapshot and lowlat weights refer to different checkpoints")
         if any((metadata["snapshot_id"], rank) == (saved["snapshot_id"], saved["rank"]) for saved in plan["cases"]):
@@ -281,8 +232,6 @@ def _prepare(args):
             compiled = program.open_program(compiled_dir, program.run_config(range(args.tp)), key, specs, storage)
         else:
             program.validate_abi(compiled, specs, storage)
-    if args.with_accuracy and any(case["prompt_tokens"] == 262144 for case in plan["cases"]):
-        raise ValueError("Natural-language accuracy is not supported for 256K")
     if args.with_accuracy:
         acc_key = program.build_key(args.tp, mode, storage, layout=layout, natural=True)
         acc_dir = program.compile_model(work, model, acc_key, args.tp, natural=True)
@@ -302,8 +251,6 @@ def _prepare_accuracy(args):
     plan = json.loads((work / "plan.json").read_text())
     if plan["format"] != PLAN or not plan["cases"] or plan.get("routed_layout") not in ("native", "nz"):
         raise ValueError("Expected a prepared lowlat evaluation")
-    if any(case.get("prompt_tokens") == 262144 for case in plan["cases"]):
-        raise ValueError("Natural-language accuracy is not supported for 256K")
     check_scenario(plan)
     selected = _configure(args)
     if any(plan.get(k) != v for k, v in selected.items()):
@@ -380,14 +327,6 @@ def _check_dataset_plan(plan, directory=None):
                 or type(request) is not int or request != 0 or (length, rank) in seen):
             raise ValueError("Expected distinct TP8 dataset cases with one request per rank")
         seen.add((length, rank))
-        if length == 262144:
-            if case.get("snapshot_validation") != "custom_256k_performance":
-                raise ValueError("256K requires an explicit performance snapshot")
-            for key in ("dataset_id", "prompt_sha256", "snapshot_id", "checkpoint_identity",
-                        "capture_pins", "serving_build", "model_source_identity"):
-                if not case.get(key):
-                    raise ValueError("256K performance snapshot is missing binding metadata")
-            continue
         if length not in verified:
             _, verified[length] = verified_snapshot(directory, plan["checkpoint_identity"], length)
         checked = verified[length]
@@ -437,8 +376,6 @@ def _accuracy(args):
     plan = json.loads((work / "plan.json").read_text())
     if plan["format"] != PLAN or not plan["cases"] or plan.get("routed_layout") not in ("native", "nz"):
         raise ValueError("Expected a prepared lowlat evaluation")
-    if any(case.get("prompt_tokens") == 262144 for case in plan["cases"]):
-        raise ValueError("Natural-language accuracy is not supported for 256K")
     check_scenario(plan)
     _check_dataset_plan(plan, getattr(args, "dataset_dir", None))
     selected = _configure(args)

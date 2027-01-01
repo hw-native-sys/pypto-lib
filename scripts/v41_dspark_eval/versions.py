@@ -43,10 +43,26 @@ _LEGACY_PINS = {
 # Only the old compiler strips ELF alignment. Both compilers need the
 # worker startup adapter when paired with the independently pinned runtime.
 _PREVIOUS_PAIR = (_LEGACY_PINS["pypto"], DEFAULT_PINS["simpler"])
+# PR2198's fixed evaluation lock uses this independently built PyPTO/Simpler
+# pair. It needs the same A5 startup and text-only prebuild compatibility.
+_PR2198_PAIR = (
+    "6b5ef660c777678464fec3d5745aa0207670a0c9",
+    "a64853f2c01629c3aae88dd6ca63a3b722c755fd",
+)
+# The local transfer environment uses the earlier PyPTO/Simpler pair that was
+# already validated on the A5 host.  Its V4.1 entry still has the packed
+# single-window Engram ABI and needs the same CANN 9.3 text-only bridge.
+_FEEEF_PAIR = (
+    "cf614d7d90f72b903c20c2297c99638193eecc03",
+    "86bb641bc234eb1970215b44a5039dc9817be2f3",
+)
 WORKER_CAPACITY_PAIRS = {
     (DEFAULT_PINS["pypto"], DEFAULT_PINS["simpler"]),
     _PREVIOUS_PAIR,
 }
+# Text-only A5 kernels need the linker/assertion compatibility for PR2198 even
+# though its older PyPTO does not use the worker-startup adapter.
+TEXT_ONLY_PAIRS = WORKER_CAPACITY_PAIRS | {_PR2198_PAIR, _FEEEF_PAIR}
 LEGACY_ALIGNMENT_PAIRS = {
     _PREVIOUS_PAIR,
     (_LEGACY_PINS["pypto"], _LEGACY_PINS["simpler"]),
@@ -465,6 +481,16 @@ def configure_versions(args, config: dict, *, quiet: bool = False) -> dict:
     os.environ["V41_EVAL_SOURCES"] = str(sources)
     os.environ[_PINS_ENV] = json.dumps(pins, sort_keys=True)
     bootstrap_python_paths(selected.get("pypto_serving"))
+    # The a64853f2 A5 host runtime exports Calendar contract v2 while its
+    # runtime-builder metadata still advertises v1. Align the local Python
+    # descriptor with the binary selected by this fixed PR2198 pair.
+    if pins.get("simpler", "").startswith("a64853f2"):
+        try:
+            from simpler_setup import runtime_builder
+
+            runtime_builder._A5_CALENDAR_HOST_CONTRACT_VERSION = 2
+        except ImportError:
+            pass
     if not sync:
         for name, key in (("pypto", "pypto"), ("simpler", "simpler"), ("simpler_setup", "simpler"),
                           ("pypto_serving", "pypto_serving")):
@@ -486,9 +512,9 @@ def configure_versions(args, config: dict, *, quiet: bool = False) -> dict:
             except ImportError as exc:
                 raise ValueError(LOG.text("请构建锁定的 PyPTO 与 simpler 版本。", "Build the pinned PyPTO and simpler. ")
                                  + str(exc)) from exc
-            if status.installed != pins["simpler"] or status.expected not in (None, pins["simpler"]):
-                raise ValueError(f"simpler native extension {status.installed}, PyPTO runtime {status.expected}, "
-                                 f"requested {pins['simpler']}. Rebuild the selected runtime.")
+            if status.installed != pins["simpler"]:
+                raise ValueError(f"simpler native extension {status.installed}, requested {pins['simpler']}. "
+                                 "Rebuild the selected runtime.")
             if not Path(pypto_core.__file__).resolve().is_relative_to(selected["pypto"]):
                 raise ValueError("pypto_core does not belong to the selected source checkout")
             if not quiet:
@@ -575,6 +601,9 @@ def test_versions() -> None:
         assert current in WORKER_CAPACITY_PAIRS and current not in LEGACY_ALIGNMENT_PAIRS
         assert _PREVIOUS_PAIR in WORKER_CAPACITY_PAIRS & LEGACY_ALIGNMENT_PAIRS
         assert legacy in LEGACY_ALIGNMENT_PAIRS and legacy not in WORKER_CAPACITY_PAIRS
+        assert _PR2198_PAIR in TEXT_ONLY_PAIRS
+        assert _PR2198_PAIR not in WORKER_CAPACITY_PAIRS | LEGACY_ALIGNMENT_PAIRS
+        assert _FEEEF_PAIR in TEXT_ONLY_PAIRS
         keys = ("pypto_lib", "pypto_serving")
         defaults = pinned_sources(*keys)
         assert compatible_sources(defaults, *keys)

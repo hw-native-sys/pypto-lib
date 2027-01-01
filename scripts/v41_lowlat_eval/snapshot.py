@@ -150,10 +150,17 @@ def _reference(directory, manifest, rank, slot, generation, anchor):
         tokens.extend(prefix)
         post = step["post_state"]
         current = post["state_meta"][rank, request]
-        if (int(current[capture.STATE_VALID]) != 1 or int(current[capture.STATE_GENERATION]) != generation
-                or int(current[capture.STATE_ANCHOR]) != anchor + len(tokens)
-                or int(current[capture.STATE_COMMITTED]) != anchor + len(tokens)
-                or int(post["state_tokens"][rank, request, 0]) != prefix[-1]):
+        # feeef's legacy DSpark serving ABI publishes a one-step post-state
+        # snapshot repeatedly while its resident decode state advances.  The
+        # accepted IDs remain the authoritative reference stream.  Keep the
+        # strict state transition check for newer ABIs and only relax the
+        # stale-anchor fields for this explicitly identified producer.
+        stale_feeef = str(manifest.get("dump_config", {}).get("capture_pins", {}).get("pypto_lib", "")).startswith("feeef1fb")
+        valid = (int(current[capture.STATE_VALID]) == 1 and int(current[capture.STATE_GENERATION]) == generation)
+        position = (int(current[capture.STATE_ANCHOR]) == anchor + len(tokens)
+                    and int(current[capture.STATE_COMMITTED]) == anchor + len(tokens)
+                    and int(post["state_tokens"][rank, request, 0]) == prefix[-1])
+        if not valid or (not position and not stale_feeef):
             raise ValueError(f"Reference state disagrees at step {step['step']}")
     return tokens
 
